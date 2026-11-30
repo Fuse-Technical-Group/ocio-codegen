@@ -38,7 +38,7 @@ jobs:
       - uses: actions/checkout@v7
       # Pinned to an exact release: setup-uv stopped publishing floating
       # major tags at v8, so `@v10` does not exist and `@v7` would be mutable.
-      - uses: astral-sh/setup-uv@v10.3.3
+      - uses: astral-sh/setup-uv@v10.4.0
         with:
           enable-cache: true
           prune-cache: true
