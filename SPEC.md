@@ -28,6 +28,64 @@ wherever ONNX runs — ONNX Runtime, TensorRT, or a consumer's own executor
 time. OCIO remains the authority for what a transform *is*; this project
 only changes what it can be executed by.
 
+## Architecture §spec:architecture
+*Status: in progress*
+
+The compiler meets the eight-principle architecture baseline as follows.
+OCIO is the domain's source of truth, so modules reading an OCIO processor
+are domain code; the runtime, the CUDA driver and the filesystem are the
+outside world.
+
+| Principle | Mechanism | Enforced by |
+| --- | --- | --- |
+| Policy apart from mechanism | onnxruntime and the CUDA bindings load lazily, inside the functions that execute; the CLI alone writes artifacts | review |
+| Dependencies point inward | core modules never import the CLI | review |
+| Replaceable boundaries | one lazy import site per executor | review |
+| Isolated side effects | `GraphBuilder` and parameter binding work on plain values | review |
+| Explicit domain | frozen dataclasses: `Resolved`, `Grade`, `Tolerance`, `Comparison`, `Census`, and the ACES 2.0 parameter records | review |
+| One source of truth | the emitter registry alone decides what compiles (§spec:op-coverage) | review |
+| Grouped by reason to change | a module per concern: addressing, emission, ACES 2.0 tables, oracle, CUDA, census | review |
+| Explicit wiring | the CLI and the public API resolve a request and pass it down | review |
+
+**Entry points**: the `ocio-codegen` command (`compile`, `verify`, `census`)
+and the public API (`compile_colorspaces`, `compile_display_view`,
+`parameters`, `verify`).
+
+**External systems**: OCIO, read through `addressing` for configs and
+processors; onnxruntime, through `oracle.run_graph`; the CUDA driver and
+NVRTC, through `cuda`; the filesystem, through the CLI.
+
+**Checkers**: the `python` job in `quality.yml` runs `tools/ci.sh`, which
+runs `ruff check`, `ruff format --check` and pytest. No type checker or
+import contract runs, so every principle above rests on review, and no
+baseline of known violations exists.
+
+**Recorded gaps**:
+
+- OCIO is called from six modules, and emitters take live OCIO transforms,
+  so no test runs an emitter or the ACES 2.0 table reader without OCIO.
+- `cuda` imports the oracle, so kernel generation depends on the
+  verification harness, and one module holds transpiling, compiling and
+  launching, so a change to one risks the others.
+- The emitter registry is a global filled by decorators at import, so
+  what compiles depends on import side effects.
+- `__version__` is set in the package root before its imports because
+  `addressing` reads it, so reordering those imports breaks startup.
+- `Resolved.endpoints` is formatted text, and the grade style is a string
+  defined in two modules, so callers re-parse text and the two definitions
+  can drift.
+- `verify` in the CLI builds its request by hand and drops the target's
+  encoding, so its artifacts carry different metadata from `compile`'s.
+- `emitters` is 2,500 lines covering every op family, so unrelated op
+  changes collide in one file.
+- `census` prints from the library, so its report is unavailable without
+  standard output.
+- The kernel tests skip without a usable CUDA runtime, which the hosted
+  runners lack; only the bench verifies the kernel.
+- A config names arbitrary LUT files, so compiling a config from an
+  untrusted source embeds files it can read into the artifact. Configs
+  reach the compiler from their operator, so no outside party reaches it.
+
 ## What the compiler emits §spec:emitted-graph
 *Status: complete*
 
@@ -608,6 +666,44 @@ answers zero; at its identity OCIO also removes the unclamped CDL outright,
 while the graph's `luma + 1 * (x - luma)` rounds wherever channels differ by
 orders of magnitude. Both are measured, and the style waits on the first
 (§road:unclamped-grade).
+
+## Exposed render §spec:exposed-render
+*Status: not started*
+
+An operator adjusting a picture's brightness for the room, or a show placing
+scene white at a chosen luminance on a display it photographs, scales
+scene-linear light ahead of the render while the picture plays. A request
+names an exposure, and the graph leads the requested transform with OCIO's
+`ExposureContrast` in its linear style, its exposure left live as the
+`EXPOSURE` input §spec:dynamic-properties defines and its contrast and gamma
+at their identity.
+
+- A request for any pair of spaces names an exposure, a same-space request
+  included, so a consumer places one gain ahead of several renders.
+- At an `EXPOSURE` of 0 the exposed graph agrees with the unexposed
+  transform, and at `e` stops it agrees with OCIO's processor led by the same
+  exposure, at the verification tolerance (§spec:verification).
+- Scene-linear values above 1.0 pass through the gain unclamped.
+- The graph records the exposure under the `exposure` metadata key, so a
+  consumer reads that the artifact takes the input.
+- A request for the CUDA kernel with an exposure is refused by name.
+
+**The exposure is not part of the processor.** OCIO folds an exposure at its
+identity into nothing and bakes any other setting into the op, as it does a
+CDL (§spec:graded-render). So the request names the exposure rather than a
+transform, the resolved processor carries the render alone, and the compiler
+emits the `ExposureContrast` ahead of it through the emitter
+§spec:dynamic-properties already verifies.
+
+*Why the linear style*: the gain applies to scene-linear light, where 2^e
+stops is the photometric meaning of exposure, and only the linear style
+multiplies by it with no curve. *Why a graph input rather than a kernel
+argument*: the kernel takes no uniforms beyond the grade's by-value
+argument, and the consumer this serves places the gain in a node of its
+own, where one multiply costs one pass. *Rejected*: the graded render's
+CDL slope, which carries the same gain but in the `ASC` style, the one a
+graded render offers, clamps to the unit interval and discards every
+highlight above scene white (§road:unclamped-grade).
 
 ## Non-goals §spec:non-goals
 *Status: complete*
