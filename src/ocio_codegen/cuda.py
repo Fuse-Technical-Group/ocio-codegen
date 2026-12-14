@@ -33,7 +33,14 @@ from ocio_codegen.addressing import (
 )
 from ocio_codegen.builder import CHANNELS
 from ocio_codegen.emitters import UnsupportedOpError
-from ocio_codegen.oracle import Comparison, Tolerance, compare, cpu_reference, lattice
+from ocio_codegen.oracle import (
+    Comparison,
+    Tolerance,
+    compare,
+    cpu_reference,
+    lattice,
+    reference_band,
+)
 
 __all__ = [
     "GPU_TOLERANCE",
@@ -691,6 +698,7 @@ def verify(
         ),
         samples,
         tolerance=GPU_TOLERANCE,
+        band=reference_band(reference, samples),
     )
 
 

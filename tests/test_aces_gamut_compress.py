@@ -18,7 +18,7 @@ import pytest
 
 from ocio_codegen import aces2, emitters
 from ocio_codegen.compiler import UnsupportedOpError
-from ocio_codegen.oracle import compare, cpu_reference, run_graph
+from ocio_codegen.oracle import compare, cpu_reference, reference_band, run_graph
 
 #: How the registry, the census, and a refusal spell each op.
 JMH = "FixedFunction[ACES_RGB_TO_JMH_20]"
@@ -103,6 +103,7 @@ def test_the_compressor_verifies_across_its_own_domain(params, config, compile_b
         cpu_reference(processor, samples),
         run_graph(compile_bare(processor), samples),
         samples,
+        band=reference_band(processor, samples),
     )
     assert result.ok, str(result)
 

@@ -353,6 +353,23 @@ answers 1.4987. A flag is cleared where it makes the reference less
 accurate. Reaching a coverage number by loosening the oracle is a failure,
 not a pass, and so is tightening it past the reference.
 
+**The reference is OCIO within one ulp of the input.** A graph answer
+agrees if it lies within the tolerance of the interval OCIO's own answers
+span across the sample and each channel nudged one float32 ulp either way.
+The tolerance and the evidence floor still read the reference at the sample
+itself. *Why*: where a transform is ill-conditioned, two correct float32
+evaluations round to answers one input ulp apart, and the distance between
+them can exceed the tolerance. The ACES 2.0 gamut compressor at 1000 cd/m²
+onto P3, sampled just under its limiting lightness, moves colourfulness by
+0.12% per ulp of lightness; OCIO's CPU path answered the neighbouring ulp's
+value on one machine and the sample's own on another, so a fixed tolerance
+failed a correct graph on one of them. Across the pinned config's 159
+transforms and about 200,000 compared samples, no sample agrees only
+through the band, so it relaxes nothing where the arithmetic is
+well-conditioned. *Alternatives rejected*: a looser global tolerance
+weakens every comparison to admit one sample, and dropping the sample
+discards evidence (§spec:evidence-floor).
+
 *Why an oracle rather than reference constants*: the failure mode here is
 not a wrong constant, it is a subtly wrong *interpretation* — a direction
 inverted, a breakpoint on the wrong side, a LUT indexed by `n` where the
