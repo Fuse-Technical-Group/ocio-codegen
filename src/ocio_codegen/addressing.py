@@ -93,6 +93,13 @@ GRADE_STYLES = {"ASC": OCIO.CDL_ASC}
 #: consumer reads it to know the artifact takes a grade at all.
 GRADE_KEY = f"{METADATA_PREFIX}grade"
 
+#: Where an artifact records its target's OCIO ``encoding``, such as
+#: ``scene-linear``, ``display-linear`` or ``sdr-video``: whether the values it
+#: produces are a quantity of light or an encoded signal, which a consumer
+#: holding no config cannot tell from the space's name. Empty when the config
+#: declares none.
+TARGET_ENCODING_KEY = f"{METADATA_PREFIX}target.encoding"
+
 
 class AddressError(ValueError):
     """A compile request that the loaded config cannot resolve."""
@@ -139,6 +146,8 @@ class Resolved:
     config_uri: str
     endpoints: str
     grade: str | None = None
+    #: The target's OCIO ``encoding``, ``""`` when the config declares none.
+    target_encoding: str = ""
 
     @property
     def metadata(self) -> dict[str, str]:
@@ -154,6 +163,7 @@ class Resolved:
             f"{METADATA_PREFIX}config.name": self.config_name,
             f"{METADATA_PREFIX}config.uri": self.config_uri,
             f"{METADATA_PREFIX}endpoints": self.endpoints,
+            TARGET_ENCODING_KEY: self.target_encoding,
         }
         if self.grade is not None:
             metadata[GRADE_KEY] = self.grade
@@ -223,6 +233,7 @@ def resolve_colorspaces(
         config_name=config.getName(),
         config_uri=uri,
         endpoints=f"{src} -> {dst}",
+        target_encoding=_encoding(config, dst),
     )
 
 
@@ -268,7 +279,23 @@ def resolve_display_view(
         config_uri=uri,
         endpoints=f"{src} -> {display} / {view}",
         grade=grade,
+        target_encoding=_encoding(config, _view_colorspace(config, display, view)),
     )
+
+
+def _view_colorspace(config: OCIO.Config, display: str, view: str) -> str:
+    """The color space a view renders into. A view may name it with OCIO's
+    `OCIO_VIEW_USE_DISPLAY_NAME` token, which stands for the display's own
+    name, as every view in the studio configs does."""
+    name = config.getDisplayViewColorSpaceName(display, view)
+    return display if name in ("", OCIO.OCIO_VIEW_USE_DISPLAY_NAME) else name
+
+
+def _encoding(config: OCIO.Config, name: str) -> str:
+    """The OCIO ``encoding`` of the space ``name`` names, ``""`` when the
+    config declares none or defines no such space."""
+    space = config.getColorSpace(name)
+    return space.getEncoding() if space is not None else ""
 
 
 def enumerate_transforms(
