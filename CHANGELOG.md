@@ -1,3 +1,15 @@
+# [0.5.0](https://github.com/Fuse-Technical-Group/ocio-codegen/compare/v0.4.0...v0.5.0) (2026-12-14)
+
+
+### Bug Fixes
+
+* hold a graph against OCIO within one ulp of its input ([64968a4](https://github.com/Fuse-Technical-Group/ocio-codegen/commit/64968a4a335a1cdaa6b35d6ceafa349595a2adc3))
+
+
+### Features
+
+* emit the ACES 2.0 appearance model and gamut compressor alone ([f9be5de](https://github.com/Fuse-Technical-Group/ocio-codegen/commit/f9be5de24dc15848cc87cab983e4b81fd466dfab))
+
 # [0.4.0](https://github.com/Fuse-Technical-Group/ocio-codegen/compare/v0.3.0...v0.4.0) (2026-12-14)
 
 
