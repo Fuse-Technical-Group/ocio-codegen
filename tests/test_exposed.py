@@ -69,12 +69,32 @@ def test_the_processor_carries_no_exposure(exposed):
     assert "ExposureContrast" not in op_names(exposed.processor)
 
 
-def test_the_graph_declares_the_exposure_at_its_identity(graph):
+def test_the_graph_declares_the_exposure_alone_at_its_identity(graph):
+    """Only the exposure is live: the leading op's contrast and gamma are its
+    identity, not knobs a consumer could turn unverified."""
     knobs = parameters(graph)
-    assert list(knobs)[:3] == [EXPOSURE, CONTRAST, GAMMA]
+    assert EXPOSURE in knobs
     np.testing.assert_array_equal(knobs[EXPOSURE], [0.0])
-    np.testing.assert_array_equal(knobs[CONTRAST], [1.0])
-    np.testing.assert_array_equal(knobs[GAMMA], [1.0])
+    assert CONTRAST not in knobs
+    assert GAMMA not in knobs
+
+
+def test_a_transform_with_its_own_exposure_refuses_another():
+    """Two exposures would contend for one ``EXPOSURE`` input, and the
+    config's own would move to a name its consumer never binds."""
+    config = OCIO.Config.CreateRaw()
+    linear = OCIO.ColorSpace(OCIO.REFERENCE_SPACE_SCENE)
+    linear.setName("linear")
+    config.addColorSpace(linear)
+    own = OCIO.ColorSpace(OCIO.REFERENCE_SPACE_SCENE)
+    own.setName("graded linear")
+    graded = OCIO.ExposureContrastTransform()
+    graded.setStyle(OCIO.EXPOSURE_CONTRAST_LINEAR)
+    graded.makeExposureDynamic()
+    own.setTransform(graded, OCIO.COLORSPACE_DIR_FROM_REFERENCE)
+    config.addColorSpace(own)
+    with pytest.raises(ValueError, match="ExposureContrast"):
+        resolve_colorspaces(config, "linear", "graded linear", uri="raw", exposure=True)
 
 
 def test_the_artifact_records_its_exposure(graph):

@@ -171,6 +171,20 @@ class Resolved:
     #: The target's OCIO ``encoding``, ``""`` when the config declares none.
     target_encoding: str = ""
 
+    def __post_init__(self) -> None:
+        """Refuses an exposure ahead of a transform holding its own
+        ``ExposureContrast``: the two would contend for the one ``EXPOSURE``
+        input, and the config's own would move to a name its consumer never
+        binds (§spec:exposed-render)."""
+        if self.exposure and any(
+            isinstance(op, OCIO.ExposureContrastTransform)
+            for op in self.processor.createGroupTransform()
+        ):
+            raise ValueError(
+                f"{self.endpoints!r} already carries an ExposureContrast, so it "
+                "takes no leading exposure; drive the config's own instead"
+            )
+
     @property
     def metadata(self) -> dict[str, str]:
         """The provenance an emitted model carries in ``metadata_props``.

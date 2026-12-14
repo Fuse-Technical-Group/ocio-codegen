@@ -687,6 +687,11 @@ at their identity.
 - The graph records the exposure under the `exposure` metadata key, so a
   consumer reads that the artifact takes the input.
 - A request for the CUDA kernel with an exposure is refused by name.
+- The exposure is the graph's one new input: its contrast and gamma are
+  fixed at their identity, not knobs a consumer could turn unverified.
+- A transform already carrying its own `ExposureContrast` refuses an
+  exposure, because the two would contend for the one `EXPOSURE` input and
+  the config's own would move to a name its consumer never binds.
 - The exposure leads any grade as well as the render, so a graded render
   takes both.
 

@@ -64,14 +64,12 @@ def compile_processor(resolved: Resolved) -> onnx.ModelProto:
     builder = GraphBuilder()
     tensor = INPUT
     # The live ops lead at their identity (§spec:exposed-render,
-    # §spec:graded-render), emitted by the same emitters as a bare
-    # ExposureContrast or CDL, so their knobs carry the arithmetic
-    # §spec:dynamic-properties verifies. Every resolved op has an emitter: the
-    # refusal above established it, through this same key.
-    for transform in [
-        *resolved.leading(),
-        *resolved.processor.createGroupTransform(),
-    ]:
+    # §spec:graded-render).
+    for transform in resolved.leading():
+        tensor = emitters.emit_leading(builder, transform, tensor)
+    for transform in resolved.processor.createGroupTransform():
+        # Every op has an emitter: the refusal above is what established it,
+        # through this same key.
         tensor = emitters.REGISTRY[emitters.op_label(transform)].emit(
             builder, transform, tensor
         )
