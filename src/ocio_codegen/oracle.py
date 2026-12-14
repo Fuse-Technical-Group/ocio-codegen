@@ -22,7 +22,7 @@ import onnx
 import PyOpenColorIO as OCIO
 
 from ocio_codegen import emitters
-from ocio_codegen.addressing import IDENTITY_GRADE, OPTIMIZATION_FLAGS, Grade, Resolved
+from ocio_codegen.addressing import OPTIMIZATION_FLAGS, Grade, Resolved
 from ocio_codegen.builder import CHANNELS, INPUT
 from ocio_codegen.compiler import compile_processor
 
@@ -404,6 +404,7 @@ def verify(
     model: onnx.ModelProto | None = None,
     *,
     grade: Grade | None = None,
+    exposure: float | None = None,
 ) -> Comparison:
     """Hold a graph against the oracle, compiling one if none is given.
 
@@ -413,15 +414,16 @@ def verify(
     A graded request is held at ``grade``, its identity when none is given: the
     graph runs with its four live inputs bound to that setting, and the
     reference is OCIO's processor led by the same CDL (§spec:graded-render).
+    An exposed request is held at ``exposure`` stops the same way, 0 when none
+    is given (§spec:exposed-render).
     """
-    reference = resolved.processor
+    reference = resolved.led(grade=grade, exposure=exposure)
+    grade, exposure = resolved.settings(grade=grade, exposure=exposure)
     bound: dict[str, Any] = {}
-    if resolved.grade is not None:
-        grade = IDENTITY_GRADE if grade is None else grade
-        reference = resolved.graded(grade)
-        bound = grade_parameters(grade)
-    elif grade is not None:
-        raise ValueError(f"{resolved.endpoints!r} carries no grade to bind")
+    if grade is not None:
+        bound.update(grade_parameters(grade))
+    if exposure is not None:
+        bound[emitters.EXPOSURE] = [exposure]
     samples = lattice(reference)
     return compare(
         cpu_reference(reference, samples),

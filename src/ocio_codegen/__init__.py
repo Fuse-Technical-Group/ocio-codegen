@@ -48,20 +48,25 @@ __all__ = [
 
 
 def compile_colorspaces(
-    src: str, dst: str, *, config: str = DEFAULT_CONFIG
+    src: str, dst: str, *, config: str = DEFAULT_CONFIG, exposure: bool = False
 ) -> onnx.ModelProto:
     """Compile the transform from one color space to another.
 
     ``src`` and ``dst`` may each be a color space name, an alias, or a role.
     ``config`` is a built-in URI (``ocio://…``) or a filesystem path, and is
-    recorded in the emitted graph beside the name it resolved to.
+    recorded in the emitted graph beside the name it resolved to. ``src`` and
+    ``dst`` may name the same space. ``exposure`` leads the transform with a
+    live linear exposure, taken as the ``EXPOSURE`` input
+    (§spec:exposed-render).
 
     Raises ``AddressError`` if the loaded config cannot resolve a name, and
     ``UnsupportedOpError`` if the transform carries an op this compiler does
     not emit — refused rather than approximated (§spec:op-coverage).
     """
     loaded = load_config(config)
-    return compile_processor(resolve_colorspaces(loaded, src, dst, uri=config))
+    return compile_processor(
+        resolve_colorspaces(loaded, src, dst, uri=config, exposure=exposure)
+    )
 
 
 def compile_display_view(
@@ -71,17 +76,28 @@ def compile_display_view(
     src: str | None = None,
     config: str = DEFAULT_CONFIG,
     grade: str | None = None,
+    exposure: bool = False,
 ) -> onnx.ModelProto:
     """Compile the transform from a color space to a display view.
 
     ``src`` defaults to the config's reference space. ``grade`` names an ASC
     CDL style (``"ASC"``) for a render led by a live grade in ``src``, whose
-    four parameters the graph takes as inputs (§spec:graded-render). Refuses on
-    the same terms as ``compile_colorspaces``.
+    four parameters the graph takes as inputs (§spec:graded-render).
+    ``exposure`` leads the render, and any grade, with a live linear exposure
+    (§spec:exposed-render). Refuses on the same terms as
+    ``compile_colorspaces``.
     """
     loaded = load_config(config)
     return compile_processor(
-        resolve_display_view(loaded, display, view, src=src, uri=config, grade=grade)
+        resolve_display_view(
+            loaded,
+            display,
+            view,
+            src=src,
+            uri=config,
+            grade=grade,
+            exposure=exposure,
+        )
     )
 
 

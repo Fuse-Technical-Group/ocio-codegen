@@ -182,6 +182,17 @@ from_scene_reference: !<ExposureContrastTransform> {style: linear, contrast: 1, 
 A CDL has no such declaration — OCIO defines no dynamic property for one —
 so a neutral CDL meant to be driven has to be authored off its identity.
 
+A request can also lead any transform with an exposure that no config
+declares. `--exposure` on the command line, or `exposure=True` from Python,
+puts OCIO's linear `ExposureContrast` ahead of the transform, so the graph
+takes `EXPOSURE` in stops and multiplies scene-linear light by `2 ** stops`,
+unclamped. It works for a same-space request too, which leaves the gain
+alone. The CUDA kernel refuses an exposure; the graph carries it.
+
+```sh
+ocio-codegen compile --from ACEScg --to ACEScg --exposure -o gain.onnx
+```
+
 The four `GRADING_*` families are not emitted — their parameters are control
 points rather than values. Each refuses by name, like any other op this
 compiler does not emit, until a consumer needs curve-based grading rather

@@ -27,6 +27,7 @@ from ocio_codegen.addressing import DEFAULT_CONFIG, METADATA_PREFIX
 from ocio_codegen.builder import PRECISION
 from ocio_codegen.cli import (
     CANNOT_RESOLVE,
+    DOUBLED_EXPOSURE,
     FAILED,
     OK,
     USAGE,
@@ -166,6 +167,30 @@ def test_a_grade_needs_a_display_view(graph, capsys):
         main([*argv, "-o", graph])
     assert raised.value.code == USAGE
     assert "--grade" in capsys.readouterr().err
+
+
+def test_compile_leads_a_same_space_request_with_a_live_exposure(graph, capsys):
+    """An exposed graph takes the gain as an input and verifies across its
+    range before it is written (§spec:exposed-render)."""
+    argv = ["compile", "--from", "ACEScg", "--to", "ACEScg", "--exposure"]
+    assert main([*argv, "--verify", "-o", graph]) == OK
+    out = capsys.readouterr().out
+    assert "EXPOSURE" in out
+    assert "FAILED" not in out
+    recorded = {entry.key: entry.value for entry in onnx.load(graph).metadata_props}
+    assert recorded[f"{METADATA_PREFIX}exposure"] == "linear"
+
+
+def test_an_exposed_kernel_is_refused_by_name_and_writes_nothing(
+    graph, tmp_path, capsys
+):
+    kernel = tmp_path / "kernel.cu"
+    argv = ["compile", "--from", PAIR[0], "--display", ACES_VIEW[0]]
+    argv += ["--view", ACES_VIEW[1], "--exposure", "-o", graph, "--cuda", str(kernel)]
+    assert main(argv) == WILL_NOT_EMIT
+    assert "exposure" in capsys.readouterr().err
+    assert not kernel.exists()
+    assert not (tmp_path / "graph.onnx").exists()
 
 
 def test_an_untranspilable_shader_refuses_the_kernel_and_writes_nothing(
@@ -615,6 +640,19 @@ def test_verify_partitions_the_whole_config_with_nothing_skipped(capsys):
     assert "worst deviation" in printed
 
 
+def test_verify_holds_the_whole_config_led_by_an_exposure(capsys):
+    """Every transform, led by a live exposure, verifies across the settings
+    the command holds it at (§spec:exposed-render)."""
+    assert main(["verify", "--exposure"]) == OK
+    assert buckets(capsys.readouterr().out) == {
+        "verified": VERIFIED,
+        "refused": REFUSED,
+        "failed": 0,
+        "skipped": 0,
+        "total": TOTAL,
+    }
+
+
 def test_census_is_reachable_from_the_cli(capsys):
     assert main(["census"]) == OK
     printed = capsys.readouterr().out
@@ -630,3 +668,37 @@ def test_an_unknown_subcommand_is_a_usage_error(capsys):
 
 def test_failure_is_distinct_from_refusal_and_from_success():
     assert len({OK, FAILED, USAGE, CANNOT_RESOLVE, WILL_NOT_EMIT}) == 5
+
+
+def test_compile_refuses_an_exposure_ahead_of_one_the_config_carries(
+    config_with_a_live_grade, graph, capsys
+):
+    """§spec:exposed-render: the request is refused with the resolve exit code,
+    not a traceback, and nothing is written."""
+    code = main(
+        [
+            "compile",
+            "--from",
+            "ref",
+            "--to",
+            "graded",
+            "--exposure",
+            "-o",
+            graph,
+            "--config",
+            config_with_a_live_grade,
+        ]
+    )
+    assert code == CANNOT_RESOLVE
+    assert "ExposureContrast" in capsys.readouterr().err
+    assert not pathlib.Path(graph).exists()
+
+
+def test_verify_counts_a_refused_exposure_and_goes_on(config_with_a_live_grade, capsys):
+    """Each transform carrying its own exposure is a refusal, not a crash, and
+    the census counts them under one key: both directions through the graded
+    space carry it."""
+    main(["verify", "--exposure", "--config", config_with_a_live_grade])
+    out = capsys.readouterr().out
+    assert "total:" in out
+    assert f"2  {DOUBLED_EXPOSURE}" in out

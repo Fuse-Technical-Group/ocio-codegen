@@ -668,7 +668,7 @@ orders of magnitude. Both are measured, and the style waits on the first
 (§road:unclamped-grade).
 
 ## Exposed render §spec:exposed-render
-*Status: not started*
+*Status: complete*
 
 An operator adjusting a picture's brightness for the room, or a show placing
 scene white at a chosen luminance on a display it photographs, scales
@@ -687,6 +687,21 @@ at their identity.
 - The graph records the exposure under the `exposure` metadata key, so a
   consumer reads that the artifact takes the input.
 - A request for the CUDA kernel with an exposure is refused by name.
+- The exposure is the graph's one new input: its contrast and gamma are
+  fixed at their identity, not knobs a consumer could turn unverified.
+- A transform already carrying its own `ExposureContrast` refuses an
+  exposure, because the two would contend for the one `EXPOSURE` input and
+  the config's own would move to a name its consumer never binds.
+- The exposure leads any grade as well as the render, so a graded render
+  takes both.
+
+`compile --exposure` holds the graph at 0 and at ±2.5 stops before writing
+it, and `verify --exposure` holds every transform in the config at the same
+settings. A sweep from -6 to +6 stops in quarter steps finds one sample
+outside the tolerance at two settings, -3.25 and -4.25, each in one ACES 2.0
+PQ HDR view onto Rec.2020. The gain there is bit-exact with OCIO's, and the
+unexposed render disagrees at the same scaled input, so the residual is the
+render's at an input the stock lattice does not sample.
 
 **The exposure is not part of the processor.** OCIO folds an exposure at its
 identity into nothing and bakes any other setting into the op, as it does a

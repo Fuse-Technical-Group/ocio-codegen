@@ -2386,6 +2386,28 @@ def emit_exposure_contrast(builder: GraphBuilder, transform: Any, x: str) -> str
     return _pivoted_power(builder, builder.mul(x, gain), pivoted, power)
 
 
+def emit_leading_exposure(builder: GraphBuilder, transform: Any, x: str) -> str:
+    """The exposure an exposed request leads with: ``x * 2 ** EXPOSURE``, with
+    only the exposure live (§spec:exposed-render).
+
+    The op is OCIO's linear ``ExposureContrast`` with its contrast and gamma at
+    their identity, where the pivoted power short-circuits and the op is the
+    gain alone. `emit_exposure_contrast` would declare contrast and gamma as
+    inputs too, knobs the request never offered and verification never turns.
+    """
+    exposure = builder.scalar_parameter(EXPOSURE, transform.getExposure())
+    return builder.mul(x, builder.pow(builder.scalar("two", 2.0), exposure))
+
+
+def emit_leading(builder: GraphBuilder, transform: Any, x: str) -> str:
+    """Emits one of the live ops a request leads with: the exposure by
+    `emit_leading_exposure`, anything else, the grade's CDL, by its registered
+    emitter, so a graded render's knobs are a bare CDL's."""
+    if op_label(transform) == "ExposureContrast":
+        return emit_leading_exposure(builder, transform, x)
+    return REGISTRY[op_label(transform)].emit(builder, transform, x)
+
+
 def _ec_contrast(builder: GraphBuilder, product: str, *, reciprocal_first: bool) -> str:
     """``contrast * gamma``, held at OCIO's floor.
 

@@ -93,6 +93,16 @@ GRADE_STYLES = {"ASC": OCIO.CDL_ASC}
 #: consumer reads it to know the artifact takes a grade at all.
 GRADE_KEY = f"{METADATA_PREFIX}grade"
 
+#: The ``ExposureContrast`` style an exposed request leads with
+#: (§spec:exposed-render), by the name its artifact records. Linear alone: it
+#: multiplies scene-linear light by ``2 ** stops`` with no curve, which is what
+#: exposure means photometrically.
+EXPOSURE_STYLE = "linear"
+
+#: Where an exposed artifact records the style of the exposure it leads with. A
+#: consumer reads it to know the artifact takes the ``EXPOSURE`` input.
+EXPOSURE_KEY = f"{METADATA_PREFIX}exposure"
+
 #: Where an artifact records its target's OCIO ``encoding``, such as
 #: ``scene-linear``, ``display-linear`` or ``sdr-video``: whether the values it
 #: produces are a quantity of light or an encoded signal, which a consumer
@@ -132,13 +142,24 @@ class Grade:
 IDENTITY_GRADE = Grade()
 
 
+def exposure_transform(stops: float = 0.0) -> OCIO.ExposureContrastTransform:
+    """Returns OCIO's linear ``ExposureContrast`` at ``stops``, its contrast and
+    gamma at their identity: the op an exposed request leads with."""
+    transform = OCIO.ExposureContrastTransform()
+    transform.setStyle(OCIO.EXPOSURE_CONTRAST_LINEAR)
+    transform.setExposure(stops)
+    return transform
+
+
 @dataclasses.dataclass(frozen=True)
 class Resolved:
     """A compile request bound to a processor, with its provenance.
 
     ``grade`` names the style of a live CDL leading the processor, or ``None``
-    for a request with no grade (§spec:graded-render). The processor itself
-    never carries that CDL: the artifact leads with it as live parameters.
+    for a request with no grade (§spec:graded-render). ``exposure`` says a live
+    linear exposure leads everything, the grade included
+    (§spec:exposed-render). The processor itself never carries either: the
+    artifact leads with them as live parameters.
     """
 
     processor: OCIO.Processor
@@ -146,8 +167,23 @@ class Resolved:
     config_uri: str
     endpoints: str
     grade: str | None = None
+    exposure: bool = False
     #: The target's OCIO ``encoding``, ``""`` when the config declares none.
     target_encoding: str = ""
+
+    def __post_init__(self) -> None:
+        """Refuses an exposure ahead of a transform holding its own
+        ``ExposureContrast``: the two would contend for the one ``EXPOSURE``
+        input, and the config's own would move to a name its consumer never
+        binds (§spec:exposed-render)."""
+        if self.exposure and any(
+            isinstance(op, OCIO.ExposureContrastTransform)
+            for op in self.processor.createGroupTransform()
+        ):
+            raise AddressError(
+                f"{self.endpoints!r} already carries an ExposureContrast, so it "
+                "takes no leading exposure; drive the config's own instead"
+            )
 
     @property
     def metadata(self) -> dict[str, str]:
@@ -167,21 +203,74 @@ class Resolved:
         }
         if self.grade is not None:
             metadata[GRADE_KEY] = self.grade
+        if self.exposure:
+            metadata[EXPOSURE_KEY] = EXPOSURE_STYLE
         return metadata
 
     def graded(self, grade: Grade) -> OCIO.Processor:
         """The processor led by ``grade`` in this request's style: what a graded
         artifact computes at that setting, and so what it is verified against.
+        """
+        return self.led(grade=grade)
+
+    def settings(
+        self, *, grade: Grade | None = None, exposure: float | None = None
+    ) -> tuple[Grade | None, float | None]:
+        """Returns the setting of each live op this request carries, each at its
+        identity when not given, and ``None`` for an op it does not carry.
+
+        Raises ``ValueError`` for a setting the request carries no op for, so a
+        caller binding a knob the artifact lacks hears so rather than
+        verifying a different transform from the one it asked about.
+        """
+        if grade is not None and self.grade is None:
+            raise ValueError(f"{self.endpoints!r} carries no grade")
+        if exposure is not None and not self.exposure:
+            raise ValueError(f"{self.endpoints!r} carries no exposure")
+        if self.grade is not None and grade is None:
+            grade = IDENTITY_GRADE
+        if self.exposure and exposure is None:
+            exposure = 0.0
+        return grade, exposure
+
+    def leading(
+        self, *, grade: Grade | None = None, exposure: float | None = None
+    ) -> list[OCIO.Transform]:
+        """Returns the live ops that lead the processor, in the order the
+        artifact applies them, at the given settings (see `settings`): the
+        exposure, then the grade. The compiler emits these and `led` builds its
+        reference from them, so the two read one order."""
+        grade, exposure = self.settings(grade=grade, exposure=exposure)
+        ops: list[OCIO.Transform] = []
+        if exposure is not None:
+            ops.append(exposure_transform(exposure))
+        if grade is not None:
+            assert self.grade is not None  # settings returns a grade only then
+            ops.append(grade.transform(self.grade))
+        return ops
+
+    def led(
+        self, *, grade: Grade | None = None, exposure: float | None = None
+    ) -> OCIO.Processor:
+        """Returns the processor led by every live op this request carries, at
+        ``grade`` and ``exposure``, each at its identity when not given, and
+        the resolved processor itself when the request carries none.
+
+        Raises ``ValueError`` for a setting the request carries no op for, so a
+        caller binding a knob the artifact lacks hears so rather than
+        verifying a different transform from the one it asked about.
 
         Built from the resolved op list rather than from the config, which the
         list already answers for. Optimized at `OPTIMIZATION_FLAGS` like every
-        processor this module hands out, so a grade at its identity reduces the
-        way OCIO's own renderer reduces it.
+        processor this module hands out, so a live op at its identity reduces
+        the way OCIO's own renderer reduces it.
         """
-        if self.grade is None:
-            raise ValueError(f"{self.endpoints!r} carries no grade")
+        leading = self.leading(grade=grade, exposure=exposure)
+        if not leading:
+            return self.processor
         group = OCIO.GroupTransform()
-        group.appendTransform(grade.transform(self.grade))
+        for transform in leading:
+            group.appendTransform(transform)
         for transform in self.processor.createGroupTransform():
             group.appendTransform(transform)
         return (
@@ -220,11 +309,13 @@ def reference_space(config: OCIO.Config) -> str:
 
 
 def resolve_colorspaces(
-    config: OCIO.Config, src: str, dst: str, *, uri: str
+    config: OCIO.Config, src: str, dst: str, *, uri: str, exposure: bool = False
 ) -> Resolved:
     """Resolve a source and target color space to a processor.
 
-    Both names may be color spaces, aliases, or roles.
+    Both names may be color spaces, aliases, or roles, and may name the same
+    space. ``exposure`` leads the transform with a live linear exposure
+    (§spec:exposed-render).
     """
     _require_colorspace(config, src, uri=uri, role="source")
     _require_colorspace(config, dst, uri=uri, role="target")
@@ -233,6 +324,7 @@ def resolve_colorspaces(
         config_name=config.getName(),
         config_uri=uri,
         endpoints=f"{src} -> {dst}",
+        exposure=exposure,
         target_encoding=_encoding(config, dst),
     )
 
@@ -245,12 +337,14 @@ def resolve_display_view(
     src: str | None = None,
     uri: str,
     grade: str | None = None,
+    exposure: bool = False,
 ) -> Resolved:
     """Resolve a display and view to a processor.
 
     ``src`` defaults to the config's reference space. ``grade`` names a style
     in `GRADE_STYLES` for a render led by a live ASC CDL in ``src``
-    (§spec:graded-render), or ``None`` for none.
+    (§spec:graded-render), or ``None`` for none. ``exposure`` leads the render,
+    and any grade, with a live linear exposure (§spec:exposed-render).
     """
     if grade is not None and grade not in GRADE_STYLES:
         raise AddressError(
@@ -279,6 +373,7 @@ def resolve_display_view(
         config_uri=uri,
         endpoints=f"{src} -> {display} / {view}",
         grade=grade,
+        exposure=exposure,
         target_encoding=_encoding(config, _view_colorspace(config, display, view)),
     )
 
