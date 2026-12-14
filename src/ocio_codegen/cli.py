@@ -44,6 +44,11 @@ USAGE = 2  # argparse's own, restated so the tests can name it
 CANNOT_RESOLVE = 3
 WILL_NOT_EMIT = 4
 
+#: The stops an exposed graph is held at when the command verifies it: the
+#: identity, then a gain and a cut either side of it, so "verified" covers the
+#: knob rather than its default (§spec:exposed-render).
+EXPOSURE_CHECKS = (0.0, 2.5, -2.5)
+
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Run one subcommand and return its exit code."""
@@ -103,6 +108,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="lead the --display render with a live ASC CDL in this style, "
         "its four parameters taken as inputs (§spec:graded-render)",
     )
+    _add_exposure(emit)
     emit.add_argument(
         "-o", "--output", required=True, metavar="PATH", help="where to write the graph"
     )
@@ -130,6 +136,7 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     _add_config(sweep)
+    _add_exposure(sweep)
     sweep.set_defaults(run=_verify)
 
     report = subcommands.add_parser(
@@ -152,6 +159,15 @@ def _add_config(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _add_exposure(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--exposure",
+        action="store_true",
+        help="lead the transform with a live linear exposure, taken as the "
+        "EXPOSURE input in stops (§spec:exposed-render)",
+    )
+
+
 def _refuse(exc: Exception, code: int) -> int:
     """A refusal is an answer: the message, no traceback."""
     print(str(exc), file=sys.stderr)
@@ -166,7 +182,9 @@ def _resolve(parser: argparse.ArgumentParser, args: argparse.Namespace) -> Resol
             parser.error("--to needs --from")
         if args.grade is not None:
             parser.error("--grade leads a --display render, not a --to conversion")
-        return resolve_colorspaces(config, args.src, args.dst, uri=args.config)
+        return resolve_colorspaces(
+            config, args.src, args.dst, uri=args.config, exposure=args.exposure
+        )
     if args.view is None:
         parser.error("--display needs --view")
     return resolve_display_view(
@@ -176,6 +194,7 @@ def _resolve(parser: argparse.ArgumentParser, args: argparse.Namespace) -> Resol
         src=args.src,
         uri=args.config,
         grade=args.grade,
+        exposure=args.exposure,
     )
 
 
@@ -196,10 +215,10 @@ def _compile(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
         # not, so the import stays inside the branch that uses it.
         from ocio_codegen.oracle import verify
 
-        result = verify(resolved, model)
-        print(f"{'verified' if result.ok else 'FAILED'}: {result}")
-        if not result.ok:
-            return FAILED
+        for result in _held(verify, resolved, model):
+            print(f"{'verified' if result.ok else 'FAILED'}: {result}")
+            if not result.ok:
+                return FAILED
 
         if source is not None:
             # No device is not a quiet pass: a caller asking for a verified
@@ -220,6 +239,16 @@ def _compile(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
         print(f"wrote {args.cuda}")
     _report_parameters(model)
     return OK
+
+
+def _held(verify, resolved: Resolved, model=None):
+    """Yields ``resolved`` held against the oracle: once, or at each of
+    `EXPOSURE_CHECKS` when it leads with a live exposure."""
+    if not resolved.exposure:
+        yield verify(resolved, model)
+        return
+    for stops in EXPOSURE_CHECKS:
+        yield verify(resolved, model, exposure=stops)
 
 
 def _report_parameters(model: onnx.ModelProto) -> None:
@@ -270,21 +299,23 @@ def _verify(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
             config_name=config.getName(),
             config_uri=args.config,
             endpoints=label,
+            exposure=args.exposure,
         )
         try:
-            result = verify(resolved)
+            results = list(_held(verify, resolved))
         except UnsupportedOpError as exc:
             # An emitter refused a parameter rather than an op type, which the
             # check above cannot see. Still a refusal, not a failure.
             refusals.append((label, [str(exc)]))
             continue
 
-        worst_abs = max(worst_abs, result.max_abs)
-        worst_rel = max(worst_rel, result.max_rel)
-        if result.ok:
-            verified.append(label)
+        worst_abs = max(worst_abs, *(result.max_abs for result in results))
+        worst_rel = max(worst_rel, *(result.max_rel for result in results))
+        failed = [result for result in results if not result.ok]
+        if failed:
+            failures.append(f"{label}: {failed[0]}")
         else:
-            failures.append(f"{label}: {result}")
+            verified.append(label)
 
     for failure in failures:
         print(failure, file=sys.stderr)

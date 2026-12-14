@@ -12,7 +12,7 @@ from __future__ import annotations
 import onnx
 
 from ocio_codegen import emitters
-from ocio_codegen.addressing import IDENTITY_GRADE, Resolved
+from ocio_codegen.addressing import IDENTITY_GRADE, Resolved, exposure_transform
 from ocio_codegen.builder import INPUT, GraphBuilder
 from ocio_codegen.emitters import UnsupportedOpError
 
@@ -63,6 +63,13 @@ def compile_processor(resolved: Resolved) -> onnx.ModelProto:
 
     builder = GraphBuilder()
     tensor = INPUT
+    if resolved.exposure:
+        # The exposure leads everything as a live input at its identity
+        # (§spec:exposed-render), through the emitter that already tracks OCIO
+        # across the knob (§spec:dynamic-properties).
+        tensor = emitters.REGISTRY["ExposureContrast"].emit(
+            builder, exposure_transform(), tensor
+        )
     if resolved.grade is not None:
         # The grade leads as live inputs at its identity (§spec:graded-render).
         # Emitted by the CDL emitter itself, so a graded render's knobs are

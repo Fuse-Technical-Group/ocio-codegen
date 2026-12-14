@@ -404,6 +404,7 @@ def verify(
     model: onnx.ModelProto | None = None,
     *,
     grade: Grade | None = None,
+    exposure: float | None = None,
 ) -> Comparison:
     """Hold a graph against the oracle, compiling one if none is given.
 
@@ -413,15 +414,15 @@ def verify(
     A graded request is held at ``grade``, its identity when none is given: the
     graph runs with its four live inputs bound to that setting, and the
     reference is OCIO's processor led by the same CDL (§spec:graded-render).
+    An exposed request is held at ``exposure`` stops the same way, 0 when none
+    is given (§spec:exposed-render).
     """
-    reference = resolved.processor
+    reference = resolved.led(grade=grade, exposure=exposure)
     bound: dict[str, Any] = {}
     if resolved.grade is not None:
-        grade = IDENTITY_GRADE if grade is None else grade
-        reference = resolved.graded(grade)
-        bound = grade_parameters(grade)
-    elif grade is not None:
-        raise ValueError(f"{resolved.endpoints!r} carries no grade to bind")
+        bound.update(grade_parameters(IDENTITY_GRADE if grade is None else grade))
+    if resolved.exposure:
+        bound[emitters.EXPOSURE] = [0.0 if exposure is None else exposure]
     samples = lattice(reference)
     return compare(
         cpu_reference(reference, samples),

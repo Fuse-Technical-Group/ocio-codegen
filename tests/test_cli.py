@@ -168,6 +168,30 @@ def test_a_grade_needs_a_display_view(graph, capsys):
     assert "--grade" in capsys.readouterr().err
 
 
+def test_compile_leads_a_same_space_request_with_a_live_exposure(graph, capsys):
+    """An exposed graph takes the gain as an input and verifies across its
+    range before it is written (§spec:exposed-render)."""
+    argv = ["compile", "--from", "ACEScg", "--to", "ACEScg", "--exposure"]
+    assert main([*argv, "--verify", "-o", graph]) == OK
+    out = capsys.readouterr().out
+    assert "EXPOSURE" in out
+    assert "FAILED" not in out
+    recorded = {entry.key: entry.value for entry in onnx.load(graph).metadata_props}
+    assert recorded[f"{METADATA_PREFIX}exposure"] == "linear"
+
+
+def test_an_exposed_kernel_is_refused_by_name_and_writes_nothing(
+    graph, tmp_path, capsys
+):
+    kernel = tmp_path / "kernel.cu"
+    argv = ["compile", "--from", PAIR[0], "--display", ACES_VIEW[0]]
+    argv += ["--view", ACES_VIEW[1], "--exposure", "-o", graph, "--cuda", str(kernel)]
+    assert main(argv) == WILL_NOT_EMIT
+    assert "exposure" in capsys.readouterr().err
+    assert not kernel.exists()
+    assert not (tmp_path / "graph.onnx").exists()
+
+
 def test_an_untranspilable_shader_refuses_the_kernel_and_writes_nothing(
     graph, tmp_path, capsys
 ):
@@ -613,6 +637,19 @@ def test_verify_partitions_the_whole_config_with_nothing_skipped(capsys):
     assert "REC2100_SURROUND" not in printed
     assert "Lut1D" not in printed
     assert "worst deviation" in printed
+
+
+def test_verify_holds_the_whole_config_led_by_an_exposure(capsys):
+    """Every transform, led by a live exposure, verifies across the settings
+    the command holds it at (§spec:exposed-render)."""
+    assert main(["verify", "--exposure"]) == OK
+    assert buckets(capsys.readouterr().out) == {
+        "verified": VERIFIED,
+        "refused": REFUSED,
+        "failed": 0,
+        "skipped": 0,
+        "total": TOTAL,
+    }
 
 
 def test_census_is_reachable_from_the_cli(capsys):

@@ -427,8 +427,16 @@ def kernel_source(resolved: Resolved) -> str:
     (`addressing.OPTIMIZATION_FLAGS`), so the kernel and the reference
     disagree only on arithmetic, never on which ops ran. A graded request
     leads the shader with the grade, taken as an argument
-    (§spec:graded-render).
+    (§spec:graded-render). An exposed request is refused, as a uniform is
+    (§spec:exposed-render).
     """
+    if resolved.exposure:
+        # A live exposure would be a uniform, which the kernel bakes stale; the
+        # graph carries it as an input (§spec:exposed-render).
+        raise UnsupportedShaderError(
+            "a live exposure is not transpiled by this compiler; the ONNX "
+            "graph carries this transform"
+        )
     desc = OCIO.GpuShaderDesc.CreateShaderDesc(language=LANGUAGE)
     resolved.processor.getOptimizedGPUProcessor(
         OPTIMIZATION_FLAGS
@@ -682,12 +690,9 @@ def verify(
     ``grade``, its identity when none is given, against OCIO's processor led by
     the same CDL (§spec:graded-render).
     """
-    reference = resolved.processor
-    if resolved.grade is not None:
-        grade = IDENTITY_GRADE if grade is None else grade
-        reference = resolved.graded(grade)
-    elif grade is not None:
-        raise ValueError(f"{resolved.endpoints!r} carries no grade to bind")
+    reference = resolved.led(grade=grade)
+    if resolved.grade is not None and grade is None:
+        grade = IDENTITY_GRADE
     samples = lattice(reference)
     return compare(
         cpu_reference(reference, samples),
