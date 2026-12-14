@@ -101,6 +101,8 @@ def test_the_supported_set_is_read_off_the_registry():
         "Lut1D",
         "FixedFunction[REC2100_SURROUND]",
         "FixedFunction[ACES_OUTPUT_TRANSFORM_20]",
+        "FixedFunction[ACES_RGB_TO_JMH_20]",
+        "FixedFunction[ACES_GAMUT_COMPRESS_20]",
         "ExposureContrast",
         "CDL",
     }
