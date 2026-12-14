@@ -22,6 +22,7 @@ from ocio_codegen.oracle import (
     compare,
     cpu_reference,
     lattice,
+    reference_band,
 )
 
 EXTREMES = [-65504.0, -100.0, 100.0, 1000.0, 65504.0]
@@ -392,3 +393,74 @@ def test_clearing_the_fast_inverse_lut_would_move_the_oracle_off_the_answer(conf
         OPTIMIZATION_FLAGS.value & ~OCIO.OPTIMIZATION_LUT_INV_FAST.value
     )
     assert abs(encoded(cleared) - want) > TOLERANCE.bound(want)
+
+
+# --- one ulp of input (§spec:verification) ---------------------------------
+
+#: A gamut compressor at 1000 cd/m2 onto P3, and a sample just under its
+#: limiting lightness, where colourfulness falls to zero so steeply that one
+#: float32 ulp of lightness moves it by more than the tolerance.
+STEEP_PARAMS = [1000.0, 0.68, 0.32, 0.265, 0.69, 0.15, 0.06, 0.3127, 0.329]
+STEEP_SAMPLE = (283.22156, 1.97, 1.925)
+
+
+def steep():
+    transform = OCIO.FixedFunctionTransform(
+        OCIO.FIXED_FUNCTION_ACES_GAMUT_COMPRESS_20, params=STEEP_PARAMS
+    )
+    processor = OCIO.Config.CreateRaw().getProcessor(transform)
+    samples = np.array(STEEP_SAMPLE, dtype=np.float32).reshape(1, CHANNELS, 1, 1)
+    return processor, samples
+
+
+def test_the_band_holds_the_reference_at_the_sample_itself(config):
+    processor = config.getProcessor("ACEScg", "ACES2065-1")
+    samples = lattice(processor)
+    want = cpu_reference(processor, samples)
+    low, high = reference_band(processor, samples)
+    finite = np.isfinite(want)
+    assert np.all(low[finite] <= want[finite])
+    assert np.all(want[finite] <= high[finite])
+
+
+def test_a_well_conditioned_transform_has_a_band_inside_the_tolerance(config):
+    """A matrix moves its output by about as much as its input moves, so the
+    band adds nothing the tolerance did not already allow, even where a row
+    nearly cancels."""
+    processor = config.getProcessor("ACEScg", "ACES2065-1")
+    samples = lattice(processor)
+    want = cpu_reference(processor, samples)
+    low, high = reference_band(processor, samples)
+    finite = np.isfinite(want)
+    assert np.all((high - low)[finite] < TOLERANCE.bound(want[finite]))
+
+
+def test_one_ulp_of_input_can_move_an_ill_conditioned_answer_past_the_tolerance():
+    processor, samples = steep()
+    want = float(cpu_reference(processor, samples)[0, 1, 0, 0])
+    low, high = reference_band(processor, samples)
+    width = float(high[0, 1, 0, 0] - low[0, 1, 0, 0])
+    assert width > TOLERANCE.bound(want)
+
+
+def test_an_answer_within_one_ulp_of_input_agrees():
+    """Two correct float32 evaluations of an ill-conditioned point can round
+    to answers one input ulp apart; neither is a misreading."""
+    processor, samples = steep()
+    want = cpu_reference(processor, samples)
+    low, high = reference_band(processor, samples)
+    neighbour = want.copy()
+    neighbour[0, 1, 0, 0] = high[0, 1, 0, 0]
+    assert not compare(want, neighbour, samples).ok
+    assert compare(want, neighbour, samples, band=(low, high)).ok
+
+
+def test_an_answer_past_the_band_still_fails_and_names_the_reference():
+    processor, samples = steep()
+    want = cpu_reference(processor, samples)
+    low, high = reference_band(processor, samples)
+    wrong = want.copy()
+    wrong[0, 1, 0, 0] = high[0, 1, 0, 0] + 1e-3
+    result = compare(want, wrong, samples, band=(low, high))
+    assert not result.ok
+    assert result.worst.want == pytest.approx(float(want[0, 1, 0, 0]))

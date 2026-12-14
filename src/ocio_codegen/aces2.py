@@ -1,5 +1,10 @@
 """Resolve one ACES 2.0 output transform's parameters (§spec:op-emission).
 
+The standalone gamut compressor, ``ACES_GAMUT_COMPRESS_20``, carries the same
+nine numbers and OCIO builds it from the same inputs and tables, so the same
+expansion resolves it. ``ACES_RGB_TO_JMH_20`` carries a gamut's eight
+chromaticities alone and resolves to that gamut's half of the model.
+
 `ACES_OUTPUT_TRANSFORM_20` carries nine numbers — a peak luminance and the
 limiting gamut's chromaticities — and OCIO's renderer expands them into a CAM16
 colour appearance model, a tone scale, a chroma compression, and a gamut
@@ -575,6 +580,35 @@ def _search_range(hues: np.ndarray) -> tuple[int, int]:
     return low, high
 
 
+def op_style(transform: Any) -> str:
+    """The op's style as a refusal names it, such as
+    ``ACES_OUTPUT_TRANSFORM_20``."""
+    return str(transform.getStyle()).rpartition(".")[2].removeprefix("FIXED_FUNCTION_")
+
+
+def _finite_params(transform: Any) -> list[float]:
+    """The op's parameters, refused by name if any is not finite.
+
+    OCIO validates a peak luminance and stops, and building an ACES 2.0
+    renderer from a NaN chromaticity reads out of bounds inside OCIO's own
+    hull construction (`output_transform`).
+    """
+    params = [float(value) for value in transform.getParams()]
+    if not all(math.isfinite(value) for value in params):
+        raise UnsupportedTransformError(
+            f"{op_style(transform)} with a non-finite parameter is not "
+            f"emitted by this compiler; it was given {params}"
+        )
+    return params
+
+
+def jmh_appearance(transform: Any) -> Appearance:
+    """The model half for one ``ACES_RGB_TO_JMH_20``: the gamut its eight
+    chromaticities name, as OCIO's ``init_JMhParams`` builds it."""
+    params = _finite_params(transform)
+    return appearance(tuple((params[2 * i], params[2 * i + 1]) for i in range(4)))
+
+
 def _ocio_tables(transform: Any) -> tuple[np.ndarray, np.ndarray]:
     """The reach and gamut cusp tables, read off OCIO's own shader description.
 
@@ -597,7 +631,7 @@ def _ocio_tables(transform: Any) -> tuple[np.ndarray, np.ndarray]:
     if set(found) != {"reach_m_table", "gamut_cusp_table"}:
         raise UnsupportedTransformError(
             "OCIO published no reach and gamut cusp tables for "
-            "ACES_OUTPUT_TRANSFORM_20; this compiler reads both off its shader "
+            f"{op_style(transform)}; this compiler reads both off its shader "
             f"description and found {sorted(found)}"
         )
 
@@ -641,6 +675,11 @@ class OutputTransform:
 def output_transform(transform: Any) -> OutputTransform:
     """Resolve one op's nine parameters into everything its graph needs.
 
+    The op is an ``ACES_OUTPUT_TRANSFORM_20`` or an ``ACES_GAMUT_COMPRESS_20``:
+    OCIO builds the compressor from the same peak, the same AP0 input and AP1
+    reach gamuts, and the same tables, so the compressor reads the subset of
+    this it uses.
+
     The eight chromaticities are checked here because nothing else checks them.
     OCIO validates the peak luminance and stops: a config declaring a NaN
     chromaticity passes its ``validate()``, and building any ACES 2.0 renderer
@@ -652,12 +691,7 @@ def output_transform(transform: Any) -> OutputTransform:
     (§spec:problem-statement). This compiler refuses by name instead, which is
     what it does with every other parameterisation it has no path for.
     """
-    params = [float(value) for value in transform.getParams()]
-    if not all(math.isfinite(value) for value in params):
-        raise UnsupportedTransformError(
-            "ACES_OUTPUT_TRANSFORM_20 with a non-finite parameter is not "
-            f"emitted by this compiler; it was given {params}"
-        )
+    params = _finite_params(transform)
     peak_luminance = F32(params[0])
     limiting: Primaries = tuple(
         (params[1 + 2 * i], params[2 + 2 * i]) for i in range(4)
@@ -676,7 +710,7 @@ def output_transform(transform: Any) -> OutputTransform:
     # invisible here. OCIO 2.4 publishes 362 entries where 2.5 publishes 363.
     if reach.shape != (TABLE_SIZE,) or cusps.shape != (TABLE_SIZE, 3):
         raise UnsupportedTransformError(
-            f"OCIO published {reach.shape[0]}-entry ACES_OUTPUT_TRANSFORM_20 "
+            f"OCIO published {reach.shape[0]}-entry {op_style(transform)} "
             f"tables; this compiler emits a graph indexing {TABLE_SIZE}, and "
             "will not emit one whose lookups would run past the table"
         )

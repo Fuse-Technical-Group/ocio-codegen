@@ -19,7 +19,13 @@ from ocio_codegen.addressing import (
 from ocio_codegen.builder import CHANNELS
 from ocio_codegen.compiler import compile_processor
 from ocio_codegen.emitters import op_label
-from ocio_codegen.oracle import compare, cpu_reference, lattice, run_graph
+from ocio_codegen.oracle import (
+    compare,
+    cpu_reference,
+    lattice,
+    reference_band,
+    run_graph,
+)
 
 
 @pytest.fixture(scope="session")
@@ -101,6 +107,7 @@ def check(compile_bare):
                 parameters,
             ),
             samples,
+            band=reference_band(processor, samples),
         )
 
     return check

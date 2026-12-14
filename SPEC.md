@@ -201,6 +201,18 @@ together before the third. Its nine parameters expand at compile time into
 four matrices, a tone curve, two compressions, and three hue-indexed
 tables; only the arithmetic reaches the graph.
 
+**`ACES_RGB_TO_JMH_20` and `ACES_GAMUT_COMPRESS_20` emit two of those stages
+alone.** No transform in the pinned config carries them. A display config
+generated from measurements does, for a view that keeps light radiometric
+inside a display's gamut and compresses only at its edge: into the model,
+the compressor, and the model inverted back out. The compressor takes the
+output transform's nine parameters, and OCIO builds it from the same input
+and reach gamuts and the same tables, so it resolves through the same
+expansion and emits through the same compression stage. Only its forward
+direction shall emit. *Why*: OCIO inverts the compressor by solving its
+approximation twice, and running the forward path for an inverse request
+would approximate a display rendering.
+
 That expansion is read off OCIO's renderer rather than off the published
 ACES 2.0 description, which differs from it exactly where a difference is
 expensive to notice: which clamp applies in which domain, where the
@@ -340,6 +352,23 @@ with the encoding, which puts 65504 at ACEScc 1.468 where the cleared path
 answers 1.4987. A flag is cleared where it makes the reference less
 accurate. Reaching a coverage number by loosening the oracle is a failure,
 not a pass, and so is tightening it past the reference.
+
+**The reference is OCIO within one ulp of the input.** A graph answer
+agrees if it lies within the tolerance of the interval OCIO's own answers
+span across the sample and each channel nudged one float32 ulp either way.
+The tolerance and the evidence floor still read the reference at the sample
+itself. *Why*: where a transform is ill-conditioned, two correct float32
+evaluations round to answers one input ulp apart, and the distance between
+them can exceed the tolerance. The ACES 2.0 gamut compressor at 1000 cd/m²
+onto P3, sampled just under its limiting lightness, moves colourfulness by
+0.12% per ulp of lightness; OCIO's CPU path answered the neighbouring ulp's
+value on one machine and the sample's own on another, so a fixed tolerance
+failed a correct graph on one of them. Across the pinned config's 159
+transforms and about 200,000 compared samples, no sample agrees only
+through the band, so it relaxes nothing where the arithmetic is
+well-conditioned. *Alternatives rejected*: a looser global tolerance
+weakens every comparison to admit one sample, and dropping the sample
+discards evidence (§spec:evidence-floor).
 
 *Why an oracle rather than reference constants*: the failure mode here is
 not a wrong constant, it is a subtly wrong *interpretation* — a direction

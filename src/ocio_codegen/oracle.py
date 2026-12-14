@@ -242,6 +242,34 @@ def cpu_reference(processor: OCIO.Processor, samples: np.ndarray) -> np.ndarray:
     )
 
 
+def reference_band(
+    processor: OCIO.Processor, samples: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """The lowest and highest finite answers OCIO gives within one float32 ulp
+    of each sample (§spec:verification).
+
+    Each channel is nudged one ulp down and one ulp up in turn, so the band
+    spans seven evaluations: the sample itself and its six neighbours. A
+    neighbour whose answer is not finite is left out, and the sample's own
+    answer is always in, so the band holds the reference wherever the
+    reference is finite.
+    """
+    samples = np.asarray(samples, dtype=np.float32)
+    want = cpu_reference(processor, samples)
+    low = np.where(np.isfinite(want), want, np.inf)
+    high = np.where(np.isfinite(want), want, -np.inf)
+    planes = np.reshape(samples, (np.shape(samples)[0], CHANNELS, -1))
+    for channel in range(CHANNELS):
+        for direction in (-np.inf, np.inf):
+            nudged = planes.copy()
+            nudged[:, channel] = np.nextafter(nudged[:, channel], np.float32(direction))
+            answer = cpu_reference(processor, nudged.reshape(np.shape(samples)))
+            finite = np.isfinite(answer)
+            low = np.where(finite, np.minimum(low, answer), low)
+            high = np.where(finite, np.maximum(high, answer), high)
+    return low, high
+
+
 def run_graph(
     model: onnx.ModelProto,
     samples: np.ndarray,
@@ -284,8 +312,15 @@ def compare(
     samples: np.ndarray | None = None,
     *,
     tolerance: Tolerance = TOLERANCE,
+    band: tuple[np.ndarray, np.ndarray] | None = None,
 ) -> Comparison:
     """Hold the graph's output against the reference (§spec:verification).
+
+    ``band`` is `reference_band`'s answer for the same samples. Given, a
+    finite answer is measured by its distance from that interval rather than
+    from the reference alone, so an answer OCIO itself gives within one ulp of
+    the input agrees. The tolerance is still the reference's, and the class
+    match and the worst sample still read the reference.
 
     No sample is dropped (§spec:evidence-floor). Where both sides are finite
     the tolerance decides. Where either is not — some transforms overflow
@@ -314,7 +349,12 @@ def compare(
 
     w = want.ravel()[usable]
     g = got.ravel()[usable]
-    deviation = np.abs(g - w)
+    if band is None:
+        deviation = np.abs(g - w)
+    else:
+        low = np.asarray(band[0], dtype=np.float64).ravel()[usable]
+        high = np.asarray(band[1], dtype=np.float64).ravel()[usable]
+        deviation = np.maximum(np.maximum(low - g, g - high), 0.0)
     relative = np.divide(deviation, np.abs(w), out=np.zeros_like(w), where=w != 0)
     bound = tolerance.bound(w)
     over = deviation > bound
@@ -389,6 +429,7 @@ def verify(
             compile_processor(resolved) if model is None else model, samples, bound
         ),
         samples,
+        band=reference_band(reference, samples),
     )
 
 
