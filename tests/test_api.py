@@ -18,6 +18,7 @@ from ocio_codegen import (
 from ocio_codegen.addressing import (
     DEFAULT_CONFIG,
     METADATA_PREFIX,
+    TARGET_ENCODING_KEY,
     Resolved,
     reference_space,
     resolve_colorspaces,
@@ -159,3 +160,31 @@ def test_the_entry_points_hold_no_logic_of_their_own(config, config_uri):
         compile_colorspaces(*PAIR).SerializeToString()
         == compile_processor(resolved).SerializeToString()
     )
+
+
+@pytest.mark.parametrize(
+    ("pair", "encoding"),
+    [
+        (PAIR, "scene-linear"),
+        (("ACES2065-1", "CIE XYZ-D65 - Display-referred"), "display-linear"),
+        (("ACES2065-1", "ACEScct"), "log"),
+    ],
+)
+def test_compile_colorspaces_records_the_targets_encoding(pair, encoding):
+    """A consumer bounds a frame by whether it is an encoded signal or a
+    quantity of light, and the config answers that per space: the graph
+    carries the answer so its consumer needs no config of its own."""
+    recorded = metadata(compile_colorspaces(*pair))
+    assert recorded[TARGET_ENCODING_KEY] == encoding
+
+
+@pytest.mark.parametrize(
+    ("display_view", "encoding"),
+    [
+        (DISPLAY_VIEW, "sdr-video"),
+        (("Rec.2100-PQ - Display", "ACES 2.0 - HDR 1000 nits (P3 D65)"), "hdr-video"),
+    ],
+)
+def test_compile_display_view_records_the_displays_encoding(display_view, encoding):
+    recorded = metadata(compile_display_view(*display_view))
+    assert recorded[TARGET_ENCODING_KEY] == encoding
