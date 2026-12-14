@@ -180,7 +180,7 @@ class Resolved:
             isinstance(op, OCIO.ExposureContrastTransform)
             for op in self.processor.createGroupTransform()
         ):
-            raise ValueError(
+            raise AddressError(
                 f"{self.endpoints!r} already carries an ExposureContrast, so it "
                 "takes no leading exposure; drive the config's own instead"
             )

@@ -292,19 +292,20 @@ def _verify(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
             refusals.append((label, refused))
             continue
 
-        resolved = Resolved(
-            processor=processor,
-            config_name=config.getName(),
-            config_uri=args.config,
-            endpoints=label,
-            exposure=args.exposure,
-        )
         try:
+            resolved = Resolved(
+                processor=processor,
+                config_name=config.getName(),
+                config_uri=args.config,
+                endpoints=label,
+                exposure=args.exposure,
+            )
             # One compile serves every setting it is held at.
             results = _held(verify, resolved, compile_processor(resolved))
-        except UnsupportedOpError as exc:
+        except (AddressError, UnsupportedOpError) as exc:
             # An emitter refused a parameter rather than an op type, which the
-            # check above cannot see. Still a refusal, not a failure.
+            # check above cannot see, or the request refused an exposure ahead
+            # of the transform's own. Still a refusal, not a failure.
             refusals.append((label, [str(exc)]))
             continue
 

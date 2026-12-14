@@ -667,3 +667,36 @@ def test_an_unknown_subcommand_is_a_usage_error(capsys):
 
 def test_failure_is_distinct_from_refusal_and_from_success():
     assert len({OK, FAILED, USAGE, CANNOT_RESOLVE, WILL_NOT_EMIT}) == 5
+
+
+def test_compile_refuses_an_exposure_ahead_of_one_the_config_carries(
+    config_with_a_live_grade, graph, capsys
+):
+    """§spec:exposed-render: the request is refused with the resolve exit code,
+    not a traceback, and nothing is written."""
+    code = main(
+        [
+            "compile",
+            "--from",
+            "ref",
+            "--to",
+            "graded",
+            "--exposure",
+            "-o",
+            graph,
+            "--config",
+            config_with_a_live_grade,
+        ]
+    )
+    assert code == CANNOT_RESOLVE
+    assert "ExposureContrast" in capsys.readouterr().err
+    assert not pathlib.Path(graph).exists()
+
+
+def test_verify_counts_a_refused_exposure_and_goes_on(config_with_a_live_grade, capsys):
+    """One transform carrying its own exposure is one refusal in the sweep, and
+    the sweep still reports every other transform."""
+    main(["verify", "--exposure", "--config", config_with_a_live_grade])
+    out = capsys.readouterr().out
+    assert "refused:" in out
+    assert "total:" in out
