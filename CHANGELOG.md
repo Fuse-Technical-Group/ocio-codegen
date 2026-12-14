@@ -1,3 +1,11 @@
+# [0.4.0](https://github.com/Fuse-Technical-Group/ocio-codegen/compare/v0.3.0...v0.4.0) (2026-12-14)
+
+
+### Features
+
+* emit an exponent's clamp negative style ([a55e69b](https://github.com/Fuse-Technical-Group/ocio-codegen/commit/a55e69bceac896353a23343ddba67c11b4045e7c))
+* record the target's OCIO encoding in the graph metadata ([098024d](https://github.com/Fuse-Technical-Group/ocio-codegen/commit/098024d088616f6bcb6dc40ffeb22978b073a6ce))
+
 # [0.3.0](https://github.com/Fuse-Technical-Group/ocio-codegen/compare/v0.2.1...v0.3.0) (2026-11-12)
 
 

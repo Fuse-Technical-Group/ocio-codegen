@@ -41,6 +41,11 @@ LOG_FLOOR = float(np.finfo(np.float32).tiny)
 #: How OCIO's negative-value styles are named, with the enum prefix dropped.
 MIRROR = "MIRROR"
 PASS_THRU = "PASS_THRU"
+CLAMP = "CLAMP"
+
+#: The negative styles ``Exponent`` emits: every one OCIO accepts on a plain
+#: exponent, which rejects ``LINEAR``.
+EXPONENT_STYLES = (CLAMP, MIRROR, PASS_THRU)
 LINEAR = "LINEAR"
 
 #: A uniform ``Lut1D`` spans this and clamps outside it. OCIO exposes no
@@ -449,7 +454,7 @@ def emit_exponent(builder: GraphBuilder, transform: Any, x: str) -> str:
     gamma = _channels(transform.getValue())
     if _is_inverse(transform):
         gamma = [1.0 / value for value in gamma]
-    style = _negative_style(transform, (MIRROR, PASS_THRU))
+    style = _negative_style(transform, EXPONENT_STYLES)
     return _signed_power(
         builder, x, builder.per_channel("exponent_gamma", gamma), style
     )
@@ -478,8 +483,11 @@ def _signed_power(builder: GraphBuilder, x: str, exponent: str, style: str) -> s
     ONNX ``Pow`` yields NaN for a negative base, and ``Where`` evaluates both
     branches, so a raw ``Pow`` would poison the result whichever branch is
     selected. Taking ``Abs`` first keeps the base non-negative; the sign is
-    put back afterwards.
+    put back afterwards. ``CLAMP`` powers ``max(0, x)`` instead, so its
+    negative half is zero with no sign to restore.
     """
+    if style == CLAMP:
+        return builder.pow(builder.op("Relu", [x]), exponent)
     magnitude = builder.pow(builder.op("Abs", [x]), exponent)
     if style == MIRROR:
         return builder.mul(builder.op("Sign", [x]), magnitude)
