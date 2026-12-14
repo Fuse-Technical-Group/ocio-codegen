@@ -1,3 +1,17 @@
+# [0.6.0](https://github.com/Fuse-Technical-Group/ocio-codegen/compare/v0.5.0...v0.6.0) (2026-12-14)
+
+
+### Bug Fixes
+
+* count doubled-exposure refusals under one census key ([7fa671a](https://github.com/Fuse-Technical-Group/ocio-codegen/commit/7fa671a35722e2a2558cd5ea1efcc0955790d278))
+* refuse a doubled exposure as a resolve error the CLI reports ([d14da2d](https://github.com/Fuse-Technical-Group/ocio-codegen/commit/d14da2d312b2f9e73d08ac71c3db65922bc12687))
+* take the exposure alone and refuse a transform holding its own ([c45904d](https://github.com/Fuse-Technical-Group/ocio-codegen/commit/c45904d73510dae896fa002de58d3d3dc5c39eca))
+
+
+### Features
+
+* lead any transform with a live linear exposure ([3b8098a](https://github.com/Fuse-Technical-Group/ocio-codegen/commit/3b8098af85b5f7f1322f2c598a0d1ff84c4ee563))
+
 # [0.5.0](https://github.com/Fuse-Technical-Group/ocio-codegen/compare/v0.4.0...v0.5.0) (2026-12-14)
 
 
