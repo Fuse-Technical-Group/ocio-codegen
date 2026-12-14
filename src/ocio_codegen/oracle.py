@@ -22,7 +22,7 @@ import onnx
 import PyOpenColorIO as OCIO
 
 from ocio_codegen import emitters
-from ocio_codegen.addressing import IDENTITY_GRADE, OPTIMIZATION_FLAGS, Grade, Resolved
+from ocio_codegen.addressing import OPTIMIZATION_FLAGS, Grade, Resolved
 from ocio_codegen.builder import CHANNELS, INPUT
 from ocio_codegen.compiler import compile_processor
 
@@ -418,11 +418,12 @@ def verify(
     is given (§spec:exposed-render).
     """
     reference = resolved.led(grade=grade, exposure=exposure)
+    grade, exposure = resolved.settings(grade=grade, exposure=exposure)
     bound: dict[str, Any] = {}
-    if resolved.grade is not None:
-        bound.update(grade_parameters(IDENTITY_GRADE if grade is None else grade))
-    if resolved.exposure:
-        bound[emitters.EXPOSURE] = [0.0 if exposure is None else exposure]
+    if grade is not None:
+        bound.update(grade_parameters(grade))
+    if exposure is not None:
+        bound[emitters.EXPOSURE] = [exposure]
     samples = lattice(reference)
     return compare(
         cpu_reference(reference, samples),

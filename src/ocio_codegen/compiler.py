@@ -12,7 +12,7 @@ from __future__ import annotations
 import onnx
 
 from ocio_codegen import emitters
-from ocio_codegen.addressing import IDENTITY_GRADE, Resolved, exposure_transform
+from ocio_codegen.addressing import Resolved
 from ocio_codegen.builder import INPUT, GraphBuilder
 from ocio_codegen.emitters import UnsupportedOpError
 
@@ -63,23 +63,15 @@ def compile_processor(resolved: Resolved) -> onnx.ModelProto:
 
     builder = GraphBuilder()
     tensor = INPUT
-    if resolved.exposure:
-        # The exposure leads everything as a live input at its identity
-        # (§spec:exposed-render), through the emitter that already tracks OCIO
-        # across the knob (§spec:dynamic-properties).
-        tensor = emitters.REGISTRY["ExposureContrast"].emit(
-            builder, exposure_transform(), tensor
-        )
-    if resolved.grade is not None:
-        # The grade leads as live inputs at its identity (§spec:graded-render).
-        # Emitted by the CDL emitter itself, so a graded render's knobs are
-        # the same four a bare CDL's are, with the same arithmetic.
-        tensor = emitters.REGISTRY["CDL"].emit(
-            builder, IDENTITY_GRADE.transform(resolved.grade), tensor
-        )
-    for transform in resolved.processor.createGroupTransform():
-        # Every op has an emitter: the refusal above is what established it,
-        # through this same key.
+    # The live ops lead at their identity (§spec:exposed-render,
+    # §spec:graded-render), emitted by the same emitters as a bare
+    # ExposureContrast or CDL, so their knobs carry the arithmetic
+    # §spec:dynamic-properties verifies. Every resolved op has an emitter: the
+    # refusal above established it, through this same key.
+    for transform in [
+        *resolved.leading(),
+        *resolved.processor.createGroupTransform(),
+    ]:
         tensor = emitters.REGISTRY[emitters.op_label(transform)].emit(
             builder, transform, tensor
         )

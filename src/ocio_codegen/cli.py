@@ -241,14 +241,12 @@ def _compile(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
     return OK
 
 
-def _held(verify, resolved: Resolved, model=None):
-    """Yields ``resolved`` held against the oracle: once, or at each of
-    `EXPOSURE_CHECKS` when it leads with a live exposure."""
-    if not resolved.exposure:
-        yield verify(resolved, model)
-        return
-    for stops in EXPOSURE_CHECKS:
-        yield verify(resolved, model, exposure=stops)
+def _held(verify, resolved: Resolved, model=None) -> list:
+    """Returns ``resolved`` held against the oracle: once, or at each of
+    `EXPOSURE_CHECKS` when it leads with a live exposure. ``verify`` is passed
+    in because the oracle loads lazily."""
+    checks = EXPOSURE_CHECKS if resolved.exposure else (None,)
+    return [verify(resolved, model, exposure=stops) for stops in checks]
 
 
 def _report_parameters(model: onnx.ModelProto) -> None:
@@ -302,7 +300,8 @@ def _verify(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
             exposure=args.exposure,
         )
         try:
-            results = list(_held(verify, resolved))
+            # One compile serves every setting it is held at.
+            results = _held(verify, resolved, compile_processor(resolved))
         except UnsupportedOpError as exc:
             # An emitter refused a parameter rather than an op type, which the
             # check above cannot see. Still a refusal, not a failure.

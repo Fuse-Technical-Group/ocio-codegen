@@ -691,8 +691,7 @@ def verify(
     the same CDL (§spec:graded-render).
     """
     reference = resolved.led(grade=grade)
-    if resolved.grade is not None and grade is None:
-        grade = IDENTITY_GRADE
+    grade, _ = resolved.settings(grade=grade)
     samples = lattice(reference)
     return compare(
         cpu_reference(reference, samples),

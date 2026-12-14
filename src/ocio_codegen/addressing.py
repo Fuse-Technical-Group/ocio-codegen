@@ -199,10 +199,41 @@ class Resolved:
         """
         return self.led(grade=grade)
 
-    def exposed(self, stops: float) -> OCIO.Processor:
-        """Returns the processor led by an exposure of ``stops``: what an exposed
-        artifact computes at that setting (§spec:exposed-render)."""
-        return self.led(exposure=stops)
+    def settings(
+        self, *, grade: Grade | None = None, exposure: float | None = None
+    ) -> tuple[Grade | None, float | None]:
+        """Returns the setting of each live op this request carries, each at its
+        identity when not given, and ``None`` for an op it does not carry.
+
+        Raises ``ValueError`` for a setting the request carries no op for, so a
+        caller binding a knob the artifact lacks hears so rather than
+        verifying a different transform from the one it asked about.
+        """
+        if grade is not None and self.grade is None:
+            raise ValueError(f"{self.endpoints!r} carries no grade")
+        if exposure is not None and not self.exposure:
+            raise ValueError(f"{self.endpoints!r} carries no exposure")
+        if self.grade is not None and grade is None:
+            grade = IDENTITY_GRADE
+        if self.exposure and exposure is None:
+            exposure = 0.0
+        return grade, exposure
+
+    def leading(
+        self, *, grade: Grade | None = None, exposure: float | None = None
+    ) -> list[OCIO.Transform]:
+        """Returns the live ops that lead the processor, in the order the
+        artifact applies them, at the given settings (see `settings`): the
+        exposure, then the grade. The compiler emits these and `led` builds its
+        reference from them, so the two read one order."""
+        grade, exposure = self.settings(grade=grade, exposure=exposure)
+        ops: list[OCIO.Transform] = []
+        if exposure is not None:
+            ops.append(exposure_transform(exposure))
+        if grade is not None:
+            assert self.grade is not None  # settings returns a grade only then
+            ops.append(grade.transform(self.grade))
+        return ops
 
     def led(
         self, *, grade: Grade | None = None, exposure: float | None = None
@@ -220,21 +251,12 @@ class Resolved:
         processor this module hands out, so a live op at its identity reduces
         the way OCIO's own renderer reduces it.
         """
-        if grade is not None and self.grade is None:
-            raise ValueError(f"{self.endpoints!r} carries no grade")
-        if exposure is not None and not self.exposure:
-            raise ValueError(f"{self.endpoints!r} carries no exposure")
-        if self.grade is None and not self.exposure:
+        leading = self.leading(grade=grade, exposure=exposure)
+        if not leading:
             return self.processor
         group = OCIO.GroupTransform()
-        if self.exposure:
-            group.appendTransform(
-                exposure_transform(0.0 if exposure is None else exposure)
-            )
-        if self.grade is not None:
-            group.appendTransform(
-                (IDENTITY_GRADE if grade is None else grade).transform(self.grade)
-            )
+        for transform in leading:
+            group.appendTransform(transform)
         for transform in self.processor.createGroupTransform():
             group.appendTransform(transform)
         return (

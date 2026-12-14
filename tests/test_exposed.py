@@ -37,11 +37,21 @@ LINEAR = "ACEScg"
 SETTINGS = (0.0, 1.0, -1.0, 2.5, -3.25)
 
 
+@pytest.fixture(scope="module", params=["view", "pair", "same"])
+def exposed(request, config, config_uri):
+    """An exposed request for a display view, a pair, and a same-space pair."""
+    if request.param == "view":
+        return resolve_display_view(
+            config, DISPLAY, VIEW, src=SOURCE, uri=config_uri, exposure=True
+        )
+    src, dst = {"pair": (SOURCE, LINEAR), "same": (LINEAR, LINEAR)}[request.param]
+    return resolve_colorspaces(config, src, dst, uri=config_uri, exposure=True)
+
+
 @pytest.fixture(scope="module")
-def exposed_view(config, config_uri):
-    return resolve_display_view(
-        config, DISPLAY, VIEW, src=SOURCE, uri=config_uri, exposure=True
-    )
+def graph(exposed):
+    """The exposed request's graph, compiled once."""
+    return compile_processor(exposed)
 
 
 @pytest.fixture(scope="module")
@@ -54,60 +64,52 @@ def exposed_same(config, config_uri):
     return resolve_colorspaces(config, LINEAR, LINEAR, uri=config_uri, exposure=True)
 
 
-@pytest.fixture(scope="module", params=["view", "pair", "same"])
-def exposed(request, exposed_view, exposed_pair, exposed_same):
-    return {"view": exposed_view, "pair": exposed_pair, "same": exposed_same}[
-        request.param
-    ]
-
-
 def test_the_processor_carries_no_exposure(exposed):
     """The transform is resolved alone; the exposure leads it in the artifact."""
     assert "ExposureContrast" not in op_names(exposed.processor)
 
 
-def test_the_graph_declares_the_exposure_at_its_identity(exposed):
-    knobs = parameters(compile_processor(exposed))
+def test_the_graph_declares_the_exposure_at_its_identity(graph):
+    knobs = parameters(graph)
     assert list(knobs)[:3] == [EXPOSURE, CONTRAST, GAMMA]
     np.testing.assert_array_equal(knobs[EXPOSURE], [0.0])
     np.testing.assert_array_equal(knobs[CONTRAST], [1.0])
     np.testing.assert_array_equal(knobs[GAMMA], [1.0])
 
 
-def test_the_artifact_records_its_exposure(exposed):
-    metadata = {e.key: e.value for e in compile_processor(exposed).metadata_props}
+def test_the_artifact_records_its_exposure(graph):
+    metadata = {e.key: e.value for e in graph.metadata_props}
     assert metadata[EXPOSURE_KEY] == "linear"
 
 
 def test_an_unexposed_request_records_no_exposure(config, config_uri):
     plain = resolve_colorspaces(config, SOURCE, LINEAR, uri=config_uri)
-    metadata = {e.key: e.value for e in compile_processor(plain).metadata_props}
-    assert EXPOSURE_KEY not in metadata
-    assert EXPOSURE not in parameters(compile_processor(plain))
+    model = compile_processor(plain)
+    assert EXPOSURE_KEY not in {e.key: e.value for e in model.metadata_props}
+    assert EXPOSURE not in parameters(model)
 
 
 def test_the_reference_leads_with_the_linear_exposure(exposed):
     """Off its identity the reference runs OCIO's linear ``ExposureContrast``
     first, at the requested stops."""
-    first = exposed.exposed(1.5).createGroupTransform()[0]
+    first = exposed.led(exposure=1.5).createGroupTransform()[0]
     assert isinstance(first, OCIO.ExposureContrastTransform)
     assert first.getStyle() == OCIO.EXPOSURE_CONTRAST_LINEAR
     assert first.getExposure() == 1.5
 
 
 @pytest.mark.parametrize("stops", SETTINGS)
-def test_the_graph_tracks_ocio_across_exposures(exposed, stops):
-    result = verify(exposed, exposure=stops)
+def test_the_graph_tracks_ocio_across_exposures(exposed, graph, stops):
+    result = verify(exposed, graph, exposure=stops)
     assert result.ok, str(result)
 
 
-def test_at_zero_the_graph_agrees_with_the_unexposed_transform(exposed):
+def test_at_zero_the_graph_agrees_with_the_unexposed_transform(exposed, graph):
     samples = lattice(exposed.processor)
-    result = verify(exposed, exposure=0.0)
+    result = verify(exposed, graph, exposure=0.0)
     assert result.ok, str(result)
     np.testing.assert_array_equal(
-        run_graph(compile_processor(exposed), samples, {EXPOSURE: [0.0]}),
-        run_graph(compile_processor(exposed), samples),
+        run_graph(graph, samples, {EXPOSURE: [0.0]}), run_graph(graph, samples)
     )
 
 
@@ -117,18 +119,15 @@ def test_an_exposure_moves_the_picture(exposed_pair, stops):
     identity's, so a graph ignoring its input could not track it."""
     samples = lattice(exposed_pair.processor)
     assert not np.allclose(
-        cpu_reference(exposed_pair.exposed(stops), samples),
-        cpu_reference(exposed_pair.exposed(0.0), samples),
+        cpu_reference(exposed_pair.led(exposure=stops), samples),
+        cpu_reference(exposed_pair.led(exposure=0.0), samples),
     )
 
 
-def test_scene_linear_above_one_passes_unclamped(exposed_same):
+def test_scene_linear_above_one_passes_unclamped(exposed_same, row):
     """The same-space graph is the gain alone, so a highlight above scene white
     comes out multiplied rather than clipped."""
-    highlights = np.array([1.5, 8.0, 100.0], dtype=np.float32)
-    samples = np.ascontiguousarray(
-        np.broadcast_to(highlights, (1, 3, 1, highlights.size))
-    )
+    samples = row(1.5, 8.0, 100.0)
     got = run_graph(compile_processor(exposed_same), samples, {EXPOSURE: [1.0]})
     np.testing.assert_allclose(got, samples * 2.0, rtol=1e-6)
 
@@ -162,9 +161,12 @@ def test_a_request_without_an_exposure_takes_no_setting(config, config_uri):
     with pytest.raises(ValueError, match="exposure"):
         verify(plain, exposure=1.0)
     with pytest.raises(ValueError, match="exposure"):
-        plain.exposed(1.0)
+        plain.led(exposure=1.0)
 
 
-def test_the_kernel_refuses_an_exposure_by_name(exposed_view):
+def test_the_kernel_refuses_an_exposure_by_name(config, config_uri):
+    exposed_view = resolve_display_view(
+        config, DISPLAY, VIEW, src=SOURCE, uri=config_uri, exposure=True
+    )
     with pytest.raises(UnsupportedOpError, match="exposure"):
         cuda.kernel_source(exposed_view)
