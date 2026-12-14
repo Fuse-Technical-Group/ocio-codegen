@@ -27,6 +27,7 @@ from ocio_codegen.addressing import DEFAULT_CONFIG, METADATA_PREFIX
 from ocio_codegen.builder import PRECISION
 from ocio_codegen.cli import (
     CANNOT_RESOLVE,
+    DOUBLED_EXPOSURE,
     FAILED,
     OK,
     USAGE,
@@ -694,9 +695,10 @@ def test_compile_refuses_an_exposure_ahead_of_one_the_config_carries(
 
 
 def test_verify_counts_a_refused_exposure_and_goes_on(config_with_a_live_grade, capsys):
-    """One transform carrying its own exposure is one refusal in the sweep, and
-    the sweep still reports every other transform."""
+    """Each transform carrying its own exposure is a refusal, not a crash, and
+    the census counts them under one key: both directions through the graded
+    space carry it."""
     main(["verify", "--exposure", "--config", config_with_a_live_grade])
     out = capsys.readouterr().out
-    assert "refused:" in out
     assert "total:" in out
+    assert f"2  {DOUBLED_EXPOSURE}" in out

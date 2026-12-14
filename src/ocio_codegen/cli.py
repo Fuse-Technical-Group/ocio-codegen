@@ -241,6 +241,11 @@ def _compile(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
     return OK
 
 
+#: How the sweep's census names a transform refused an exposure because it
+#: carries its own (§spec:exposed-render).
+DOUBLED_EXPOSURE = "ExposureContrast (a second exposure requested)"
+
+
 def _held(verify, resolved: Resolved, model=None) -> list:
     """Returns ``resolved`` held against the oracle: once, or at each of
     `EXPOSURE_CHECKS` when it leads with a live exposure. ``verify`` is passed
@@ -302,10 +307,14 @@ def _verify(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
             )
             # One compile serves every setting it is held at.
             results = _held(verify, resolved, compile_processor(resolved))
-        except (AddressError, UnsupportedOpError) as exc:
+        except AddressError:
+            # The request refused an exposure ahead of the transform's own,
+            # counted under one key so the census groups every such transform.
+            refusals.append((label, [DOUBLED_EXPOSURE]))
+            continue
+        except UnsupportedOpError as exc:
             # An emitter refused a parameter rather than an op type, which the
-            # check above cannot see, or the request refused an exposure ahead
-            # of the transform's own. Still a refusal, not a failure.
+            # check above cannot see. Still a refusal, not a failure.
             refusals.append((label, [str(exc)]))
             continue
 
