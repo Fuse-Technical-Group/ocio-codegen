@@ -4,19 +4,32 @@
 > | [ROADMAP.md](ROADMAP.md) (planned work)
 
 Compile an [OpenColorIO](https://opencolorio.org) transform into an ONNX
-graph.
+graph, a fused CUDA kernel, or both.
 
 OCIO is the industry's color transform database — every camera vendor's
 log encoding, every ACES working space, every display transform. Its
 execution targets are all shading languages: GLSL, HLSL, Cg, MSL, OSL.
 Each one needs a graphics context.
 
-A CUDA-resident real-time video pipeline has no graphics context. Today it
-has to choose between an OpenGL interop round trip on every frame, a baked
-LUT that cannot carry a live parameter, or reimplementing vendor curves by
-hand. `ocio-codegen` compiles the transform instead, to a portable graph that
-runs under ONNX Runtime, TensorRT, or anything else that reads ONNX — with
-no graphics context, and no OCIO dependency at execution time.
+A CUDA-resident real-time image pipeline, such as video playback, a
+compositor, a renderer's output stage or a model's pre- and post-processing,
+has no graphics context. Without one, it has to choose between an OpenGL
+interop round trip on every frame, a baked LUT that cannot carry a live
+parameter, or reimplementing vendor curves by hand. `ocio-codegen` compiles
+the transform instead. Neither artifact it writes needs a graphics context
+or OCIO at execution time:
+
+- **An ONNX graph** runs under ONNX Runtime, TensorRT, or anything else
+  that reads ONNX, on any device. It merges into a model's own graph, so
+  the executor fuses color with the network.
+- **A fused CUDA kernel** runs the whole transform as one pass on an NVIDIA
+  device, on the stream the pipeline already uses.
+
+For a short chain of ops, the two cost the same, because a graph executor
+fuses the chain into one pass anyway. The ACES 2.0 display renders split
+the graph into segments that no executor rejoins, so there the kernel
+costs under a thirtieth of the graph. `ocio-codegen bench` measures both on
+the device in use, so the choice between them rests on a number.
 
 OCIO stays the authority for what a transform *is*. This project only
 changes what can execute it.
@@ -83,8 +96,9 @@ ocio-codegen census [--config URI]
 
 ## Usage
 
-Compile a color space pair or a display view. `--verify` holds the graph
-against OCIO's CPU processor before writing it:
+Compile a color space pair or a display view. `-o` writes the graph and
+`--cuda` writes the kernel; name either or both. `--verify` holds every
+artifact against OCIO's CPU processor before writing anything:
 
 ```sh
 ocio-codegen compile --from "Log3G10 REDWideGamutRGB" --to ACES2065-1 -o graph.onnx --verify
@@ -93,25 +107,25 @@ ocio-codegen compile --display "Rec.2100-HLG - Display" --view "Video (colorimet
 ocio-codegen compile --display "sRGB - Display" --view "ACES 2.0 - SDR 100 nits (Rec.709)" -o aces.onnx
 ```
 
-`--cuda` writes a second artifact beside the graph: the same transform as
-one fused CUDA kernel, transpiled from the shader OCIO's own GPU renderer
-emits. It exists for the transform class that defeats graph executors —
-the ACES 2.0 display renders cost 9 ms at 4K under TensorRT and 0.26 ms as
-the fused kernel on the same GPU. The `.cu` file is self-contained: NVRTC
-compiles it with `--use_fast_math` and no include paths, and it exposes
-planar RGB `apply_f32`/`apply_f16` entry points. With `--verify`, the
-kernel is also compiled, run, and held against the CPU processor, which
-needs a CUDA device and the `cuda` extra. Across the pinned config, 119 of
-159 transforms produce a kernel that compiles and verifies; the other 40
-carry a 1D LUT the transpiler refuses, and the graph serves them:
+The kernel is transpiled from the shader OCIO's own GPU renderer emits, so
+its math has the same author as the graph's. The `.cu` file is
+self-contained: NVRTC compiles it with `--use_fast_math` and no include
+paths, and it exposes planar RGB `apply_f32`/`apply_f16` entry points.
+Verifying a kernel compiles, runs and holds it against the CPU processor,
+which needs a CUDA device and the `cuda` extra. Every one of the pinned
+config's 159 transforms produces a kernel that compiles and verifies:
 
 ```sh
 ocio-codegen compile --display "sRGB - Display" --view "ACES 2.0 - SDR 100 nits (Rec.709)" \
-    -o aces.onnx --cuda aces.cu --verify
+    --cuda aces.cu --verify
+ocio-codegen compile --from "Log3G10 REDWideGamutRGB" --to ACEScg \
+    -o red.onnx --cuda red.cu --verify
 ```
 
 A transform carrying an op the compiler does not emit is refused, naming
-the op, the transform and its endpoints, and exits non-zero:
+the op, the transform and its endpoints, and exits non-zero. The kernel
+refuses the same way for a shader it cannot transpile, such as one carrying
+a 3D LUT:
 
 ```text
 GradingPrimary is not emitted by this compiler, so 'ACES2065-1 -> a graded space' is refused rather than approximated
@@ -199,13 +213,31 @@ points rather than values. Each refuses by name, like any other op this
 compiler does not emit, until a consumer needs curve-based grading rather
 than CDL.
 
+## Choosing an artifact
+
+`bench` times both artifacts at 4K float32 on the GPU, for every transform
+in a config or for one request named the way `compile` names it. The graph
+runs under ONNX Runtime's TensorRT execution provider where it loads, and
+its CUDA provider otherwise:
+
+```sh
+ocio-codegen bench --display "sRGB - Display" --view "ACES 2.0 - SDR 100 nits (Rec.709)"
+ocio-codegen bench --output cost.md
+```
+
+Each row reports the median frame time of each artifact and which costs
+less. The report heads with the device, the execution provider and the
+library versions, because each one moves the numbers. `bench` needs the
+`bench` extra, which installs `onnxruntime-gpu` in place of `onnxruntime`.
+
 ## Verification
 
-OCIO's own CPU processor is the oracle. Every emitted graph is
+OCIO's own CPU processor is the oracle. Every emitted graph and kernel is
 property-tested against it over a generated input lattice — out-of-range
 values, values either side of zero, and every op's breakpoints — and must
-agree within 2e-5 absolute or 1e-4 relative, whichever is looser. Both
-bounds are needed: these transforms cross zero, where a relative measure is
+agree within 2e-5 absolute or 1e-4 relative, whichever is looser. A kernel
+is held to 2e-4 and 1e-3, because GPU transcendentals aren't the CPU's
+math library. Both bounds are needed: these transforms cross zero, where a relative measure is
 meaningless, and they also reach 1e8, where an absolute one is.
 
 Coverage is asserted rather than sampled: every transform in a config
@@ -233,9 +265,9 @@ file's terms, not this compiler's. Point it at configs you would run
 ## Status
 
 Op coverage is complete for the pinned config: every one of its 159
-transforms compiles and verifies against OCIO's CPU processor — the
-closed-form ops, the sampled lookups, and both `FixedFunction` styles,
-including the ACES 2.0 display renderings. A grade is live: exposure,
+transforms compiles to both artifacts, and each verifies against OCIO's CPU
+processor — the closed-form ops, the sampled lookups, and both
+`FixedFunction` styles, including the ACES 2.0 display renderings. A grade is live: exposure,
 contrast, gamma, and the ASC CDL quartet emit as graph inputs, each swept
 against the oracle rather than checked at its default. The curve-shaped
 `GRADING_*` families are deferred until a consumer needs one, and refuse by
