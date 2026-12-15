@@ -95,12 +95,21 @@ baseline of known violations exists.
   backed by an initializer as a constant, so under either the live
   parameters (§spec:dynamic-properties) run at their stored defaults
   whatever value the session binds. The suite holds that as an expected
-  failure on those two providers.
-- When a log decode overflows float32, the graph's ACES 2.0 render answers
-  1 or NaN where OCIO answers 0. Eleven of the pinned config's 18
-  log-encoded spaces reach it through an ACES 2.0 view, so a camera-log
-  pixel far above the camera's range renders wrong in the graph; the kernel
-  agrees. The suite holds those eleven as expected failures (issue #44).
+  failure on those two providers (issue #46).
+- When a log decode overflows float32, OCIO's reference answers 0 because
+  its 4x4 matrices multiply the infinite channel by zero in the alpha row,
+  and the NaN alpha reaches the color through the next matrix (OpenColorIO
+  issue #166). The kernel is OCIO's shader and inherits that answer. The
+  graph's 3x3 matrices answer 1, an overflowed highlight rendered white,
+  and where a matrix row computes inf - inf the graph's clamp passes NaN
+  where OCIO's answers 0. Eleven of the pinned config's 18 log-encoded
+  spaces reach the overflow through an ACES 2.0 view, at log values near 10
+  or above, which no camera records. The suite holds those eleven as
+  expected failures (issue #44).
+
+  *Why*: matching the reference means reproducing an upstream artifact in
+  the graph, which would trade a white highlight for a black one, so the
+  disagreement is recorded rather than fixed.
 - A config names arbitrary LUT files, so compiling a config from an
   untrusted source embeds files it can read into the artifact. Configs
   reach the compiler from their operator, so no outside party reaches it.
