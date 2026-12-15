@@ -1,3 +1,11 @@
+# [0.9.0](https://github.com/Fuse-Technical-Group/ocio-codegen/compare/v0.8.0...v0.9.0) (2026-12-15)
+
+
+### Features
+
+* run every node of a verified graph on the GPU, in full float32 ([8ea603c](https://github.com/Fuse-Technical-Group/ocio-codegen/commit/8ea603c0179a194897512dfe8e467ff3a7edf441))
+* verify the graph and the kernel on the bench GPU ([36ea5bd](https://github.com/Fuse-Technical-Group/ocio-codegen/commit/36ea5bd6d4d422945ad5fdf6961243b036d8d8e7))
+
 # [0.8.0](https://github.com/Fuse-Technical-Group/ocio-codegen/compare/v0.7.0...v0.8.0) (2026-12-15)
 
 
