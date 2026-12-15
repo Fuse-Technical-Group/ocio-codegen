@@ -101,6 +101,8 @@ def test_the_supported_set_is_read_off_the_registry():
         "Lut1D",
         "FixedFunction[REC2100_SURROUND]",
         "FixedFunction[ACES_OUTPUT_TRANSFORM_20]",
+        "FixedFunction[ACES_RGB_TO_JMH_20]",
+        "FixedFunction[ACES_GAMUT_COMPRESS_20]",
         "ExposureContrast",
         "CDL",
     }
@@ -193,9 +195,10 @@ def test_an_empty_op_list_is_a_graph_rather_than_a_refusal(config):
 def test_a_parameter_refusal_is_the_same_exception_type(bare):
     """An emitter refuses a parameter it has no path for. A caller catching a
     refusal should not have to care which layer raised it."""
-    transform = OCIO.ExponentTransform()
-    transform.setNegativeStyle(OCIO.NEGATIVE_CLAMP)
+    transform = OCIO.ExponentWithLinearTransform()
+    transform.setGamma([2.4, 2.4, 2.4, 1.0])
+    transform.setOffset([0.0, 0.0, 0.0, 0.0])
     resolved = bare(transform)
     assert unsupported_ops(resolved.processor) == []
-    with pytest.raises(UnsupportedOpError, match="negative style CLAMP"):
+    with pytest.raises(UnsupportedOpError, match="zero offset"):
         compile_processor(resolved)

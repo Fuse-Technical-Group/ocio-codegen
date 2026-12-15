@@ -9,9 +9,10 @@ maintained by the people who define them. Its execution targets are
 shading languages — OCIO 2.5 emits GLSL (six variants), HLSL, Cg, MSL, and
 OSL. Every one of them needs a graphics context.
 
-A CUDA-resident real-time video pipeline has no graphics context, and
-acquiring one to run a 3×3 matrix is not a trade worth making. Such a
-pipeline has three options today, all bad:
+A CUDA-resident real-time image pipeline — video playback, a compositor, a
+renderer's output stage, a model's pre- and post-processing — has no
+graphics context, and acquiring one to run a 3×3 matrix is not a trade
+worth making. Such a pipeline has three options today, all bad:
 
 - **Interop with OpenGL** — a GL context beside CUDA and a texture round
   trip on every frame, to run arithmetic the GPU is already holding data
@@ -22,14 +23,129 @@ pipeline has three options today, all bad:
 - **Reimplement the math** — unbounded work against per-vendor curves,
   and unverifiable against the reference.
 
-`ocio-codegen` compiles an OCIO transform into an ONNX graph. The graph runs
-wherever ONNX runs — ONNX Runtime, TensorRT, or a consumer's own executor
-— with no graphics context, and with no OCIO dependency at execution
-time. OCIO remains the authority for what a transform *is*; this project
-only changes what it can be executed by.
+`ocio-codegen` compiles an OCIO transform into two artifacts: an ONNX graph,
+which runs wherever ONNX runs — ONNX Runtime, TensorRT, or a consumer's own
+executor — and a fused CUDA kernel, which runs as one pass on an NVIDIA
+device. Neither needs a graphics context or OCIO at execution time. The
+consumer picks the artifact that fits its pipeline (§spec:emitted-graph),
+from measured cost (§spec:artifact-cost). OCIO remains the authority for
+what a transform *is*; this project only changes what it can be executed
+by.
+
+## Architecture §spec:architecture
+*Status: in progress*
+
+The compiler meets the eight-principle architecture baseline as follows.
+OCIO is the domain's source of truth, so modules reading an OCIO processor
+are domain code; the runtime, the CUDA driver and the filesystem are the
+outside world.
+
+| Principle | Mechanism | Enforced by |
+| --- | --- | --- |
+| Policy apart from mechanism | onnxruntime and the CUDA bindings load lazily, inside the functions that execute; the CLI alone writes artifacts | review |
+| Dependencies point inward | core modules never import the CLI | review |
+| Replaceable boundaries | one lazy import site per executor | review |
+| Isolated side effects | `GraphBuilder` and parameter binding work on plain values | review |
+| Explicit domain | frozen dataclasses: `Resolved`, `Grade`, `Tolerance`, `Comparison`, `Census`, and the ACES 2.0 parameter records | review |
+| One source of truth | the emitter registry alone decides what compiles (§spec:op-coverage) | review |
+| Grouped by reason to change | a module per concern: addressing, emission, ACES 2.0 tables, oracle, CUDA, GPU runtime, census, bench | review |
+| Explicit wiring | the CLI and the public API resolve a request and pass it down | review |
+
+**Entry points**: the `ocio-codegen` command (`compile`, `verify`, `census`,
+`bench`)
+and the public API (`compile_colorspaces`, `compile_display_view`,
+`parameters`, `verify`).
+
+**External systems**: OCIO, read through `addressing` for configs and
+processors; onnxruntime, through `oracle.run_graph` on the CPU and through
+`gpu_runtime` on a GPU execution provider, which `bench` and the GPU
+verification share; the CUDA driver and NVRTC, through
+`cuda`; the filesystem, through the CLI.
+
+**Checkers**: the `python` job in `quality.yml` runs `tools/ci.sh`, which
+runs `ruff check`, `ruff format --check` and pytest. No type checker or
+import contract runs, so every principle above rests on review, and no
+baseline of known violations exists.
+
+**Recorded gaps**:
+
+- OCIO is called from six modules, and emitters take live OCIO transforms,
+  so no test runs an emitter or the ACES 2.0 table reader without OCIO.
+- `cuda` imports the oracle, so kernel generation depends on the
+  verification harness, and one module holds transpiling, compiling and
+  launching, so a change to one risks the others.
+- The emitter registry is a global filled by decorators at import, so
+  what compiles depends on import side effects.
+- `__version__` is set in the package root before its imports because
+  `addressing` reads it, so reordering those imports breaks startup.
+- `Resolved.endpoints` is formatted text, and the grade style is a string
+  defined in two modules, so callers re-parse text and the two definitions
+  can drift.
+- `verify` in the CLI builds its request by hand and drops the target's
+  encoding, so its artifacts carry different metadata from `compile`'s.
+- `emitters` is 2,500 lines covering every op family, so unrelated op
+  changes collide in one file.
+- `census` prints from the library, so its report is unavailable without
+  standard output.
+- The kernel and GPU-provider tests skip without a usable CUDA runtime or
+  GPU execution provider, which the hosted runners lack, so CI compiles
+  every kernel and executes none, and holds the graph on the CPU only;
+  neither do the cost measurements run there (§spec:artifact-cost).
+- When a log decode overflows float32, the graph's ACES 2.0 render answers
+  1 or NaN where OCIO answers 0. Eleven of the pinned config's 18
+  log-encoded spaces reach it through an ACES 2.0 view, so a camera-log
+  pixel far above the camera's range renders wrong in the graph; the kernel
+  agrees. The suite holds those eleven as expected failures (issue #44).
+- A config names arbitrary LUT files, so compiling a config from an
+  untrusted source embeds files it can read into the artifact. Configs
+  reach the compiler from their operator, so no outside party reaches it.
 
 ## What the compiler emits §spec:emitted-graph
 *Status: complete*
+
+Two artifacts per transform, from one resolved request: an ONNX graph and a
+fused CUDA kernel. They share the request, the provenance, the three-channel
+interface and the reference they are verified against (§spec:verification),
+and they differ in where they run and what they cost:
+
+| | ONNX graph | CUDA kernel |
+| --- | --- | --- |
+| Runs on | any ONNX executor: ONNX Runtime on CPU or GPU, TensorRT, DirectML | an NVIDIA device, after NVRTC compiles it |
+| Composes with | other ONNX graphs, so an executor fuses the transform into a model | the consumer's own launches on its stream |
+| Live parameters | every property §spec:dynamic-properties emits, as graph inputs | the grade and the exposure, as by-value arguments |
+| Pinned config coverage | 159 of 159 transforms | 159 of 159 transforms |
+
+`compile` writes the artifacts its request names, the graph, the kernel or
+both, and refuses a request that names neither. `--verify` holds each
+written artifact against the oracle before anything is written, so a
+consumer that takes only the kernel neither pays for nor depends on the
+graph's executor.
+
+*Why two targets*: the graph runs wherever ONNX runs, and it merges into
+a model's graph so the executor fuses color with the network; a kernel
+offers neither the portability nor the merge. As a standalone transform,
+the graph costs more on every executor measured. ONNX Runtime's CUDA
+provider pays a frame pass per node. TensorRT and TensorRT-RTX fuse more,
+yet a log curve and a matrix still take two to three times the kernel's
+time, and only an
+identity transform ties, at the memory-bandwidth floor both share. The
+ACES 2.0 display renders split the graph into segments no executor
+rejoins (§spec:cuda-kernel). No one artifact serves every consumer, so the
+compiler emits both and §spec:artifact-cost reports which costs less, per
+transform, on the consumer's device. *Rejected*: carrying the kernel inside
+the graph as a custom op, which ties the graph to one executor's plugin ABI
+and gives up the portability that is the graph's reason to exist.
+
+The interface carries three channels. No transform in the pinned config
+touches alpha — every matrix carries an identity alpha row, every exponent
+an alpha term of 1 — yet OCIO's own RGBA path still runs alpha through
+that identity arithmetic and perturbs it by roughly 3e-6 at float32.
+Alpha therefore bypasses both artifacts rather than flowing through them,
+and a consumer holding RGBA carries it alongside, unchanged. Widening the
+interface to four channels for a caller's convenience stays open; alpha
+bypassing the arithmetic does not.
+
+### ONNX graph
 
 A single ONNX graph per transform: a channels-first float image tensor in,
 the same shape out, with spatial dimensions free so one graph serves every
@@ -42,35 +158,22 @@ consumer reads them to identify what an artifact was compiled from, and a
 consumer may read them off a model stored long before it runs. The
 prefix is an artifact format rather than the package name, and keeps the
 project's former name for that reason. It shall change only with a format
-version, so a model emitted before a rename stays readable.
-
-The tensor carries three channels. No transform in the pinned config
-touches alpha — every matrix carries an identity alpha row, every exponent
-an alpha term of 1 — yet OCIO's own RGBA path still runs alpha through
-that identity arithmetic and perturbs it by roughly 3e-6 at float32.
-Alpha therefore bypasses the graph rather than flowing through it, and a
-consumer holding RGBA carries it alongside, unchanged. Widening the
-interface to four channels for a caller's convenience stays open; alpha
-bypassing the arithmetic does not.
+version, so a model emitted before a rename stays readable. The kernel's
+source carries the same keys in its header comment.
 
 **ONNX, not a framework.** ONNX is a portable IR with multiple mature
 executors, so a consumer picks its own runtime and inherits that runtime's
-fusion. A 1×1 convolution followed by a short elementwise chain is
-memory-bandwidth bound and fuses to a single pass — the same place a
-hand-written kernel lands. That holds for the short chains most transforms
-are; where it measurably breaks — the ACES 2.0 display renders, whose
-table lookups split the graph into memory-bound segments no executor
-rejoins — §spec:cuda-kernel carries the difference.
+fusion.
 
 *Rejected*: emitting **torch**, which couples every consumer to one
 framework for math that is framework-independent, and which has no
 counterpart anywhere in OCIO's own architecture. *Rejected for now*: a
 `GPU_LANGUAGE_CUDA` target contributed to OCIO itself, which is a coherent
 idea and follows the path Metal took — but it is a C++ backend to
-maintain, and it still leaves each consumer compiling and loading kernels.
-That contribution stays open as a complement, not a substitute: it serves
-consumers who want OCIO in-process, where this project serves consumers
-who want the transform as a portable artifact.
+maintain, and it serves consumers who link OCIO in-process. That
+contribution stays open as a complement: this project serves consumers who
+want the transform as an artifact with no OCIO dependency at execution
+time.
 
 ## Op coverage §spec:op-coverage
 *Status: complete*
@@ -200,6 +303,18 @@ takes the channels apart after the second matrix and puts them back
 together before the third. Its nine parameters expand at compile time into
 four matrices, a tone curve, two compressions, and three hue-indexed
 tables; only the arithmetic reaches the graph.
+
+**`ACES_RGB_TO_JMH_20` and `ACES_GAMUT_COMPRESS_20` emit two of those stages
+alone.** No transform in the pinned config carries them. A display config
+generated from measurements does, for a view that keeps light radiometric
+inside a display's gamut and compresses only at its edge: into the model,
+the compressor, and the model inverted back out. The compressor takes the
+output transform's nine parameters, and OCIO builds it from the same input
+and reach gamuts and the same tables, so it resolves through the same
+expansion and emits through the same compression stage. Only its forward
+direction shall emit. *Why*: OCIO inverts the compressor by solving its
+approximation twice, and running the forward path for an inverse request
+would approximate a display rendering.
 
 That expansion is read off OCIO's renderer rather than off the published
 ACES 2.0 description, which differs from it exactly where a difference is
@@ -341,6 +456,23 @@ answers 1.4987. A flag is cleared where it makes the reference less
 accurate. Reaching a coverage number by loosening the oracle is a failure,
 not a pass, and so is tightening it past the reference.
 
+**The reference is OCIO within one ulp of the input.** A graph answer
+agrees if it lies within the tolerance of the interval OCIO's own answers
+span across the sample and each channel nudged one float32 ulp either way.
+The tolerance and the evidence floor still read the reference at the sample
+itself. *Why*: where a transform is ill-conditioned, two correct float32
+evaluations round to answers one input ulp apart, and the distance between
+them can exceed the tolerance. The ACES 2.0 gamut compressor at 1000 cd/m²
+onto P3, sampled just under its limiting lightness, moves colourfulness by
+0.12% per ulp of lightness; OCIO's CPU path answered the neighbouring ulp's
+value on one machine and the sample's own on another, so a fixed tolerance
+failed a correct graph on one of them. Across the pinned config's 159
+transforms and about 200,000 compared samples, no sample agrees only
+through the band, so it relaxes nothing where the arithmetic is
+well-conditioned. *Alternatives rejected*: a looser global tolerance
+weakens every comparison to admit one sample, and dropping the sample
+discards evidence (§spec:evidence-floor).
+
 *Why an oracle rather than reference constants*: the failure mode here is
 not a wrong constant, it is a subtly wrong *interpretation* — a direction
 inverted, a breakpoint on the wrong side, a LUT indexed by `n` where the
@@ -352,18 +484,27 @@ Coverage is asserted, not sampled: for every color space pair in the
 pinned config, the compiler either emits a verified graph or refuses with
 a named op. All 159 verify.
 
-**The graph is also held on the device a consumer runs it on.** ONNX
-Runtime's CUDA executor runs the same lattice against the same reference,
-at the kernel's bound (`cuda.GPU_TOLERANCE`), because GPU transcendentals
-are not libm whichever executor issues them. Every node runs on the device
-or the session fails: ONNX Runtime otherwise places a node its provider
-cannot run on the CPU, and agreement would then certify the CPU. TF32 is
-off, because ONNX Runtime enables it by default and it rounds the 1×1
-convolution's inputs to a 10-bit mantissa, which is a consumer's precision
-choice rather than a property of the graph. The CUDA executor has no `Atan`
-kernel, so the transforms whose graphs carry one, every ACES 2.0 view, are
-refused there rather than verified; their count is pinned, and every other
-graph agrees on the device (§road:cuda-atan).
+On a GPU, the suite also runs every one of those graphs under the
+environment's GPU execution provider, TensorRT-RTX, TensorRT or CUDA, and
+holds it at the kernel's tolerance, because the provider's arithmetic is
+the device's (§spec:cuda-kernel). *Why each provider*: each compiles and
+fuses the graph its own way, so agreement on the CPU says nothing about
+the executor a consumer runs.
+
+- Every node runs on the GPU provider, or the session fails. ONNX Runtime
+  otherwise places a node its provider cannot run on the CPU, and
+  agreement would then certify the CPU under the provider's name.
+- TF32 is off, because ONNX Runtime's CUDA provider enables it by default
+  and it rounds the 1×1 convolution's inputs to a 10-bit mantissa, which
+  is a consumer's precision choice rather than a property of the graph.
+- Under TensorRT-RTX and TensorRT all 159 agree. The CUDA provider has no
+  `Atan` kernel, so it refuses the 24 graphs that carry one, every ACES 2.0
+  view; the count is pinned, and the other 135 agree (§road:cuda-atan).
+
+The pinned-config sweep renders every view from the reference space, so it
+never hands a view the overflowed pixel a log decode produces. A display
+view rendered from each of the config's 18 log-encoded spaces is held as
+well, by the graph on the CPU and on a GPU provider, and by the kernel.
 
 ### What counts as evidence §spec:evidence-floor
 
@@ -496,48 +637,58 @@ about the consumer's executor, not about the reference.
 ## CUDA kernel §spec:cuda-kernel
 *Status: complete*
 
-A graph executor pays a full-frame memory pass per fusion segment, and the
-ACES 2.0 display renders carry a chain those executors cannot rejoin: at 4K
-on an RTX 6000 Ada, 9 ms under TensorRT against the 0.3 ms one fused pass
-costs. The gap is structural, not tunable — reduced precision recovers a
-fifth, and baking the render into a shaped `Lut3D` fails outright: the
-gamut compressor has near-cusp curvature that a 129³ lattice still misses
-by 0.13 in display space on saturated brights. So the one transform class
-that defeats the graph ships beside it as a second artifact: a fused CUDA
-kernel.
+The kernel is the whole transform as one fused pass, the compiler's second
+target (§spec:emitted-graph). A graph executor pays a full-frame memory
+pass per fusion segment, and the ACES 2.0 display renders carry a chain
+those executors cannot rejoin: at 4K on an RTX 6000 Ada, 6.7 to 8.4 ms under
+TensorRT and TensorRT-RTX against the 0.26 ms the kernel costs. The gap is structural, not
+tunable — reduced precision recovers a fifth, and baking the render into a
+shaped `Lut3D` fails outright: the gamut compressor has near-cusp curvature
+that a 129³ lattice still misses by 0.13 in display space on saturated
+brights.
 
 The kernel is not written here; it is transpiled from the shader OCIO's own
 GPU renderer emits for the same processor at the same optimization flags,
 so its math has the same author as the graph's and the two artifacts
 disagree only on arithmetic. The emitted `.cu` is self-contained — tables
 embedded as global-memory arrays, no includes, half conversion by PTX — and
-carries two planar RGB entry points, `apply_f32` and `apply_f16`. Alpha is
-absent for §spec:emitted-graph's reason. A consumer compiles the file with
-NVRTC and launches it on the stream its tensors already occupy; execution
-in production stays the consumer's concern (§spec:non-goals), and this
-module executes a kernel only to verify it.
+carries two planar RGB entry points, `apply_f32` and `apply_f16`. A
+consumer compiles the file with NVRTC and launches it on the stream its
+tensors already occupy; execution in production stays the consumer's
+concern (§spec:non-goals), and the compiler executes a kernel only to
+verify or measure it.
 
-The transpiler covers the dialect OCIO emits for closed-form transforms
-and nearest-sampled 1D tables, which is the ACES 2.0 family and every
-analytic transform. What falls outside is refused by name before anything
-is emitted, as ops are (§spec:op-coverage): a uniform, which is a dynamic
-property the kernel would bake stale (a graded render's CDL is not one: the
-kernel takes it as an argument, §spec:graded-render); and an interpolated or
-multi-dimensional texture, which is a LUT — the graph already carries
-those at full speed, so the refusal names the artifact that serves them.
+**Tables are sampled the way GL samples them.** OCIO publishes each `Lut1D`
+as a texture, and a table longer than a GL texture row (a half-domain
+table's 65536 entries, a uniform table past 4096) as a two-dimensional one
+whose rows wrap the table. The shader addresses that texture itself, so the
+kernel keeps OCIO's addressing and reproduces GL's sampling over the array:
+texel centres at half-integer coordinates, clamp to the edge, and nearest
+or bilinear weights as the texture declares. The weights are float32,
+where texture hardware filters with 8-bit fractions, so the kernel sits
+nearer the CPU reference than OCIO's own GPU path does. *Rejected*:
+indexing a half-domain table by the input's bit pattern, which is cheaper
+and is a second answer to OCIO's addressing — the compiler follows OCIO's
+shaders rather than inventing one (§spec:op-emission).
 
-Coverage is measured, as the op census is. Of the pinned config's 159
-transforms, 119 transpile, compile, and agree with the oracle; the other
-40 carry a `Lut1D` whose table OCIO publishes as a two-dimensional texture,
-and are refused. No transform transpiles and then fails to compile. The
-prelude generates every GLSL builtin form OCIO's GPU emitters write —
-componentwise math over `vec2`/`vec3`/`vec4`, the mixed vector and scalar
-forms, the comparisons — from one table, because the shader text decides
-which forms a transform reaches, and a missing overload surfaces only as an
-NVRTC error in whichever transform first reaches it. NVRTC compiles for a
-named architecture without a device, so the suite compiles all 119 kernels
-in CPU-only CI and pins both counts; executing them stays GPU-gated.
-Execution loads a cubin built for the device rather than PTX: the driver
+What the transpiler has no path for is refused by name before anything is
+emitted, as ops are (§spec:op-coverage): a uniform, which is a dynamic
+property the kernel would bake stale and which the graph takes as an input
+(a graded render's CDL and an exposed render's exposure are not uniforms:
+the kernel takes each as an argument, §spec:graded-render,
+§spec:exposed-render); and a three-dimensional texture, which neither
+artifact emits.
+
+Coverage is measured, as the op census is. All of the pinned config's 159
+transforms transpile, compile, and agree with the oracle. The prelude
+generates every GLSL builtin form OCIO's GPU emitters write — componentwise
+math over `vec2`/`vec3`/`vec4`, the mixed vector and scalar forms, the
+comparisons — from one table, because the shader text decides which forms
+a transform reaches, and a missing overload surfaces only as an NVRTC
+error in whichever transform first reaches it. NVRTC compiles for a named
+architecture without a device, so the suite compiles all 159 kernels in
+CPU-only CI and pins the count; executing them stays GPU-gated. Execution
+loads a cubin built for the device rather than PTX: the driver
 JIT-compiles PTX, and a driver older than the NVRTC that emitted it refuses
 that PTX even within one CUDA major, while a cubin needs no JIT.
 
@@ -553,6 +704,47 @@ because divergent indices serialize the constant cache 32-way, at five
 times the kernel's cost; and float literals carry suffixes because one
 unsuffixed literal drops an expression chain to double-precision
 arithmetic.
+
+## Artifact cost §spec:artifact-cost
+*Status: complete*
+
+A consumer choosing between the graph and the kernel needs the cost of
+each, on its device, for its transform. `ocio-codegen bench` measures both
+for every transform in a config, or for one request named the way
+`compile` names it, and reports per transform the time each artifact takes
+per frame and which costs less.
+
+- The report names the device, the frame size, the graph's execution
+  provider and the ONNX Runtime and OCIO versions, because each moves the
+  numbers.
+- The graph runs under ONNX Runtime on a GPU execution provider. Where
+  NVIDIA's TensorRT-RTX plugin is installed, the graph runs under it;
+  otherwise under TensorRT where it loads, and CUDA after that. The plugin
+  and onnxruntime-gpu install the same module, so one environment measures
+  one of the two. With no GPU provider the command refuses,
+  because a CPU graph beside a GPU kernel measures the device rather than
+  the artifact. ONNX Runtime falls back to the CPU without raising, so the
+  provider checked is the one the session reports it runs on.
+- Both artifacts read one seeded frame of uniform values in `[0, 1]`, at
+  float32 planar RGB, 3840×2160 unless `--size` names another size, with
+  input and output resident on the device. The time is
+  the median wall time of a synchronized run, after warm-up runs, so
+  engine builds and module loads stay out of it.
+- An artifact that refuses the transform is a row stating the refusal, as
+  in the `verify` sweep, and a transform with one artifact has no winner.
+- `--output PATH` writes the report as a Markdown table, so a run is kept
+  beside the config it measured (§road:coverage-report).
+
+*Why a command rather than numbers in this document*: the cost depends on
+the device, the executor and the driver, so a number quoted here is true of
+one machine. The command reproduces the measurement wherever the consumer
+runs; the README quotes one run and names its machine. *Why ONNX Runtime*:
+it is already the oracle's executor, and its TensorRT and TensorRT-RTX
+providers reach TensorRT's fusion without a second binding. *Why
+TensorRT-RTX beside TensorRT*: consumers run both, and the two compilers
+fuse the same graph differently, so one's figure does not stand for the
+other's. *Why not timed in CI*: the
+hosted runners have no GPU (§spec:architecture).
 
 ## Graded render §spec:graded-render
 *Status: complete*
@@ -592,6 +784,66 @@ answers zero; at its identity OCIO also removes the unclamped CDL outright,
 while the graph's `luma + 1 * (x - luma)` rounds wherever channels differ by
 orders of magnitude. Both are measured, and the style waits on the first
 (§road:unclamped-grade).
+
+## Exposed render §spec:exposed-render
+*Status: complete*
+
+An operator adjusting a picture's brightness for the room, or a show placing
+scene white at a chosen luminance on a display it photographs, scales
+scene-linear light ahead of the render while the picture plays. A request
+names an exposure, and the graph leads the requested transform with OCIO's
+`ExposureContrast` in its linear style, its exposure left live as the
+`EXPOSURE` input §spec:dynamic-properties defines and its contrast and gamma
+at their identity.
+
+- A request for any pair of spaces names an exposure, a same-space request
+  included, so a consumer places one gain ahead of several renders.
+- At an `EXPOSURE` of 0 the exposed graph agrees with the unexposed
+  transform, and at `e` stops it agrees with OCIO's processor led by the same
+  exposure, at the verification tolerance (§spec:verification).
+- Scene-linear values above 1.0 pass through the gain unclamped.
+- The graph records the exposure under the `exposure` metadata key, so a
+  consumer reads that the artifact takes the input.
+- The CUDA kernel takes the exposure as a by-value argument, in stops, as it
+  takes the grade, under its own entry points (`apply_exp_*`, and
+  `apply_exp_cdl_*` led by both), so a consumer changes it between launches
+  with nothing to upload and the fused kernel stays the path for a live
+  exposure. *Why not the graph alone*: a graph executor that compiles an
+  engine may fold an initializer-backed input into a constant, which leaves
+  the input fed and the picture unmoved, and the graph pays a full-frame
+  memory pass per fusion segment where the kernel pays one.
+- The exposure is the graph's one new input: its contrast and gamma are
+  fixed at their identity, not knobs a consumer could turn unverified.
+- A transform already carrying its own `ExposureContrast` refuses an
+  exposure, because the two would contend for the one `EXPOSURE` input and
+  the config's own would move to a name its consumer never binds.
+- The exposure leads any grade as well as the render, so a graded render
+  takes both.
+
+`compile --exposure` holds each artifact it writes at 0 and at ±2.5 stops
+before writing them, and `verify --exposure` holds every transform in the config at the same
+settings. A sweep from -6 to +6 stops in quarter steps finds one sample
+outside the tolerance at two settings, -3.25 and -4.25, each in one ACES 2.0
+PQ HDR view onto Rec.2020. The gain there is bit-exact with OCIO's, and the
+unexposed render disagrees at the same scaled input, so the residual is the
+render's at an input the stock lattice does not sample.
+
+**The exposure is not part of the processor.** OCIO folds an exposure at its
+identity into nothing and bakes any other setting into the op, as it does a
+CDL (§spec:graded-render). So the request names the exposure rather than a
+transform, the resolved processor carries the render alone, and the compiler
+emits the `ExposureContrast` ahead of it through the emitter
+§spec:dynamic-properties already verifies.
+
+*Why the linear style*: the gain applies to scene-linear light, where 2^e
+stops is the photometric meaning of exposure, and only the linear style
+multiplies by it with no curve. *Why a graph input rather than a kernel
+argument*: the kernel takes no uniforms beyond the grade's by-value
+argument, and the consumer this serves places the gain in a node of its
+own, where one multiply costs one pass. *Rejected*: the graded render's
+CDL slope, which carries the same gain but in the `ASC` style, the one a
+graded render offers, clamps to the unit interval and discards every
+highlight above scene white (§road:unclamped-grade).
 
 ## Non-goals §spec:non-goals
 *Status: complete*

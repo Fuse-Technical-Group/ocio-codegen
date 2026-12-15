@@ -25,9 +25,9 @@ evaluated identity has to round the same way or skip the same way.
 
 Publish the compiler as an installable package with the oracle harness
 runnable by anyone (§spec:problem-statement). The audience is real-time
-CUDA-resident video, which has had no answer here; making the artifact
-easy to obtain and easy to check is most of what makes it useful to
-someone who is not us.
+CUDA-resident image pipelines, which have had no answer here; making the
+artifacts easy to obtain and easy to check is most of what makes them
+useful to someone who is not us.
 
 ### Distribution §road:distribution
 
@@ -37,10 +37,12 @@ the op coverage was measured against (§spec:op-coverage).
 
 ### Coverage report §road:coverage-report
 
-Emit the op census and the verify/refuse partition as a generated artifact
-per OCIO release, so a consumer reads what is supported from measurement
-rather than from prose (§spec:op-coverage, §spec:verification). This is
-also how an OCIO upgrade surfaces a new op: the partition changes.
+Emit the op census, the verify/refuse partition of each artifact, and one
+machine's cost table (§spec:artifact-cost) as a generated artifact per OCIO
+release, so a consumer reads what is supported, and which artifact to take,
+from measurement rather than from prose (§spec:op-coverage,
+§spec:verification, §spec:cuda-kernel). This is also how an OCIO upgrade
+surfaces a new op: the partition changes.
 
 ## CUDA executor coverage §road:cuda-executor
 
@@ -53,7 +55,7 @@ The 24 ACES 2.0 view graphs each carry one `Atan`, the hue angle, and the
 CUDA executor has no kernel for it, so those sessions are refused. Emit the
 angle from ops the executor places, held to the oracle at the graph's own
 tolerance, or take an ONNX Runtime release that adds the kernel; either way
-the pinned refusal count in `tests/test_cuda_provider.py` falls to zero.
+the pinned refusal count in `tests/test_gpu_graph.py` falls to zero.
 
 ## Apple GPU execution §road:apple-gpu
 

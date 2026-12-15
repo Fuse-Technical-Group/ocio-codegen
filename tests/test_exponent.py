@@ -24,7 +24,7 @@ PASS_THRU_INVERSE = ("ACES2065-1", "Gamma 1.8 Encoded Rec.709")
 
 PAIRS = (MIRROR_FORWARD, MIRROR_INVERSE, PASS_THRU_FORWARD, PASS_THRU_INVERSE)
 
-STYLES = (OCIO.NEGATIVE_MIRROR, OCIO.NEGATIVE_PASS_THRU)
+STYLES = (OCIO.NEGATIVE_MIRROR, OCIO.NEGATIVE_PASS_THRU, OCIO.NEGATIVE_CLAMP)
 
 EXPONENT = "Exponent"
 
@@ -132,9 +132,29 @@ def test_zero_is_where_the_sign_handling_switches(config, compile_bare):
     assert below_mirror != pytest.approx(below_pass_thru)
 
 
-def test_an_unhandled_negative_style_is_refused_by_name(config, compile_bare):
+def test_clamp_zeroes_the_negative_half_in_both_directions(config, compile_bare):
+    """``NEGATIVE_CLAMP`` powers ``max(0, x)``: a negative input reads zero
+    whichever way the op runs, and nothing clamps above. A display encoding
+    that clamps its gamma is how a measured display's view arrives."""
+    samples = np.array([[[[-0.5, 0.25, 4.0]]] * 3], dtype=np.float32)
+    forward = exponent_transform(2.0, style=OCIO.NEGATIVE_CLAMP)
+    inverse = exponent_transform(2.0, style=OCIO.NEGATIVE_CLAMP, inverse=True)
+    got_forward = run_graph(compile_bare(config.getProcessor(forward)), samples)
+    got_inverse = run_graph(compile_bare(config.getProcessor(inverse)), samples)
+    assert got_forward.ravel()[:3] == pytest.approx([0.0, 0.0625, 16.0], abs=1e-6)
+    assert got_inverse.ravel()[:3] == pytest.approx([0.0, 0.5, 2.0], abs=1e-6)
+
+
+def test_an_unhandled_negative_style_is_refused_by_name(
+    config, compile_bare, monkeypatch
+):
     """A style the compiler has no path for is refused rather than treated as
-    the nearest one it does: the two differ exactly where the style governs."""
+    the nearest one it does: the two differ exactly where the style governs.
+    OCIO accepts no other style on a plain exponent, so the refusal is reached
+    by withdrawing one the compiler emits."""
+    monkeypatch.setattr(
+        emitters, "EXPONENT_STYLES", (emitters.MIRROR, emitters.PASS_THRU)
+    )
     transform = exponent_transform(2.4, style=OCIO.NEGATIVE_CLAMP)
     with pytest.raises(UnsupportedOpError, match="CLAMP"):
         compile_bare(config.getProcessor(transform))

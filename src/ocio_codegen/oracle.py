@@ -22,7 +22,7 @@ import onnx
 import PyOpenColorIO as OCIO
 
 from ocio_codegen import emitters
-from ocio_codegen.addressing import IDENTITY_GRADE, OPTIMIZATION_FLAGS, Grade, Resolved
+from ocio_codegen.addressing import OPTIMIZATION_FLAGS, Grade, Resolved
 from ocio_codegen.builder import CHANNELS, INPUT
 from ocio_codegen.compiler import compile_processor
 
@@ -72,10 +72,6 @@ class Tolerance:
 
 
 TOLERANCE = Tolerance(absolute=2e-5, relative=1e-4)
-
-#: The ONNX Runtime execution provider a graph runs on unless the caller
-#: names another.
-CPU_PROVIDER = "CPUExecutionProvider"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -246,13 +242,38 @@ def cpu_reference(processor: OCIO.Processor, samples: np.ndarray) -> np.ndarray:
     )
 
 
+def reference_band(
+    processor: OCIO.Processor, samples: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """The lowest and highest finite answers OCIO gives within one float32 ulp
+    of each sample (§spec:verification).
+
+    Each channel is nudged one ulp down and one ulp up in turn, so the band
+    spans seven evaluations: the sample itself and its six neighbours. A
+    neighbour whose answer is not finite is left out, and the sample's own
+    answer is always in, so the band holds the reference wherever the
+    reference is finite.
+    """
+    samples = np.asarray(samples, dtype=np.float32)
+    want = cpu_reference(processor, samples)
+    low = np.where(np.isfinite(want), want, np.inf)
+    high = np.where(np.isfinite(want), want, -np.inf)
+    planes = np.reshape(samples, (np.shape(samples)[0], CHANNELS, -1))
+    for channel in range(CHANNELS):
+        for direction in (-np.inf, np.inf):
+            nudged = planes.copy()
+            nudged[:, channel] = np.nextafter(nudged[:, channel], np.float32(direction))
+            answer = cpu_reference(processor, nudged.reshape(np.shape(samples)))
+            finite = np.isfinite(answer)
+            low = np.where(finite, np.minimum(low, answer), low)
+            high = np.where(finite, np.maximum(high, answer), high)
+    return low, high
+
+
 def run_graph(
     model: onnx.ModelProto,
     samples: np.ndarray,
     parameters: Mapping[str, Any] | None = None,
-    *,
-    provider: str = CPU_PROVIDER,
-    provider_options: Mapping[str, str] | None = None,
 ) -> np.ndarray:
     """Execute an emitted graph over ``samples``.
 
@@ -265,11 +286,6 @@ def run_graph(
     from another, and at a matching shape that reports agreement — a graph
     certified on evidence it never produced, which is the one failure this
     module exists to prevent (§spec:verification).
-
-    ``provider`` names the ONNX Runtime executor, and it runs every node or
-    the session fails. ONNX Runtime otherwise places a node the provider
-    cannot run on the CPU, and a graph that agrees is then evidence about the
-    CPU under the accelerator's name.
     """
     # Executing a graph is the one thing here that needs the runtime; a
     # caller verifying a different executor (`cuda.verify`) compares against
@@ -280,13 +296,8 @@ def run_graph(
     if INPUT in bound:
         raise ValueError(f"{INPUT!r} is the image, not a live parameter")
 
-    options = ort.SessionOptions()
-    if provider != CPU_PROVIDER:
-        options.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
     session = ort.InferenceSession(
-        model.SerializeToString(),
-        options,
-        providers=[(provider, dict(provider_options or {}))],
+        model.SerializeToString(), providers=["CPUExecutionProvider"]
     )
     inputs = {
         name: np.asarray(value, dtype=np.float32) for name, value in bound.items()
@@ -301,8 +312,15 @@ def compare(
     samples: np.ndarray | None = None,
     *,
     tolerance: Tolerance = TOLERANCE,
+    band: tuple[np.ndarray, np.ndarray] | None = None,
 ) -> Comparison:
     """Hold the graph's output against the reference (§spec:verification).
+
+    ``band`` is `reference_band`'s answer for the same samples. Given, a
+    finite answer is measured by its distance from that interval rather than
+    from the reference alone, so an answer OCIO itself gives within one ulp of
+    the input agrees. The tolerance is still the reference's, and the class
+    match and the worst sample still read the reference.
 
     No sample is dropped (§spec:evidence-floor). Where both sides are finite
     the tolerance decides. Where either is not — some transforms overflow
@@ -331,7 +349,12 @@ def compare(
 
     w = want.ravel()[usable]
     g = got.ravel()[usable]
-    deviation = np.abs(g - w)
+    if band is None:
+        deviation = np.abs(g - w)
+    else:
+        low = np.asarray(band[0], dtype=np.float64).ravel()[usable]
+        high = np.asarray(band[1], dtype=np.float64).ravel()[usable]
+        deviation = np.maximum(np.maximum(low - g, g - high), 0.0)
     relative = np.divide(deviation, np.abs(w), out=np.zeros_like(w), where=w != 0)
     bound = tolerance.bound(w)
     over = deviation > bound
@@ -381,6 +404,7 @@ def verify(
     model: onnx.ModelProto | None = None,
     *,
     grade: Grade | None = None,
+    exposure: float | None = None,
 ) -> Comparison:
     """Hold a graph against the oracle, compiling one if none is given.
 
@@ -390,15 +414,16 @@ def verify(
     A graded request is held at ``grade``, its identity when none is given: the
     graph runs with its four live inputs bound to that setting, and the
     reference is OCIO's processor led by the same CDL (§spec:graded-render).
+    An exposed request is held at ``exposure`` stops the same way, 0 when none
+    is given (§spec:exposed-render).
     """
-    reference = resolved.processor
+    reference = resolved.led(grade=grade, exposure=exposure)
+    grade, exposure = resolved.settings(grade=grade, exposure=exposure)
     bound: dict[str, Any] = {}
-    if resolved.grade is not None:
-        grade = IDENTITY_GRADE if grade is None else grade
-        reference = resolved.graded(grade)
-        bound = grade_parameters(grade)
-    elif grade is not None:
-        raise ValueError(f"{resolved.endpoints!r} carries no grade to bind")
+    if grade is not None:
+        bound.update(grade_parameters(grade))
+    if exposure is not None:
+        bound[emitters.EXPOSURE] = [exposure]
     samples = lattice(reference)
     return compare(
         cpu_reference(reference, samples),
@@ -406,6 +431,7 @@ def verify(
             compile_processor(resolved) if model is None else model, samples, bound
         ),
         samples,
+        band=reference_band(reference, samples),
     )
 
 

@@ -1,3 +1,62 @@
+# [0.8.0](https://github.com/Fuse-Technical-Group/ocio-codegen/compare/v0.7.0...v0.8.0) (2026-12-15)
+
+
+### Features
+
+* **bench:** time both artifacts on the GPU and report the cheaper ([4e88c3d](https://github.com/Fuse-Technical-Group/ocio-codegen/commit/4e88c3d2263eabc9b635cccb79d792f6ac7b566b))
+* **bench:** time the graph under TensorRT-RTX beside TensorRT and CUDA ([f513f4a](https://github.com/Fuse-Technical-Group/ocio-codegen/commit/f513f4a57f345aadba006e91acd34344920b26a3))
+* **cli:** let compile write the graph, the kernel, or both ([e15fa99](https://github.com/Fuse-Technical-Group/ocio-codegen/commit/e15fa99548ea7901959395fcc78ffe9fa994e82f))
+* **cli:** name the graph flag --onnx, as --cuda names the kernel ([6fddc6b](https://github.com/Fuse-Technical-Group/ocio-codegen/commit/6fddc6ba01cee78fd8ae7e79a1cdbfd85a0d76ad))
+* **cuda:** sample linear and two-dimensional tables as GL does ([6ae5d07](https://github.com/Fuse-Technical-Group/ocio-codegen/commit/6ae5d0772b5cad9c366f6084b6afc14bb5932491))
+
+# [0.7.0](https://github.com/Fuse-Technical-Group/ocio-codegen/compare/v0.6.0...v0.7.0) (2026-12-15)
+
+
+### Features
+
+* **cuda:** take a live exposure as a kernel argument ([ae57f21](https://github.com/Fuse-Technical-Group/ocio-codegen/commit/ae57f216f9eeebe7178a57543384a48418009ad3))
+
+# [0.6.0](https://github.com/Fuse-Technical-Group/ocio-codegen/compare/v0.5.0...v0.6.0) (2026-12-14)
+
+
+### Bug Fixes
+
+* count doubled-exposure refusals under one census key ([7fa671a](https://github.com/Fuse-Technical-Group/ocio-codegen/commit/7fa671a35722e2a2558cd5ea1efcc0955790d278))
+* refuse a doubled exposure as a resolve error the CLI reports ([d14da2d](https://github.com/Fuse-Technical-Group/ocio-codegen/commit/d14da2d312b2f9e73d08ac71c3db65922bc12687))
+* take the exposure alone and refuse a transform holding its own ([c45904d](https://github.com/Fuse-Technical-Group/ocio-codegen/commit/c45904d73510dae896fa002de58d3d3dc5c39eca))
+
+
+### Features
+
+* lead any transform with a live linear exposure ([3b8098a](https://github.com/Fuse-Technical-Group/ocio-codegen/commit/3b8098af85b5f7f1322f2c598a0d1ff84c4ee563))
+
+# [0.5.0](https://github.com/Fuse-Technical-Group/ocio-codegen/compare/v0.4.0...v0.5.0) (2026-12-14)
+
+
+### Bug Fixes
+
+* hold a graph against OCIO within one ulp of its input ([64968a4](https://github.com/Fuse-Technical-Group/ocio-codegen/commit/64968a4a335a1cdaa6b35d6ceafa349595a2adc3))
+
+
+### Features
+
+* emit the ACES 2.0 appearance model and gamut compressor alone ([f9be5de](https://github.com/Fuse-Technical-Group/ocio-codegen/commit/f9be5de24dc15848cc87cab983e4b81fd466dfab))
+
+# [0.4.0](https://github.com/Fuse-Technical-Group/ocio-codegen/compare/v0.3.0...v0.4.0) (2026-12-14)
+
+
+### Features
+
+* emit an exponent's clamp negative style ([a55e69b](https://github.com/Fuse-Technical-Group/ocio-codegen/commit/a55e69bceac896353a23343ddba67c11b4045e7c))
+* record the target's OCIO encoding in the graph metadata ([098024d](https://github.com/Fuse-Technical-Group/ocio-codegen/commit/098024d088616f6bcb6dc40ffeb22978b073a6ce))
+
+# [0.3.0](https://github.com/Fuse-Technical-Group/ocio-codegen/compare/v0.2.1...v0.3.0) (2026-11-12)
+
+
+### Features
+
+* lead a display render with a live ASC CDL ([b8ff62d](https://github.com/Fuse-Technical-Group/ocio-codegen/commit/b8ff62d966f21d05fe9ce75aa703c5cd64f450bc))
+
 ## [0.2.1](https://github.com/Fuse-Technical-Group/ocio-codegen/compare/v0.2.0...v0.2.1) (2026-11-12)
 
 

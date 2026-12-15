@@ -41,6 +41,11 @@ LOG_FLOOR = float(np.finfo(np.float32).tiny)
 #: How OCIO's negative-value styles are named, with the enum prefix dropped.
 MIRROR = "MIRROR"
 PASS_THRU = "PASS_THRU"
+CLAMP = "CLAMP"
+
+#: The negative styles ``Exponent`` emits: every one OCIO accepts on a plain
+#: exponent, which rejects ``LINEAR``.
+EXPONENT_STYLES = (CLAMP, MIRROR, PASS_THRU)
 LINEAR = "LINEAR"
 
 #: A uniform ``Lut1D`` spans this and clamps outside it. OCIO exposes no
@@ -449,7 +454,7 @@ def emit_exponent(builder: GraphBuilder, transform: Any, x: str) -> str:
     gamma = _channels(transform.getValue())
     if _is_inverse(transform):
         gamma = [1.0 / value for value in gamma]
-    style = _negative_style(transform, (MIRROR, PASS_THRU))
+    style = _negative_style(transform, EXPONENT_STYLES)
     return _signed_power(
         builder, x, builder.per_channel("exponent_gamma", gamma), style
     )
@@ -478,8 +483,11 @@ def _signed_power(builder: GraphBuilder, x: str, exponent: str, style: str) -> s
     ONNX ``Pow`` yields NaN for a negative base, and ``Where`` evaluates both
     branches, so a raw ``Pow`` would poison the result whichever branch is
     selected. Taking ``Abs`` first keeps the base non-negative; the sign is
-    put back afterwards.
+    put back afterwards. ``CLAMP`` powers ``max(0, x)`` instead, so its
+    negative half is zero with no sign to restore.
     """
+    if style == CLAMP:
+        return builder.pow(builder.op("Relu", [x]), exponent)
     magnitude = builder.pow(builder.op("Abs", [x]), exponent)
     if style == MIRROR:
         return builder.mul(builder.op("Sign", [x]), magnitude)
@@ -1507,8 +1515,8 @@ def _resolve_output_transform(transform: Any) -> aces2.OutputTransform:
         return aces2.output_transform(transform)
     except DEGENERATE_PARAMETERS as exc:
         raise UnsupportedOpError(
-            "FixedFunction[ACES_OUTPUT_TRANSFORM_20] with these parameters is "
-            f"not emitted by this compiler: {exc}"
+            f"FixedFunction[{aces2.op_style(transform)}] with these parameters "
+            f"is not emitted by this compiler: {exc}"
         ) from exc
 
 
@@ -1668,35 +1676,220 @@ def emit_aces_output_transform(builder: GraphBuilder, transform: Any, x: str) ->
     # Back out through the limiting gamut's half of the model. The hue is
     # unchanged by everything above, so the cosine and sine taken on the way in
     # are the ones that rebuild the chromatic responses on the way out.
+    return _jmh_to_rgb(
+        builder, lightness_out, colourfulness_out, cosine, sine, params.outward
+    )
+
+
+def _jmh_to_rgb(
+    builder: GraphBuilder,
+    lightness: str,
+    colourfulness: str,
+    cosine: str,
+    sine: str,
+    model: aces2.Appearance,
+) -> str:
+    """OCIO's ``JMh_to_RGB`` through one gamut's half of the model, given the
+    hue as its cosine and sine."""
     return _matrix3(
         builder,
         "aces2_cone_to_rgb",
-        params.outward.cone_to_rgb,
+        model.cone_to_rgb,
         _cone_expand(
             builder,
             _matrix3(
                 builder,
                 "aces2_aab_to_cone",
-                params.outward.aab_to_cone,
+                model.aab_to_cone,
                 builder.op(
                     "Concat",
                     [
                         builder.pow(
                             builder.mul(
-                                lightness_out,
+                                lightness,
                                 builder.scalar(
                                     "aces2_inv_lightness_scale", aces2.INV_J_SCALE
                                 ),
                             ),
                             builder.scalar("aces2_inv_cz", aces2.INV_CZ),
                         ),
-                        builder.mul(colourfulness_out, cosine),
-                        builder.mul(colourfulness_out, sine),
+                        builder.mul(colourfulness, cosine),
+                        builder.mul(colourfulness, sine),
                     ],
                     axis=CHANNEL_AXIS,
                 ),
             ),
         ),
+    )
+
+
+def _wrap_hue(builder: GraphBuilder, degrees: str) -> str:
+    """OCIO's ``from_degrees``: ``fmod`` into one turn, then a negative
+    remainder moved up by a turn. A hue of exactly 360 leaves as 0."""
+    full_turn = builder.scalar("full_turn_degrees", 360.0)
+    remainder = builder.op("Mod", [degrees, full_turn], fmod=1)
+    return builder.where(
+        builder.op("Less", [remainder, builder.scalar("zero", 0.0)]),
+        builder.add(remainder, full_turn),
+        remainder,
+    )
+
+
+def _hue_radians(builder: GraphBuilder, hue: str) -> tuple[str, str]:
+    """The cosine and sine of a hue in degrees, as OCIO's ``to_radians``
+    associates it: ``PI * h / 180``."""
+    radians = builder.div(
+        builder.mul(builder.scalar("pi", math.pi), hue),
+        builder.scalar("half_turn_degrees", 180.0),
+    )
+    return builder.op("Cos", [radians]), builder.op("Sin", [radians])
+
+
+def _resolve_appearance(transform: Any) -> aces2.Appearance:
+    """One ``ACES_RGB_TO_JMH_20``'s gamut, or a refusal naming what its
+    chromaticities did (`DEGENERATE_PARAMETERS`)."""
+    try:
+        return aces2.jmh_appearance(transform)
+    except DEGENERATE_PARAMETERS as exc:
+        raise UnsupportedOpError(
+            "FixedFunction[ACES_RGB_TO_JMH_20] with these parameters is not "
+            f"emitted by this compiler: {exc}"
+        ) from exc
+
+
+def aces_jmh_breakpoints(transform: Any) -> list[float]:
+    """Black, where a forward conversion's achromatic response turns
+    non-positive and the op answers zero."""
+    return [0.0]
+
+
+@register("FixedFunction[ACES_RGB_TO_JMH_20]", breakpoints=aces_jmh_breakpoints)
+def emit_aces_rgb_to_jmh(builder: GraphBuilder, transform: Any, x: str) -> str:
+    """RGB in one gamut to the ACES 2.0 model's lightness, colourfulness and
+    hue in degrees, or back.
+
+    The forward direction is OCIO's ``RGB_to_JMh``: a non-positive achromatic
+    response answers zero in all three channels, and a NaN one does not, so a
+    NaN pixel leaves as NaN. The output transform substitutes a hue there
+    because it reads hue into a table; this op reads no table, so it keeps
+    OCIO's behaviour. The inverse wraps the hue it is given into one turn
+    first, as OCIO's ``from_degrees`` does.
+    """
+    model = _resolve_appearance(transform)
+    if _is_inverse(transform):
+        cosine, sine = _hue_radians(
+            builder, _wrap_hue(builder, _channel(builder, x, 2))
+        )
+        return _jmh_to_rgb(
+            builder,
+            _channel(builder, x, 0),
+            _channel(builder, x, 1),
+            cosine,
+            sine,
+            model,
+        )
+
+    zero = builder.scalar("zero", 0.0)
+    responses = _matrix3(
+        builder,
+        "aces2_cone_to_aab",
+        model.cone_to_aab,
+        _cone_compress(
+            builder, _matrix3(builder, "aces2_rgb_to_cone", model.rgb_to_cone, x)
+        ),
+    )
+    achromatic = _channel(builder, responses, 0)
+    red_green = _channel(builder, responses, 1)
+    yellow_blue = _channel(builder, responses, 2)
+
+    degrees = builder.div(
+        builder.mul(
+            builder.scalar("half_turn_degrees", 180.0),
+            _atan2(builder, yellow_blue, red_green),
+        ),
+        builder.scalar("pi", math.pi),
+    )
+    jmh = builder.op(
+        "Concat",
+        [
+            builder.mul(
+                builder.scalar("aces2_lightness_scale", aces2.J_SCALE),
+                builder.pow(achromatic, builder.scalar("aces2_cz", aces2.CZ)),
+            ),
+            builder.op(
+                "Sqrt",
+                [
+                    builder.add(
+                        builder.mul(red_green, red_green),
+                        builder.mul(yellow_blue, yellow_blue),
+                    )
+                ],
+            ),
+            builder.where(
+                builder.op("Less", [degrees, zero]),
+                builder.add(degrees, builder.scalar("full_turn_degrees", 360.0)),
+                degrees,
+            ),
+        ],
+        axis=CHANNEL_AXIS,
+    )
+    return builder.where(builder.op("LessOrEqual", [achromatic, zero]), zero, jmh)
+
+
+def aces_gamut_compress_breakpoints(transform: Any) -> list[float]:
+    """Black and the limiting lightness, where the compressor stops
+    compressing and passes lightness through with no colourfulness."""
+    return [0.0, float(_resolve_output_transform(transform).limit_lightness)]
+
+
+@register(
+    "FixedFunction[ACES_GAMUT_COMPRESS_20]",
+    breakpoints=aces_gamut_compress_breakpoints,
+)
+def emit_aces_gamut_compress(builder: GraphBuilder, transform: Any, x: str) -> str:
+    """The output transform's gamut compression alone, on lightness,
+    colourfulness and hue in degrees (`_gamut_compress`).
+
+    OCIO's ``gamut_compress_fwd``: the hue is wrapped into one turn, and leaves
+    wrapped. Hue indexes the reach and cusp tables, and ``Cast`` of a NaN index
+    is implementation-defined, so a hue that wraps to NaN reads the tables at
+    zero. Its lightness and colourfulness are unaffected by that substitute
+    and the hue it leaves with is still NaN.
+
+    Only the forward direction emits. OCIO inverts the compressor by solving
+    its approximation twice, the first pass only to estimate the lightness the
+    second needs, and running the forward path for it would approximate a
+    display rendering (§spec:op-coverage).
+    """
+    if _is_inverse(transform):
+        raise UnsupportedOpError(
+            "an inverse FixedFunction[ACES_GAMUT_COMPRESS_20] is not emitted by "
+            "this compiler; it emits the forward compression"
+        )
+    params = _resolve_output_transform(transform)
+    one = builder.scalar("one", 1.0)
+
+    lightness = _channel(builder, x, 0)
+    colourfulness = _channel(builder, x, 1)
+    wrapped = _wrap_hue(builder, _channel(builder, x, 2))
+    hue = builder.where(
+        builder.op("IsNaN", [wrapped]), builder.scalar("zero", 0.0), wrapped
+    )
+
+    position = builder.op("Floor", [hue])
+    reach = builder.constant("aces2_reach", params.reach)
+    uniform_index = builder.add(position, one)
+    reach_max = _lerp(
+        builder,
+        _sample(builder, reach, builder.to_int64(uniform_index)),
+        _sample(builder, reach, builder.to_int64(builder.add(uniform_index, one))),
+        builder.sub(hue, position),
+    )
+    lightness_out, colourfulness_out = _gamut_compress(
+        builder, lightness, colourfulness, hue, uniform_index, reach_max, params
+    )
+    return builder.op(
+        "Concat", [lightness_out, colourfulness_out, wrapped], axis=CHANNEL_AXIS
     )
 
 
@@ -2191,6 +2384,28 @@ def emit_exposure_contrast(builder: GraphBuilder, transform: Any, x: str) -> str
     if inverse:
         return builder.div(_pivoted_power(builder, x, pivoted, power), gain)
     return _pivoted_power(builder, builder.mul(x, gain), pivoted, power)
+
+
+def emit_leading_exposure(builder: GraphBuilder, transform: Any, x: str) -> str:
+    """The exposure an exposed request leads with: ``x * 2 ** EXPOSURE``, with
+    only the exposure live (§spec:exposed-render).
+
+    The op is OCIO's linear ``ExposureContrast`` with its contrast and gamma at
+    their identity, where the pivoted power short-circuits and the op is the
+    gain alone. `emit_exposure_contrast` would declare contrast and gamma as
+    inputs too, knobs the request never offered and verification never turns.
+    """
+    exposure = builder.scalar_parameter(EXPOSURE, transform.getExposure())
+    return builder.mul(x, builder.pow(builder.scalar("two", 2.0), exposure))
+
+
+def emit_leading(builder: GraphBuilder, transform: Any, x: str) -> str:
+    """Emits one of the live ops a request leads with: the exposure by
+    `emit_leading_exposure`, anything else, the grade's CDL, by its registered
+    emitter, so a graded render's knobs are a bare CDL's."""
+    if op_label(transform) == "ExposureContrast":
+        return emit_leading_exposure(builder, transform, x)
+    return REGISTRY[op_label(transform)].emit(builder, transform, x)
 
 
 def _ec_contrast(builder: GraphBuilder, product: str, *, reciprocal_first: bool) -> str:
