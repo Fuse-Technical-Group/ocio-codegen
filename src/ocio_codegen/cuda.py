@@ -47,6 +47,7 @@ __all__ = [
     "GRADED_ENTRY",
     "UnsupportedShaderError",
     "device_arch",
+    "entry_name",
     "grade_argument",
     "kernel_source",
     "run_kernel",
@@ -305,34 +306,6 @@ def _vector_code() -> str:
 #: cache 32-way, measured at 5x the whole kernel's cost.
 _PRELUDE = _TYPES + _MATRICES_AND_SCALARS + _vector_code() + _HALF
 
-#: The entry points. Planar RGB in and out, one thread per pixel; the fourth
-#: channel exists only inside the call, at zero, and is never read back —
-#: alpha bypasses the kernel exactly as it bypasses the graph
-#: (§spec:emitted-graph). ``@FUNCTION@`` is the name the shader declares.
-_KERNELS = r"""
-extern "C" __global__ void apply_f32(const float* __restrict__ in,
-                                     float* __restrict__ out, int n) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-    vec4 c = @FUNCTION@(vec4(in[i], in[i + n], in[i + 2 * n], 0.f));
-    out[i] = c.x;
-    out[i + n] = c.y;
-    out[i + 2 * n] = c.z;
-}
-
-extern "C" __global__ void apply_f16(const unsigned short* __restrict__ in,
-                                     unsigned short* __restrict__ out, int n) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-    vec4 c = @FUNCTION@(vec4(half_to_float(in[i]), half_to_float(in[i + n]),
-                             half_to_float(in[i + 2 * n]), 0.f));
-    out[i] = float_to_half(c.x);
-    out[i + n] = float_to_half(c.y);
-    out[i + 2 * n] = float_to_half(c.z);
-}
-"""
-
-
 #: A graded render's argument and its arithmetic (§spec:graded-render). The
 #: grade arrives by value — ten floats, slope, offset, and power per channel
 #: then saturation — so a consumer changes it between launches with nothing to
@@ -368,32 +341,81 @@ __device__ vec4 grade_cdl(vec4 c, const Grade& g) {
 }
 """
 
-#: A graded render's entry points. Named apart from the plain ones, so a
-#: consumer launching a graded kernel as a plain one fails to find the entry
-#: rather than running it with its argument missing.
-_GRADED_KERNELS = r"""
-extern "C" __global__ void apply_cdl_f32(const float* __restrict__ in,
-                                         float* __restrict__ out, int n, Grade g) {
+#: A live exposure's arithmetic (§spec:exposed-render): OCIO's linear
+#: ``ExposureContrast`` at contrast and gamma 1 scales each channel by
+#: ``2 ** stops``. The stops arrive by value, as the grade does, so a consumer
+#: changes them between launches with nothing to upload.
+_EXPOSE = r"""
+__device__ vec4 expose(vec4 c, float stops) {
+    const float gain = exp2f(stops);
+    return vec4(c.x * gain, c.y * gain, c.z * gain, c.w);
+}
+"""
+
+#: An entry point's shape, by precision. Planar RGB in and out, one thread
+#: per pixel; the fourth channel exists only inside the call, at zero, and is
+#: never read back — alpha bypasses the kernel exactly as it bypasses the
+#: graph (§spec:emitted-graph).
+#: ``@NAME@``, ``@ARGS@`` and ``@CALL@`` are filled per request; ``@CALL@``
+#: renders the pixel ``p`` read from the input planes.
+_ENTRY = {
+    "f32": r"""
+extern "C" __global__ void @NAME@(const float* __restrict__ in,
+                                  float* __restrict__ out, int n@ARGS@) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
-    vec4 c = @FUNCTION@(grade_cdl(vec4(in[i], in[i + n], in[i + 2 * n], 0.f), g));
+    vec4 p = vec4(in[i], in[i + n], in[i + 2 * n], 0.f);
+    vec4 c = @CALL@;
     out[i] = c.x;
     out[i + n] = c.y;
     out[i + 2 * n] = c.z;
 }
-
-extern "C" __global__ void apply_cdl_f16(const unsigned short* __restrict__ in,
-                                         unsigned short* __restrict__ out, int n,
-                                         Grade g) {
+""",
+    "f16": r"""
+extern "C" __global__ void @NAME@(const unsigned short* __restrict__ in,
+                                  unsigned short* __restrict__ out, int n@ARGS@) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
-    vec4 c = @FUNCTION@(grade_cdl(vec4(half_to_float(in[i]), half_to_float(in[i + n]),
-                                       half_to_float(in[i + 2 * n]), 0.f), g));
+    vec4 p = vec4(half_to_float(in[i]), half_to_float(in[i + n]),
+                  half_to_float(in[i + 2 * n]), 0.f);
+    vec4 c = @CALL@;
     out[i] = float_to_half(c.x);
     out[i + n] = float_to_half(c.y);
     out[i + 2 * n] = float_to_half(c.z);
 }
-"""
+""",
+}
+
+
+def entry_name(precision: str, *, exposure: bool = False, graded: bool = False) -> str:
+    """Returns the entry point a kernel publishes for ``precision``: ``apply``,
+    then ``exp`` for a live exposure and ``cdl`` for a grade, in the order
+    they lead the render. Each live input changes the name, so a consumer
+    launching an entry with an argument missing fails to find it."""
+    parts = ["apply"] + (["exp"] if exposure else []) + (["cdl"] if graded else [])
+    return "_".join([*parts, precision])
+
+
+def _entries(function: str, *, exposure: bool, graded: bool) -> str:
+    """The f32 and f16 entry points of a render led by the live inputs a
+    request carries: the exposure, then the grade (§spec:exposed-render,
+    §spec:graded-render)."""
+    args = (", float stops" if exposure else "") + (", Grade g" if graded else "")
+    pixel = "p"
+    if exposure:
+        pixel = f"expose({pixel}, stops)"
+    if graded:
+        pixel = f"grade_cdl({pixel}, g)"
+    call = f"{function}({pixel})"
+    return "".join(
+        template.replace(
+            "@NAME@", entry_name(precision, exposure=exposure, graded=graded)
+        )
+        .replace("@ARGS@", args)
+        .replace("@CALL@", call)
+        for precision, template in _ENTRY.items()
+    )
+
 
 #: The entry point names a graded kernel publishes, by precision.
 GRADED_ENTRY = "apply_cdl_{precision}"
@@ -427,16 +449,9 @@ def kernel_source(resolved: Resolved) -> str:
     (`addressing.OPTIMIZATION_FLAGS`), so the kernel and the reference
     disagree only on arithmetic, never on which ops ran. A graded request
     leads the shader with the grade, taken as an argument
-    (§spec:graded-render). An exposed request is refused, as a uniform is
-    (§spec:exposed-render).
+    (§spec:graded-render), and an exposed request leads it with the exposure,
+    taken the same way (§spec:exposed-render).
     """
-    if resolved.exposure:
-        # A live exposure would be a uniform, which the kernel bakes stale; the
-        # graph carries it as an input (§spec:exposed-render).
-        raise UnsupportedShaderError(
-            "a live exposure is not transpiled by this compiler; the ONNX "
-            "graph carries this transform"
-        )
     desc = OCIO.GpuShaderDesc.CreateShaderDesc(language=LANGUAGE)
     resolved.processor.getOptimizedGPUProcessor(
         OPTIMIZATION_FLAGS
@@ -450,12 +465,14 @@ def kernel_source(resolved: Resolved) -> str:
     )
     tables = "".join(_table(texture) for texture in desc.getTextures())
     body = _transpile(desc.getShaderText())
-    if resolved.grade is None:
-        kernels = _KERNELS.replace("@FUNCTION@", desc.getFunctionName())
-        return "\n".join([header, _PRELUDE, tables, body, kernels])
-    kernels = _GRADED_KERNELS.replace("@FUNCTION@", desc.getFunctionName())
-    grade = _grade_code(resolved.grade)
-    return "\n".join([header, _PRELUDE, tables, body, grade, kernels])
+    graded = resolved.grade is not None
+    leading = [_EXPOSE] if resolved.exposure else []
+    if graded:
+        leading.append(_grade_code(resolved.grade))
+    kernels = _entries(
+        desc.getFunctionName(), exposure=resolved.exposure, graded=graded
+    )
+    return "\n".join([header, _PRELUDE, tables, body, *leading, kernels])
 
 
 def _refuse_unsupported(desc) -> None:
@@ -615,20 +632,27 @@ def run_kernel(
     precision: str = "f32",
     *,
     grade: Grade | None = None,
+    exposure: float | None = None,
 ) -> np.ndarray:
     """Execute a generated kernel over lattice-shaped samples, on device zero.
 
     ``precision`` names the entry point. The half path quantizes the samples
     to float16 on the way in, which is the claim that entry point makes: the
     same arithmetic behind half-precision edges. A graded kernel runs at
-    ``grade``, which it needs, and a plain one refuses one it cannot take.
+    ``grade``, which it needs, and a plain one refuses one it cannot take; an
+    exposed kernel runs at ``exposure``, in stops, the same way.
     """
-    graded = GRADED_ENTRY.format(precision=precision) in source
+    exposed = "float stops" in source
+    graded = "Grade g" in source
     if graded and grade is None:
         raise ValueError("a graded kernel needs the grade it runs at")
     if grade is not None and not graded:
         raise ValueError("this kernel takes no grade")
-    entry = (GRADED_ENTRY if graded else PLAIN_ENTRY).format(precision=precision)
+    if exposed and exposure is None:
+        raise ValueError("an exposed kernel needs the exposure it runs at")
+    if exposure is not None and not exposed:
+        raise ValueError("this kernel takes no exposure")
+    entry = entry_name(precision, exposure=exposed, graded=graded)
     from cuda.bindings import driver as cu
 
     shape = np.shape(samples)
@@ -651,6 +675,8 @@ def run_kernel(
             np.array([int(d_out)], dtype=np.uint64),
             np.array([count], dtype=np.int32),
         ]
+        if exposure is not None:
+            arguments.append(np.array([exposure], dtype=np.float32))
         if grade is not None:
             arguments.append(grade_argument(grade))
         pointers = np.array([a.ctypes.data for a in arguments], dtype=np.uint64)
@@ -679,7 +705,11 @@ def run_kernel(
 
 
 def verify(
-    resolved: Resolved, source: str | None = None, *, grade: Grade | None = None
+    resolved: Resolved,
+    source: str | None = None,
+    *,
+    grade: Grade | None = None,
+    exposure: float | None = None,
 ) -> Comparison:
     """Hold a kernel against the oracle at `GPU_TOLERANCE`.
 
@@ -688,10 +718,12 @@ def verify(
     documents. A caller holding the source it is about to write hands it
     over, so what is verified is the artifact. A graded request is held at
     ``grade``, its identity when none is given, against OCIO's processor led by
-    the same CDL (§spec:graded-render).
+    the same CDL (§spec:graded-render), and an exposed one at ``exposure``, its
+    identity when none is given, against the processor led by the same gain
+    (§spec:exposed-render).
     """
-    reference = resolved.led(grade=grade)
-    grade, _ = resolved.settings(grade=grade)
+    reference = resolved.led(grade=grade, exposure=exposure)
+    grade, exposure = resolved.settings(grade=grade, exposure=exposure)
     samples = lattice(reference)
     return compare(
         cpu_reference(reference, samples),
@@ -699,6 +731,7 @@ def verify(
             kernel_source(resolved) if source is None else source,
             samples,
             grade=grade,
+            exposure=exposure,
         ),
         samples,
         tolerance=GPU_TOLERANCE,

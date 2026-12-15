@@ -28,6 +28,7 @@ from ocio_codegen.builder import PRECISION
 from ocio_codegen.cli import (
     CANNOT_RESOLVE,
     DOUBLED_EXPOSURE,
+    EXPOSURE_CHECKS,
     FAILED,
     OK,
     USAGE,
@@ -181,16 +182,30 @@ def test_compile_leads_a_same_space_request_with_a_live_exposure(graph, capsys):
     assert recorded[f"{METADATA_PREFIX}exposure"] == "linear"
 
 
-def test_an_exposed_kernel_is_refused_by_name_and_writes_nothing(
-    graph, tmp_path, capsys
-):
+def test_compile_emits_an_exposed_kernel(graph, tmp_path):
+    """The kernel takes the exposure as an argument (§spec:exposed-render)."""
     kernel = tmp_path / "kernel.cu"
     argv = ["compile", "--from", PAIR[0], "--display", ACES_VIEW[0]]
     argv += ["--view", ACES_VIEW[1], "--exposure", "-o", graph, "--cuda", str(kernel)]
-    assert main(argv) == WILL_NOT_EMIT
-    assert "exposure" in capsys.readouterr().err
-    assert not kernel.exists()
-    assert not (tmp_path / "graph.onnx").exists()
+    assert main(argv) == OK
+    assert "apply_exp_f32" in kernel.read_text()
+
+
+def test_verify_holds_an_exposed_kernel_at_each_setting(graph, tmp_path, capsys):
+    """``--verify`` holds the kernel at every setting it holds the graph at."""
+    from ocio_codegen import cuda
+
+    pytest.importorskip("cuda.bindings")
+    try:
+        cuda.device_arch()
+    except Exception as exc:  # any miss means "no GPU here", not a failure
+        pytest.skip(f"no usable CUDA runtime: {exc}")
+    # A scene-linear source, which is what an exposure leads.
+    argv = ["compile", "--from", PAIR[1], "--display", ACES_VIEW[0]]
+    argv += ["--view", ACES_VIEW[1], "--exposure", "-o", graph]
+    argv += ["--cuda", str(tmp_path / "kernel.cu"), "--verify"]
+    assert main(argv) == OK
+    assert capsys.readouterr().out.count("kernel verified") == len(EXPOSURE_CHECKS)
 
 
 def test_an_untranspilable_shader_refuses_the_kernel_and_writes_nothing(

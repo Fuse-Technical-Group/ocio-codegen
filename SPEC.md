@@ -595,8 +595,9 @@ The transpiler covers the dialect OCIO emits for closed-form transforms
 and nearest-sampled 1D tables, which is the ACES 2.0 family and every
 analytic transform. What falls outside is refused by name before anything
 is emitted, as ops are (§spec:op-coverage): a uniform, which is a dynamic
-property the kernel would bake stale (a graded render's CDL is not one: the
-kernel takes it as an argument, §spec:graded-render); and an interpolated or
+property the kernel would bake stale (a graded render's CDL and an exposed
+render's exposure are not one: the kernel takes each as an argument,
+§spec:graded-render, §spec:exposed-render); and an interpolated or
 multi-dimensional texture, which is a LUT — the graph already carries
 those at full speed, so the refusal names the artifact that serves them.
 
@@ -686,7 +687,14 @@ at their identity.
 - Scene-linear values above 1.0 pass through the gain unclamped.
 - The graph records the exposure under the `exposure` metadata key, so a
   consumer reads that the artifact takes the input.
-- A request for the CUDA kernel with an exposure is refused by name.
+- The CUDA kernel takes the exposure as a by-value argument, in stops, as it
+  takes the grade, under its own entry points (`apply_exp_*`, and
+  `apply_exp_cdl_*` led by both), so a consumer changes it between launches
+  with nothing to upload and the fused kernel stays the path for a live
+  exposure. *Why not the graph alone*: a graph executor that compiles an
+  engine may fold an initializer-backed input into a constant, which leaves
+  the input fed and the picture unmoved, and the graph pays a full-frame
+  memory pass per fusion segment where the kernel pays one.
 - The exposure is the graph's one new input: its contrast and gamma are
   fixed at their identity, not knobs a consumer could turn unverified.
 - A transform already carrying its own `ExposureContrast` refuses an
@@ -695,8 +703,8 @@ at their identity.
 - The exposure leads any grade as well as the render, so a graded render
   takes both.
 
-`compile --exposure` holds the graph at 0 and at ±2.5 stops before writing
-it, and `verify --exposure` holds every transform in the config at the same
+`compile --exposure` holds the graph, and with `--cuda` the kernel, at 0 and
+at ±2.5 stops before writing them, and `verify --exposure` holds every transform in the config at the same
 settings. A sweep from -6 to +6 stops in quarter steps finds one sample
 outside the tolerance at two settings, -3.25 and -4.25, each in one ACES 2.0
 PQ HDR view onto Rec.2020. The gain there is bit-exact with OCIO's, and the
