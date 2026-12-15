@@ -687,8 +687,11 @@ per frame and which costs less.
 - The report names the device, the frame size, the graph's execution
   provider and the ONNX Runtime and OCIO versions, because each moves the
   numbers.
-- The graph runs under ONNX Runtime on a GPU execution provider: TensorRT
-  where it loads, CUDA otherwise. With no GPU provider the command refuses,
+- The graph runs under ONNX Runtime on a GPU execution provider. Where
+  NVIDIA's TensorRT-RTX plugin is installed, the graph runs under it;
+  otherwise under TensorRT where it loads, and CUDA after that. The plugin
+  and onnxruntime-gpu install the same module, so one environment measures
+  one of the two. With no GPU provider the command refuses,
   because a CPU graph beside a GPU kernel measures the device rather than
   the artifact. ONNX Runtime falls back to the CPU without raising, so the
   provider checked is the one the session reports it runs on.
@@ -706,8 +709,11 @@ per frame and which costs less.
 the device, the executor and the driver, so a number quoted here is true of
 one machine. The command reproduces the measurement wherever the consumer
 runs; the README quotes one run and names its machine. *Why ONNX Runtime*:
-it is already the oracle's executor, and its TensorRT provider reaches
-TensorRT's fusion without a second binding. *Why not timed in CI*: the
+it is already the oracle's executor, and its TensorRT and TensorRT-RTX
+providers reach TensorRT's fusion without a second binding. *Why
+TensorRT-RTX beside TensorRT*: consumers run both, and the two compilers
+fuse the same graph differently, so one's figure does not stand for the
+other's. *Why not timed in CI*: the
 hosted runners have no GPU (§spec:architecture).
 
 ## Graded render §spec:graded-render

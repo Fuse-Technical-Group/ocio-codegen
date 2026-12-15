@@ -6,7 +6,10 @@ measurement itself needs a GPU execution provider and a CUDA device, and
 skips where either is absent.
 """
 
+import importlib.util
 import itertools
+import sys
+import types
 
 import pytest
 
@@ -49,10 +52,15 @@ class TestMedian:
 
 class TestProvider:
     @pytest.mark.parametrize(
-        "providers", [["TensorrtExecutionProvider"], ["CUDAExecutionProvider"]]
+        "provider",
+        [
+            "NvTensorRTRTXExecutionProvider",
+            "TensorrtExecutionProvider",
+            "CUDAExecutionProvider",
+        ],
     )
-    def test_a_gpu_provider_is_reported(self, providers):
-        assert bench.gpu_provider([*providers, "CPUExecutionProvider"]) == providers[0]
+    def test_a_gpu_provider_is_reported(self, provider):
+        assert bench.gpu_provider([provider, "CPUExecutionProvider"]) == provider
 
     def test_a_cpu_fallback_is_refused(self):
         """ONNX Runtime falls back to the CPU without raising when a GPU
@@ -60,6 +68,22 @@ class TestProvider:
         device, not the artifact."""
         with pytest.raises(bench.NoGpuProviderError, match="GPU execution provider"):
             bench.gpu_provider(["CPUExecutionProvider"])
+
+
+class TestPlugin:
+    def test_an_installed_plugin_is_found(self, monkeypatch):
+        plugin = types.ModuleType(bench.RTX_MODULE)
+        plugin.get_library_path = lambda: "/plugin/libprovider.so"
+        monkeypatch.setitem(sys.modules, bench.RTX_MODULE, plugin)
+        assert bench.rtx_plugin() is plugin
+
+    def test_an_uninstalled_plugins_leftovers_are_not_the_plugin(self, monkeypatch):
+        """The plugin writes soname links into its own directory when imported,
+        and uninstalling it leaves them: Python then imports the bare directory
+        as an empty namespace package."""
+        leftover = types.ModuleType(bench.RTX_MODULE)
+        monkeypatch.setitem(sys.modules, bench.RTX_MODULE, leftover)
+        assert bench.rtx_plugin() is None
 
 
 class TestCost:
@@ -105,10 +129,12 @@ def test_a_malformed_size_is_a_usage_error(size, capsys):
 @pytest.fixture(scope="module")
 def gpu():
     """Skip without a GPU execution provider or a CUDA device: the bench
-    measures, and there is nothing to measure on."""
+    measures, and there is nothing to measure on. Either runtime counts: the
+    TensorRT-RTX plugin, or onnxruntime-gpu's CUDA provider."""
     ort = pytest.importorskip("onnxruntime")
-    if "CUDAExecutionProvider" not in ort.get_available_providers():
-        pytest.skip("onnxruntime has no CUDA execution provider here")
+    plugin = importlib.util.find_spec("onnxruntime_ep_nv_tensorrt_rtx")
+    if plugin is None and "CUDAExecutionProvider" not in ort.get_available_providers():
+        pytest.skip("no GPU execution provider for onnxruntime here")
     pytest.importorskip("cuda.bindings")
     from ocio_codegen import cuda
 

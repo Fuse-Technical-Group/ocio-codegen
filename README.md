@@ -222,8 +222,15 @@ than CDL.
 
 `bench` times both artifacts at 4K float32 on the GPU, for every transform
 in a config or for one request named the way `compile` names it. The graph
-runs under ONNX Runtime's TensorRT execution provider where it loads, and
-its CUDA provider otherwise:
+runs under ONNX Runtime on whichever GPU execution provider the environment
+carries:
+
+- With the `bench-rtx` extra, under NVIDIA's TensorRT RTX provider. The extra
+  installs the provider's plugin package beside `onnxruntime`. The plugin
+  bundles TensorRT RTX, so it needs no separate TensorRT install.
+- With the `bench` extra, under TensorRT where its libraries load, and the
+  CUDA provider otherwise. The extra installs `onnxruntime-gpu` in place of
+  `onnxruntime`.
 
 ```sh
 ocio-codegen bench --display "sRGB - Display" --view "ACES 2.0 - SDR 100 nits (Rec.709)"
@@ -232,18 +239,19 @@ ocio-codegen bench --output cost.md
 
 Each row reports the median frame time of each artifact and which costs
 less. The report heads with the device, the execution provider and the
-library versions, because each one moves the numbers. `bench` needs the
-`bench` extra, which installs `onnxruntime-gpu` in place of `onnxruntime`.
-Both packages install the same module, so removing one deletes files the
-other needs. If you switch an environment between the `verify` and `bench`
-extras, reinstall the runtime as you switch:
+library versions, because each one moves the numbers.
+
+`onnxruntime-gpu` and `onnxruntime` install the same module, so removing
+one deletes files the other needs. `verify` and `bench-rtx` share
+`onnxruntime` and sync together. If you switch an environment to or from
+`bench`, reinstall the runtime as you switch:
 
 ```sh
 uv sync --exact --extra bench --extra dev --reinstall-package onnxruntime-gpu
-uv sync --exact --extra verify --extra dev --reinstall-package onnxruntime
+uv sync --exact --extra verify --extra bench-rtx --extra dev --reinstall-package onnxruntime
 ```
 
-Two runs across the pinned config, on an RTX 6000 Ada at 4K with ONNX
+Three runs across the pinned config, on an RTX 6000 Ada at 4K with ONNX
 Runtime 1.32, show the spread. The kernel took 0.26 to 0.34 ms on every
 transform, because one pass over the frame bounds it.
 
@@ -251,12 +259,13 @@ transform, because one pass over the frame bounds it.
 | --- | ---: | ---: | ---: | ---: |
 | CUDA provider | 0.27 ms | 3.0 ms | 63 ms | 157 of 159 |
 | TensorRT provider | 0.28 ms | 0.56 ms | 8.1 ms | 159 of 159 |
+| TensorRT RTX provider, plugin 0.5.1 | 0.27 ms | 0.77 ms | 8.4 ms | 152 of 159 |
 
 On the identity transforms, such as the raw views, both artifacts only
-copy the frame and land within 3% of each other. Elsewhere TensorRT
-leaves the graph at about twice the kernel on a short chain and 28 times
-on an ACES 2.0 render. `bench` takes the TensorRT provider where its
-libraries load, because its numbers are the ones to choose by.
+copy the frame and land within 3% of each other, so the faster of the two
+there is noise. Elsewhere both TensorRT compilers leave the graph at two to
+three times the kernel on a short chain and 26 to 29 times on an ACES 2.0
+render. Choose by the run on the executor your pipeline uses.
 
 ### Run the benchmark under TensorRT
 
