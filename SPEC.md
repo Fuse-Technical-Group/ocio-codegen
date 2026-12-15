@@ -91,6 +91,11 @@ baseline of known violations exists.
   GPU execution provider, which the hosted runners lack, so CI compiles
   every kernel and executes none, and holds the graph on the CPU only;
   neither do the cost measurements run there (§spec:artifact-cost).
+- ONNX Runtime's TensorRT and TensorRT-RTX providers compile a graph input
+  backed by an initializer as a constant, so under either the live
+  parameters (§spec:dynamic-properties) run at their stored defaults
+  whatever value the session binds. The suite holds that as an expected
+  failure on those two providers.
 - When a log decode overflows float32, the graph's ACES 2.0 render answers
   1 or NaN where OCIO answers 0. Eleven of the pinned config's 18
   log-encoded spaces reach it through an ACES 2.0 view, so a camera-log
@@ -487,9 +492,19 @@ a named op. All 159 verify.
 On a GPU, the suite also runs every one of those graphs under the
 environment's GPU execution provider, TensorRT-RTX, TensorRT or CUDA, and
 holds it at the kernel's tolerance, because the provider's arithmetic is
-the device's (§spec:cuda-kernel). All 159 agree under each. *Why each
-provider*: each compiles and fuses the graph its own way, so agreement on
-the CPU says nothing about the executor a consumer runs.
+the device's (§spec:cuda-kernel). *Why each provider*: each compiles and
+fuses the graph its own way, so agreement on the CPU says nothing about
+the executor a consumer runs.
+
+- Every node runs on the GPU provider, or the session fails. ONNX Runtime
+  otherwise places a node its provider cannot run on the CPU, and
+  agreement would then certify the CPU under the provider's name.
+- TF32 is off, because ONNX Runtime's CUDA provider enables it by default
+  and it rounds the 1×1 convolution's inputs to a 10-bit mantissa, which
+  is a consumer's precision choice rather than a property of the graph.
+- Under TensorRT-RTX and TensorRT all 159 agree. The CUDA provider has no
+  `Atan` kernel, so it refuses the 24 graphs that carry one, every ACES 2.0
+  view; the count is pinned, and the other 135 agree (§road:cuda-atan).
 
 The pinned-config sweep renders every view from the reference space, so it
 never hands a view the overflowed pixel a log decode produces. A display
@@ -715,6 +730,11 @@ per frame and which costs less.
   because a CPU graph beside a GPU kernel measures the device rather than
   the artifact. ONNX Runtime falls back to the CPU without raising, so the
   provider checked is the one the session reports it runs on.
+- A node the provider has no kernel for runs on the CPU, as it does in a
+  consumer's session by default, so the time includes its copies to the
+  host and back; verification refuses that node instead
+  (§spec:verification). The CUDA provider computes without TF32 in both,
+  so the time measured is of the graph that verified.
 - Both artifacts read one seeded frame of uniform values in `[0, 1]`, at
   float32 planar RGB, 3840×2160 unless `--size` names another size, with
   input and output resident on the device. The time is

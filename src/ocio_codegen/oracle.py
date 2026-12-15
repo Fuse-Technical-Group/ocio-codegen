@@ -292,18 +292,27 @@ def run_graph(
     # the same reference without it.
     import onnxruntime as ort
 
-    bound = dict(parameters or {})
-    if INPUT in bound:
-        raise ValueError(f"{INPUT!r} is the image, not a live parameter")
-
+    inputs = graph_inputs(samples, parameters)
     session = ort.InferenceSession(
         model.SerializeToString(), providers=["CPUExecutionProvider"]
     )
+    return session.run(None, inputs)[0]
+
+
+def graph_inputs(
+    samples: np.ndarray, parameters: Mapping[str, Any] | None = None
+) -> dict[str, np.ndarray]:
+    """Returns the inputs a run of an emitted graph is fed: the image, and
+    each live parameter ``parameters`` binds. Raises `ValueError` where
+    ``parameters`` names the image (see `run_graph`)."""
+    bound = dict(parameters or {})
+    if INPUT in bound:
+        raise ValueError(f"{INPUT!r} is the image, not a live parameter")
     inputs = {
         name: np.asarray(value, dtype=np.float32) for name, value in bound.items()
     }
     inputs[INPUT] = np.ascontiguousarray(samples, dtype=np.float32)
-    return session.run(None, inputs)[0]
+    return inputs
 
 
 def compare(

@@ -428,7 +428,10 @@ def _bench(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
             requests = _every_transform(args.config)
         width, height = args.size or bench.DEFAULT_SIZE
         image = bench.frame(width, height)
-        graph = bench.GraphTimer(image, gpu_runtime.GpuRuntime())
+        # The bench times what a consumer's session runs, and ONNX Runtime
+        # places a node the provider has no kernel for on the CPU by default.
+        runtime = gpu_runtime.GpuRuntime(cpu_fallback=True)
+        graph = bench.GraphTimer(image, runtime)
         kernel = bench.KernelTimer(image)
         costs = []
         for resolved in requests:

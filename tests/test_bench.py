@@ -6,12 +6,11 @@ measurement itself needs a GPU execution provider and a CUDA device, and
 skips where either is absent.
 """
 
-import importlib.util
 import itertools
 
 import pytest
 
-from ocio_codegen import bench
+from ocio_codegen import bench, gpu_runtime
 from ocio_codegen.cli import OK, USAGE, main
 
 ACES_VIEW = ("sRGB - Display", "ACES 2.0 - SDR 100 nits (Rec.709)")
@@ -94,7 +93,9 @@ def gpu():
     measures, and there is nothing to measure on. Either runtime counts: the
     TensorRT-RTX plugin, or onnxruntime-gpu's CUDA provider."""
     ort = pytest.importorskip("onnxruntime")
-    plugin = importlib.util.find_spec("onnxruntime_ep_nv_tensorrt_rtx")
+    # The plugin's leftovers after an uninstall still import, as an empty
+    # namespace package, so finding the module is not finding the plugin.
+    plugin = gpu_runtime.rtx_plugin()
     if plugin is None and "CUDAExecutionProvider" not in ort.get_available_providers():
         pytest.skip("no GPU execution provider for onnxruntime here")
     pytest.importorskip("cuda.bindings")
