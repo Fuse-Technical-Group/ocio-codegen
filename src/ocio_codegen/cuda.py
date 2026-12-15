@@ -1,7 +1,8 @@
 """Transpile a processor's GPU shader to one fused CUDA kernel (§spec:cuda-kernel).
 
-The graph is the portable artifact, but a graph executor pays a full-frame
-memory pass per fusion segment, and the ACES 2.0 display renders carry a
+The kernel is the compiler's second target beside the graph
+(§spec:emitted-graph). A graph executor pays a full-frame memory pass per
+fusion segment, and the ACES 2.0 display renders carry a
 fusion-hostile op chain — measured at 4K on TensorRT, 9 ms against the
 0.3 ms a single pass costs. OCIO's own GPU renderer already fuses: it emits
 the whole transform as one shader function with its tables published as
@@ -11,15 +12,17 @@ entry points — that a consumer compiles with NVRTC and launches on the
 stream its tensors already live on.
 
 The rewrite is textual and covers the dialect OCIO emits for closed-form
-transforms and nearest-sampled 1D tables. What falls outside — dynamic
-properties, which arrive as uniforms, and interpolated or multi-dimensional
-textures — is refused by name before anything is emitted, by the same
-philosophy as ``compiler.unsupported_ops`` (§spec:op-coverage).
+transforms and for tables published as 1D or 2D textures, sampled with GL's
+arithmetic. What falls outside — dynamic properties, which arrive as
+uniforms, and 3D textures — is refused by name before anything is emitted,
+by the same philosophy as ``compiler.unsupported_ops`` (§spec:op-coverage).
 """
 
 from __future__ import annotations
 
+import contextlib
 import re
+from collections.abc import Iterator
 
 import numpy as np
 import PyOpenColorIO as OCIO
@@ -47,10 +50,15 @@ __all__ = [
     "GRADED_ENTRY",
     "UnsupportedShaderError",
     "device_arch",
+    "device_name",
+    "device_planes",
     "entry_name",
     "grade_argument",
     "kernel_source",
+    "launch",
+    "loaded",
     "run_kernel",
+    "synchronize",
     "verify",
 ]
 
@@ -177,6 +185,8 @@ __device__ float atan(float y, float x) { return atan2f(y, x); }
 __device__ float pow(float x, float y) { return powf(x, y); }
 __device__ float min(float a, float b) { return fminf(a, b); }
 __device__ float max(float a, float b) { return fmaxf(a, b); }
+// GL's clamp-to-edge on a texel index, for the table samplers.
+__device__ int edge(int i, int last) { return i < 0 ? 0 : (i > last ? last : i); }
 """
 
 _HALF = r"""
@@ -483,46 +493,105 @@ def _refuse_unsupported(desc) -> None:
     """
     blocked: list[str] = []
     for name, _ in desc.getUniforms():
-        blocked.append(f"uniform {name!r} (a dynamic property)")
+        blocked.append(f"uniform {name!r} (a dynamic property the graph takes)")
     for texture in desc.getTextures():
-        if texture.dimensions != OCIO.GpuShaderDesc.TEXTURE_1D:
-            blocked.append(f"texture {texture.textureName!r} (not one-dimensional)")
-        elif texture.interpolation != OCIO.INTERP_NEAREST:
-            blocked.append(f"texture {texture.textureName!r} (not nearest-sampled)")
+        if texture.interpolation not in _SAMPLED:
+            blocked.append(
+                f"texture {texture.textureName!r} ({texture.interpolation.name})"
+            )
     for texture in desc.get3DTextures():
         blocked.append(f"texture {texture.textureName!r} (three-dimensional)")
     if blocked:
         raise UnsupportedShaderError(
             f"{', '.join(blocked)} {'is' if len(blocked) == 1 else 'are'} not "
-            "transpiled by this compiler; the ONNX graph carries this transform"
+            "transpiled by this compiler"
         )
 
 
-def _table(texture) -> str:
-    """One texture as a global array and the sampler the rewrite calls.
+#: The filters `_table` reproduces. OCIO publishes a 1D or 2D texture with one
+#: of these two; any other is refused rather than sampled as if it were.
+_SAMPLED = (OCIO.INTERP_NEAREST, OCIO.INTERP_LINEAR)
 
-    A nearest-sampled 1D texture at coordinate ``u`` reads texel
-    ``floor(u * width)``; the clamp is GL's edge behaviour.
+
+def _table(texture) -> str:
+    """Returns one texture as a global array and the sampler the rewrite calls.
+
+    The sampler is GL's arithmetic over that array, because OCIO's shader
+    addresses the texture itself (§spec:cuda-kernel): texel centres sit at
+    half-integer coordinates, coordinates clamp to the edge, and the weights
+    are nearest or bilinear as the texture declares. A 2D texture is OCIO's
+    wrapping of one long table into rows, stored row-major. The weights are
+    float32 where texture hardware keeps 8-bit fractions, which places the
+    kernel nearer the CPU reference than OCIO's own GPU path.
     """
     values = np.asarray(texture.getValues(), dtype=np.float32)
     name = texture.textureName
     width = texture.width
+    two_d = texture.dimensions == OCIO.GpuShaderDesc.TEXTURE_2D
+    height = texture.height if two_d else 1
     if texture.channel == OCIO.GpuShaderDesc.TEXTURE_RED_CHANNEL:
-        texel = f"return vec4({name}_data[i], 0.f, 0.f, 1.f);"
+        fetch = f"return vec4({name}_data[k], 0.f, 0.f, 1.f);"
     else:
-        texel = (
-            f"return vec4({name}_data[3 * i], {name}_data[3 * i + 1], "
-            f"{name}_data[3 * i + 2], 1.f);"
+        fetch = (
+            f"return vec4({name}_data[3 * k], {name}_data[3 * k + 1], "
+            f"{name}_data[3 * k + 2], 1.f);"
         )
     entries = ", ".join(f"{value!r}f" for value in values.tolist())
+    parameter = "vec2 uv" if two_d else "float u"
+    if texture.interpolation == OCIO.INTERP_NEAREST:
+        body = _nearest(name, width, height, two_d)
+    else:
+        body = _bilinear(name, width, height, two_d)
     return (
         f"__device__ const float {name}_data[{len(values)}] = {{ {entries} }};\n"
-        f"__device__ vec4 {name}_texel(float u) {{\n"
-        f"    int i = (int)floorf(u * {width}.f);\n"
-        f"    i = i < 0 ? 0 : (i > {width - 1} ? {width - 1} : i);\n"
-        f"    {texel}\n"
-        f"}}\n"
+        f"__device__ vec4 {name}_at(int k) {{ {fetch} }}\n"
+        f"__device__ vec4 {name}_texel({parameter}) {{\n{body}}}\n"
     )
+
+
+def _edge(index: str, size: int) -> str:
+    """GL's clamp-to-edge on an integer texel ``index`` along ``size``."""
+    return f"edge({index}, {size - 1})"
+
+
+def _nearest(name: str, width: int, height: int, two_d: bool) -> str:
+    """The texel whose cell holds the coordinate: ``floor(u * width)``."""
+    row = _edge(f"(int)floorf(uv.y * {height}.f)", height) if two_d else "0"
+    u = "uv.x" if two_d else "u"
+    return (
+        f"    int i = {_edge(f'(int)floorf({u} * {width}.f)', width)};\n"
+        f"    int j = {row};\n"
+        f"    return {name}_at(j * {width} + i);\n"
+    )
+
+
+def _bilinear(name: str, width: int, height: int, two_d: bool) -> str:
+    """The four texels around the coordinate, weighted by its distance from
+    their centres. A 1D texture is one row, so its second weight is zero."""
+    u = "uv.x" if two_d else "u"
+    lines = [
+        f"    float x = {u} * {width}.f - 0.5f;",
+        "    float fx = floorf(x);",
+        "    float a = x - fx;",
+        f"    int i0 = {_edge('(int)fx', width)};",
+        f"    int i1 = {_edge('(int)fx + 1', width)};",
+    ]
+    if two_d:
+        lines += [
+            f"    float y = uv.y * {height}.f - 0.5f;",
+            "    float fy = floorf(y);",
+            "    float b = y - fy;",
+            f"    int j0 = {_edge('(int)fy', height)} * {width};",
+            f"    int j1 = {_edge('(int)fy + 1', height)} * {width};",
+        ]
+    else:
+        lines += ["    float b = 0.f;", "    int j0 = 0;", "    int j1 = 0;"]
+    lines += [
+        f"    vec4 lo = mix({name}_at(j0 + i0), {name}_at(j0 + i1), a);",
+        f"    vec4 hi = mix({name}_at(j1 + i0), {name}_at(j1 + i1), a);",
+        "    return mix(lo, hi, b);",
+    ]
+    return "\n".join(lines) + "\n"
 
 
 def _transpile(glsl: str) -> str:
@@ -567,6 +636,15 @@ def device_arch() -> str:
         )
     )
     return f"compute_{major}{minor}"
+
+
+def device_name() -> str:
+    """Returns device zero's name, as the driver reports it."""
+    from cuda.bindings import driver as cu
+
+    _check(cu.cuInit(0))
+    name = _check(cu.cuDeviceGetName(64, _check(cu.cuDeviceGet(0))))
+    return name.split(b"\0", 1)[0].decode()
 
 
 def compile_ptx(source: str, arch: str | None = None) -> bytes:
@@ -634,7 +712,7 @@ def run_kernel(
     grade: Grade | None = None,
     exposure: float | None = None,
 ) -> np.ndarray:
-    """Execute a generated kernel over lattice-shaped samples, on device zero.
+    """Executes a generated kernel over lattice-shaped samples, on device zero.
 
     ``precision`` names the entry point. The half path quantizes the samples
     to float16 on the way in, which is the claim that entry point makes: the
@@ -657,51 +735,83 @@ def run_kernel(
 
     shape = np.shape(samples)
     planes = np.ascontiguousarray(np.reshape(samples, (CHANNELS, -1)), dtype=np.float32)
-    count = planes.shape[1]
     host_in = planes if precision == "f32" else planes.astype(np.float16)
+
+    with loaded(source, entry) as kernel, device_planes(host_in) as (d_in, d_out):
+        launch(kernel, d_in, d_out, planes.shape[1], exposure=exposure, grade=grade)
+        host_out = np.empty_like(host_in)
+        _check(cu.cuMemcpyDtoH(host_out.ctypes.data, d_out, host_out.nbytes))
+    return np.reshape(host_out.astype(np.float32), shape)
+
+
+@contextlib.contextmanager
+def loaded(source: str, entry: str) -> Iterator[object]:
+    """Yields ``entry`` of ``source``, compiled to a cubin for device zero and
+    loaded into its primary context, which stays current for the caller."""
+    from cuda.bindings import driver as cu
 
     code = compile_cubin(source)
     context = _check(cu.cuDevicePrimaryCtxRetain(_check(cu.cuDeviceGet(0))))
     _check(cu.cuCtxSetCurrent(context))
     module = _check(cu.cuModuleLoadData(code))
-    kernel = _check(cu.cuModuleGetFunction(module, entry.encode()))
+    try:
+        yield _check(cu.cuModuleGetFunction(module, entry.encode()))
+    finally:
+        cu.cuModuleUnload(module)
+
+
+@contextlib.contextmanager
+def device_planes(host_in: np.ndarray) -> Iterator[tuple[object, object]]:
+    """Yields an input and an output buffer on the current device, each the
+    size of ``host_in``, with ``host_in`` copied into the first."""
+    from cuda.bindings import driver as cu
 
     d_in = _check(cu.cuMemAlloc(host_in.nbytes))
     d_out = _check(cu.cuMemAlloc(host_in.nbytes))
     try:
         _check(cu.cuMemcpyHtoD(d_in, host_in.ctypes.data, host_in.nbytes))
-        arguments = [
-            np.array([int(d_in)], dtype=np.uint64),
-            np.array([int(d_out)], dtype=np.uint64),
-            np.array([count], dtype=np.int32),
-        ]
-        if exposure is not None:
-            arguments.append(np.array([exposure], dtype=np.float32))
-        if grade is not None:
-            arguments.append(grade_argument(grade))
-        pointers = np.array([a.ctypes.data for a in arguments], dtype=np.uint64)
-        _check(
-            cu.cuLaunchKernel(
-                kernel,
-                (count + BLOCK - 1) // BLOCK,
-                1,
-                1,
-                BLOCK,
-                1,
-                1,
-                0,
-                0,
-                pointers.ctypes.data,
-                0,
-            )
-        )
-        host_out = np.empty_like(host_in)
-        _check(cu.cuMemcpyDtoH(host_out.ctypes.data, d_out, host_out.nbytes))
+        yield d_in, d_out
     finally:
         cu.cuMemFree(d_in)
         cu.cuMemFree(d_out)
-        cu.cuModuleUnload(module)
-    return np.reshape(host_out.astype(np.float32), shape)
+
+
+def launch(
+    kernel,
+    d_in,
+    d_out,
+    count: int,
+    *,
+    exposure: float | None = None,
+    grade: Grade | None = None,
+) -> None:
+    """Launches ``kernel`` over ``count`` planar pixels on the default stream,
+    one thread per pixel, with the by-value arguments its entry point takes."""
+    from cuda.bindings import driver as cu
+
+    arguments = [
+        np.array([int(d_in)], dtype=np.uint64),
+        np.array([int(d_out)], dtype=np.uint64),
+        np.array([count], dtype=np.int32),
+    ]
+    if exposure is not None:
+        arguments.append(np.array([exposure], dtype=np.float32))
+    if grade is not None:
+        arguments.append(grade_argument(grade))
+    pointers = np.array([a.ctypes.data for a in arguments], dtype=np.uint64)
+    blocks = (count + BLOCK - 1) // BLOCK
+    _check(
+        cu.cuLaunchKernel(
+            kernel, blocks, 1, 1, BLOCK, 1, 1, 0, 0, pointers.ctypes.data, 0
+        )
+    )
+
+
+def synchronize() -> None:
+    """Waits for every launch on the current context to finish."""
+    from cuda.bindings import driver as cu
+
+    _check(cu.cuCtxSynchronize())
 
 
 def verify(

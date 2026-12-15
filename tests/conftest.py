@@ -174,3 +174,49 @@ def row():
         return np.array([[[list(values)]] * CHANNELS], dtype=np.float32)
 
     return row
+
+
+@pytest.fixture(scope="session")
+def gpu_graph():
+    """Hold one processor's emitted graph against the oracle on the
+    environment's GPU execution provider, at the GPU tolerance; skip where the
+    environment has no GPU provider or no device.
+
+    The graph's arithmetic on a GPU is the device's, as the kernel's is, so it
+    is held to the band the kernel is (§spec:verification).
+    """
+    from ocio_codegen import gpu_runtime
+    from ocio_codegen.cuda import GPU_TOLERANCE
+
+    try:
+        runtime = gpu_runtime.GpuRuntime()
+    except (ImportError, OSError, RuntimeError) as exc:
+        # Any miss means "no GPU provider here", not a failure: the tests
+        # fail only on answers, never on machinery.
+        pytest.skip(f"no GPU execution provider here: {exc}")
+
+    def check(processor, model):
+        samples = lattice(processor)
+        return compare(
+            cpu_reference(processor, samples),
+            runtime.run(model, samples),
+            samples,
+            tolerance=GPU_TOLERANCE,
+            band=reference_band(processor, samples),
+        )
+
+    check.runtime = runtime
+    return check
+
+
+@pytest.fixture(scope="session")
+def cuda_runtime():
+    """Skip where the NVRTC library or a CUDA device is absent, so the
+    execution tests fail only on answers, never on machinery."""
+    pytest.importorskip("cuda.bindings")
+    from ocio_codegen import cuda
+
+    try:
+        cuda.device_arch()
+    except Exception as exc:  # any miss means "no GPU here", not a failure
+        pytest.skip(f"no usable CUDA runtime: {exc}")

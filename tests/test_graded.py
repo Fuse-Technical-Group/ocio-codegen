@@ -147,15 +147,6 @@ class TestKernelSource:
         cuda.compile_ptx(cuda.kernel_source(graded), "compute_75")
 
 
-@pytest.fixture(scope="module")
-def cuda_runtime():
-    pytest.importorskip("cuda.bindings")
-    try:
-        cuda.device_arch()
-    except Exception as exc:  # any miss means "no GPU here", not a failure
-        pytest.skip(f"no usable CUDA runtime: {exc}")
-
-
 @pytest.mark.usefixtures("cuda_runtime")
 class TestKernel:
     @pytest.mark.parametrize("grade", GRADES, ids=range(len(GRADES)))
