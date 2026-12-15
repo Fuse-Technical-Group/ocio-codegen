@@ -101,15 +101,15 @@ ocio-codegen census [--config URI]
 
 ## Usage
 
-Compile a color space pair or a display view. `-o` writes the graph and
+Compile a color space pair or a display view. `--onnx` writes the graph and
 `--cuda` writes the kernel; name either or both. `--verify` holds every
 artifact against OCIO's CPU processor before writing anything:
 
 ```sh
-ocio-codegen compile --from "Log3G10 REDWideGamutRGB" --to ACES2065-1 -o graph.onnx --verify
-ocio-codegen compile --display "sRGB - Display" --view "Un-tone-mapped" -o srgb.onnx
-ocio-codegen compile --display "Rec.2100-HLG - Display" --view "Video (colorimetric)" -o hlg.onnx
-ocio-codegen compile --display "sRGB - Display" --view "ACES 2.0 - SDR 100 nits (Rec.709)" -o aces.onnx
+ocio-codegen compile --from "Log3G10 REDWideGamutRGB" --to ACES2065-1 --onnx graph.onnx --verify
+ocio-codegen compile --display "sRGB - Display" --view "Un-tone-mapped" --onnx srgb.onnx
+ocio-codegen compile --display "Rec.2100-HLG - Display" --view "Video (colorimetric)" --onnx hlg.onnx
+ocio-codegen compile --display "sRGB - Display" --view "ACES 2.0 - SDR 100 nits (Rec.709)" --onnx aces.onnx
 ```
 
 The kernel is transpiled from the shader OCIO's own GPU renderer emits, so
@@ -124,7 +124,7 @@ config's 159 transforms produces a kernel that compiles and verifies:
 ocio-codegen compile --display "sRGB - Display" --view "ACES 2.0 - SDR 100 nits (Rec.709)" \
     --cuda aces.cu --verify
 ocio-codegen compile --from "Log3G10 REDWideGamutRGB" --to ACEScg \
-    -o red.onnx --cuda red.cu --verify
+    --onnx red.onnx --cuda red.cu --verify
 ```
 
 A transform carrying an op the compiler does not emit is refused, naming
@@ -210,7 +210,7 @@ alone. The CUDA kernel takes the exposure as an argument too, under the
 `apply_exp_*` entry points.
 
 ```sh
-ocio-codegen compile --from ACEScg --to ACEScg --exposure -o gain.onnx
+ocio-codegen compile --from ACEScg --to ACEScg --exposure --onnx gain.onnx
 ```
 
 The four `GRADING_*` families are not emitted — their parameters are control

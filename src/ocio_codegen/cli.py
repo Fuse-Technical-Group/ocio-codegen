@@ -96,9 +96,7 @@ def build_parser() -> argparse.ArgumentParser:
         "its four parameters taken as inputs (§spec:graded-render)",
     )
     _add_exposure(emit)
-    emit.add_argument(
-        "-o", "--output", metavar="PATH", help="write the ONNX graph here"
-    )
+    emit.add_argument("--onnx", metavar="PATH", help="write the ONNX graph here")
     emit.add_argument(
         "--cuda", metavar="PATH", help="write the fused CUDA kernel source here"
     )
@@ -240,14 +238,14 @@ def _resolve(parser: argparse.ArgumentParser, args: argparse.Namespace) -> Resol
 
 
 def _compile(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
-    if args.output is None and args.cuda is None:
+    if args.onnx is None and args.cuda is None:
         parser.error(
-            "name an artifact to write: -o for the graph, --cuda for the kernel"
+            "name an artifact to write: --onnx for the graph, --cuda for the kernel"
         )
     resolved = _resolve(parser, args)
     # Each artifact is compiled only when requested (§spec:emitted-graph), so
     # a request for the kernel alone never depends on the graph's emitters.
-    model = compile_processor(resolved) if args.output else None
+    model = compile_processor(resolved) if args.onnx else None
 
     # Generated before anything verifies or writes, so a shader the
     # transpiler refuses leaves both paths unwritten (§spec:cuda-kernel).
@@ -282,8 +280,8 @@ def _compile(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
                     return FAILED
 
     if model is not None:
-        onnx.save(model, args.output)
-        print(f"wrote {args.output}")
+        onnx.save(model, args.onnx)
+        print(f"wrote {args.onnx}")
     if source is not None:
         with open(args.cuda, "w") as artifact:
             artifact.write(source)

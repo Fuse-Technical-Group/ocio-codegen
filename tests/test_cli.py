@@ -78,7 +78,7 @@ def test_the_console_script_points_at_this_entry_point():
 def test_compile_writes_a_graph_recording_its_config_and_precision(graph):
     """The ROADMAP's first Verify item, end to end: a caller runs the console
     script and reads what came out."""
-    assert main(["compile", "--from", PAIR[0], "--to", PAIR[1], "-o", graph]) == OK
+    assert main(["compile", "--from", PAIR[0], "--to", PAIR[1], "--onnx", graph]) == OK
 
     model = onnx.load(graph)
     recorded = {entry.key: entry.value for entry in model.metadata_props}
@@ -89,7 +89,7 @@ def test_compile_writes_a_graph_recording_its_config_and_precision(graph):
 
 
 def test_compile_verify_holds_the_graph_against_the_cpu_processor(graph, capsys):
-    argv = ["compile", "--from", PAIR[0], "--to", PAIR[1], "-o", graph, "--verify"]
+    argv = ["compile", "--from", PAIR[0], "--to", PAIR[1], "--onnx", graph, "--verify"]
     assert main(argv) == OK
     printed = capsys.readouterr().out
     assert "0 of" in printed
@@ -100,13 +100,15 @@ def test_compile_verify_holds_the_graph_against_the_cpu_processor(graph, capsys)
 def test_compile_takes_a_display_view(display, view, graph):
     """The HLG view is here because a consumer asking for HLG output used to
     meet a refusal naming `REC2100_SURROUND` (§spec:op-coverage)."""
-    assert main(["compile", "--display", display, "--view", view, "-o", graph]) == OK
+    assert (
+        main(["compile", "--display", display, "--view", view, "--onnx", graph]) == OK
+    )
     recorded = {entry.key: entry.value for entry in onnx.load(graph).metadata_props}
     assert recorded[f"{METADATA_PREFIX}endpoints"].endswith(f"{display} / {view}")
 
 
 def test_compile_takes_a_config(graph):
-    argv = ["compile", "--from", PAIR[0], "--to", PAIR[1], "-o", graph]
+    argv = ["compile", "--from", PAIR[0], "--to", PAIR[1], "--onnx", graph]
     assert main([*argv, "--config", DEFAULT_CONFIG]) == OK
 
 
@@ -122,7 +124,7 @@ def test_compile_emits_a_cuda_kernel_beside_the_graph(graph, tmp_path):
         ACES_VIEW[0],
         "--view",
         ACES_VIEW[1],
-        "-o",
+        "--onnx",
         graph,
         "--cuda",
         str(kernel),
@@ -150,7 +152,7 @@ def test_compile_leads_a_display_view_with_a_live_grade(graph, tmp_path, capsys)
         ACES_VIEW[1],
         "--grade",
         "ASC",
-        "-o",
+        "--onnx",
         graph,
         "--cuda",
         str(kernel),
@@ -165,7 +167,7 @@ def test_compile_leads_a_display_view_with_a_live_grade(graph, tmp_path, capsys)
 def test_a_grade_needs_a_display_view(graph, capsys):
     argv = ["compile", "--from", PAIR[0], "--to", PAIR[1], "--grade", "ASC"]
     with pytest.raises(SystemExit) as raised:
-        main([*argv, "-o", graph])
+        main([*argv, "--onnx", graph])
     assert raised.value.code == USAGE
     assert "--grade" in capsys.readouterr().err
 
@@ -174,7 +176,7 @@ def test_compile_leads_a_same_space_request_with_a_live_exposure(graph, capsys):
     """An exposed graph takes the gain as an input and verifies across its
     range before it is written (§spec:exposed-render)."""
     argv = ["compile", "--from", "ACEScg", "--to", "ACEScg", "--exposure"]
-    assert main([*argv, "--verify", "-o", graph]) == OK
+    assert main([*argv, "--verify", "--onnx", graph]) == OK
     out = capsys.readouterr().out
     assert "EXPOSURE" in out
     assert "FAILED" not in out
@@ -186,7 +188,15 @@ def test_compile_emits_an_exposed_kernel(graph, tmp_path):
     """The kernel takes the exposure as an argument (§spec:exposed-render)."""
     kernel = tmp_path / "kernel.cu"
     argv = ["compile", "--from", PAIR[0], "--display", ACES_VIEW[0]]
-    argv += ["--view", ACES_VIEW[1], "--exposure", "-o", graph, "--cuda", str(kernel)]
+    argv += [
+        "--view",
+        ACES_VIEW[1],
+        "--exposure",
+        "--onnx",
+        graph,
+        "--cuda",
+        str(kernel),
+    ]
     assert main(argv) == OK
     assert "apply_exp_f32" in kernel.read_text()
 
@@ -207,7 +217,7 @@ def test_verify_holds_an_exposed_kernel_at_each_setting(graph, tmp_path, capsys)
     needs_a_cuda_device()
     # A scene-linear source, which is what an exposure leads.
     argv = ["compile", "--from", PAIR[1], "--display", ACES_VIEW[0]]
-    argv += ["--view", ACES_VIEW[1], "--exposure", "-o", graph]
+    argv += ["--view", ACES_VIEW[1], "--exposure", "--onnx", graph]
     argv += ["--cuda", str(tmp_path / "kernel.cu"), "--verify"]
     assert main(argv) == OK
     assert capsys.readouterr().out.count("kernel verified") == len(EXPOSURE_CHECKS)
@@ -247,7 +257,14 @@ def test_an_untranspilable_shader_refuses_the_kernel_and_writes_nothing(
     never holds a graph whose requested twin silently failed."""
     kernel = tmp_path / "kernel.cu"
     argv = ["compile", "--from", "ref", "--to", "graded"]
-    argv += ["--config", config_with_a_live_grade, "-o", graph, "--cuda", str(kernel)]
+    argv += [
+        "--config",
+        config_with_a_live_grade,
+        "--onnx",
+        graph,
+        "--cuda",
+        str(kernel),
+    ]
     assert main(argv) == WILL_NOT_EMIT
 
     err = capsys.readouterr().err
@@ -263,7 +280,16 @@ def test_a_display_view_carrying_the_aces_output_transform_verifies(graph, capsy
     with ``--verify`` because the op is the image's look: a graph that writes
     but disagrees is the failure worth catching here."""
     display, view = ACES_VIEW
-    argv = ["compile", "--display", display, "--view", view, "-o", graph, "--verify"]
+    argv = [
+        "compile",
+        "--display",
+        display,
+        "--view",
+        view,
+        "--onnx",
+        graph,
+        "--verify",
+    ]
     assert main(argv) == OK
     assert "0 of" in capsys.readouterr().out
 
@@ -273,7 +299,7 @@ def test_a_display_view_carrying_the_aces_output_transform_verifies(graph, capsy
 
 def test_an_unresolvable_name_exits_differently_from_a_refusal(graph, capsys):
     code = main(
-        ["compile", "--from", "Not A Color Space", "--to", "ACEScg", "-o", graph]
+        ["compile", "--from", "Not A Color Space", "--to", "ACEScg", "--onnx", graph]
     )
     assert code == CANNOT_RESOLVE != WILL_NOT_EMIT
     err = capsys.readouterr().err
@@ -289,7 +315,7 @@ def test_an_unloadable_config_is_refused_without_a_traceback(graph, capsys):
             PAIR[0],
             "--to",
             PAIR[1],
-            "-o",
+            "--onnx",
             graph,
             "--config",
             "ocio://default",
@@ -339,7 +365,7 @@ def test_an_unemittable_op_refuses_by_name_without_a_traceback(
             "unemittable",
             "--to",
             "ref",
-            "-o",
+            "--onnx",
             graph,
             "--config",
             config_with_an_unemittable_op,
@@ -402,7 +428,7 @@ def test_a_grading_curve_is_refused_by_name_and_writes_nothing(
             "ref",
             "--to",
             "graded",
-            "-o",
+            "--onnx",
             graph,
             "--config",
             config_with_grading_curves,
@@ -470,7 +496,7 @@ def test_compile_verify_refuses_to_certify_a_graph_on_no_evidence(
             "nonfinite",
             "--to",
             "ref",
-            "-o",
+            "--onnx",
             graph,
             "--config",
             config_with_a_non_finite_transform,
@@ -519,7 +545,7 @@ def test_a_config_naming_a_missing_lut_is_refused_without_a_traceback(
             "broken",
             "--to",
             "ref",
-            "-o",
+            "--onnx",
             graph,
             "--config",
             config_with_a_missing_lut,
@@ -589,7 +615,7 @@ def test_compile_emits_live_parameters_and_says_what_they_are(
             "ref",
             "--to",
             "graded",
-            "-o",
+            "--onnx",
             graph,
             "--config",
             config_with_a_live_grade,
@@ -609,13 +635,13 @@ def test_compile_emits_live_parameters_and_says_what_they_are(
 
 
 def test_compile_says_nothing_about_parameters_where_there_are_none(graph, capsys):
-    assert main(["compile", "--from", PAIR[0], "--to", PAIR[1], "-o", graph]) == OK
+    assert main(["compile", "--from", PAIR[0], "--to", PAIR[1], "--onnx", graph]) == OK
     assert "live parameters" not in capsys.readouterr().out
 
 
 def test_an_unwritable_output_path_is_refused_without_a_traceback(tmp_path, capsys):
     missing = str(tmp_path / "no-such-directory" / "graph.onnx")
-    code = main(["compile", "--from", PAIR[0], "--to", PAIR[1], "-o", missing])
+    code = main(["compile", "--from", PAIR[0], "--to", PAIR[1], "--onnx", missing])
     assert code == FAILED
     assert "Traceback" not in capsys.readouterr().err
 
@@ -630,14 +656,14 @@ def test_an_unwritable_output_path_is_refused_without_a_traceback(tmp_path, caps
 )
 def test_the_two_forms_are_mutually_exclusive_and_one_is_required(argv, graph, capsys):
     with pytest.raises(SystemExit) as caught:
-        main(["compile", *argv, "-o", graph])
+        main(["compile", *argv, "--onnx", graph])
     assert caught.value.code == USAGE
     assert "usage:" in capsys.readouterr().err
 
 
 def test_a_half_stated_form_says_which_half_is_missing(graph, capsys):
     with pytest.raises(SystemExit):
-        main(["compile", "--display", "sRGB - Display", "-o", graph])
+        main(["compile", "--display", "sRGB - Display", "--onnx", graph])
     assert "--view" in capsys.readouterr().err
 
 
@@ -648,8 +674,17 @@ def test_compile_needs_somewhere_to_write(capsys):
     assert caught.value.code == USAGE
     err = capsys.readouterr().err
     (error,) = [line for line in err.splitlines() if "error:" in line]
-    assert "-o" in error
+    assert "--onnx" in error
     assert "--cuda" in error
+
+
+@pytest.mark.parametrize("flag", ["-o", "--output"])
+def test_compile_names_the_graph_by_its_format(flag, tmp_path):
+    """The graph's flag names its format, as --cuda does the kernel's."""
+    graph = str(tmp_path / "graph.onnx")
+    with pytest.raises(SystemExit) as caught:
+        main(["compile", "--from", PAIR[0], "--to", PAIR[1], flag, graph])
+    assert caught.value.code == USAGE
 
 
 def buckets(printed):
@@ -725,7 +760,7 @@ def test_compile_refuses_an_exposure_ahead_of_one_the_config_carries(
             "--to",
             "graded",
             "--exposure",
-            "-o",
+            "--onnx",
             graph,
             "--config",
             config_with_a_live_grade,
