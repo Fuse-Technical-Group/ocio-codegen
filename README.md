@@ -232,6 +232,14 @@ Each row reports the median frame time of each artifact and which costs
 less. The report heads with the device, the execution provider and the
 library versions, because each one moves the numbers. `bench` needs the
 `bench` extra, which installs `onnxruntime-gpu` in place of `onnxruntime`.
+Both packages install the same module, so removing one deletes files the
+other needs. If you switch an environment between the `verify` and `bench`
+extras, reinstall the runtime as you switch:
+
+```sh
+uv sync --exact --extra bench --extra dev --reinstall-package onnxruntime-gpu
+uv sync --exact --extra verify --extra dev --reinstall-package onnxruntime
+```
 
 One run across the pinned config, on an RTX 6000 Ada at 4K with the graph
 under ONNX Runtime 1.32's CUDA provider, shows the spread. The kernel took
