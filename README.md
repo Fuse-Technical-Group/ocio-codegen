@@ -25,12 +25,14 @@ or OCIO at execution time:
 - **A fused CUDA kernel** runs the whole transform as one pass on an NVIDIA
   device, on the stream the pipeline already uses.
 
-Which one costs less depends on the executor and the transform. A fusing
-executor such as TensorRT runs a short chain of ops in one pass, the same
-cost as the kernel. An executor that runs the graph node by node, such as
-ONNX Runtime's CUDA provider, pays a pass over the frame per node. The ACES
-2.0 display renders split the graph into segments that no executor rejoins.
-In those last two cases the kernel costs a fraction of the graph.
+Which one costs less depends on the executor and the transform. An
+executor that runs the graph node by node, such as ONNX Runtime's CUDA
+provider, pays a pass over the frame per node. A fusing executor such as
+TensorRT closes most of that gap, but a short chain of ops still costs
+about twice the kernel. The ACES 2.0 display renders split the graph into
+segments that no executor rejoins, so there the kernel costs a fraction of
+the graph under any executor. The graph earns its place where it merges
+into a model's graph, or where the consumer has no CUDA device.
 `ocio-codegen bench` measures both on the device in use, so the choice
 between them rests on a number.
 
@@ -241,15 +243,36 @@ uv sync --exact --extra bench --extra dev --reinstall-package onnxruntime-gpu
 uv sync --exact --extra verify --extra dev --reinstall-package onnxruntime
 ```
 
-One run across the pinned config, on an RTX 6000 Ada at 4K with the graph
-under ONNX Runtime 1.32's CUDA provider, shows the spread. The kernel took
-0.26 to 0.33 ms on every transform, because one pass over the frame bounds
-it. The graph took from 0.27 ms on the raw views to 63 ms on the heaviest
-ACES 2.0 render, with a median of 3.0 ms. So the kernel cost less on 157
-of the 159 transforms and tied on the other two. TensorRT's provider fuses
-more of the graph than the CUDA provider does, so where the TensorRT
-libraries load, `bench` takes that provider, and its numbers are the ones
-to choose by.
+Two runs across the pinned config, on an RTX 6000 Ada at 4K with ONNX
+Runtime 1.32, show the spread. The kernel took 0.26 to 0.34 ms on every
+transform, because one pass over the frame bounds it.
+
+| Graph executor | Graph, fastest | Graph, median | Graph, slowest | Kernel faster |
+| --- | ---: | ---: | ---: | ---: |
+| CUDA provider | 0.27 ms | 3.0 ms | 63 ms | 157 of 159 |
+| TensorRT provider | 0.28 ms | 0.56 ms | 8.1 ms | 159 of 159 |
+
+On the identity transforms, such as the raw views, both artifacts only
+copy the frame and land within 3% of each other. Elsewhere TensorRT
+leaves the graph at about twice the kernel on a short chain and 28 times
+on an ACES 2.0 render. `bench` takes the TensorRT provider where its
+libraries load, because its numbers are the ones to choose by.
+
+### Run the benchmark under TensorRT
+
+ONNX Runtime 1.32's TensorRT provider links TensorRT 10 and CUDA 13. The
+NGC image `nvcr.io/nvidia/tensorrt:26.05-py3` carries both. With the NVIDIA
+Container Toolkit's CDI spec installed, run `bench` in it from the
+repository root:
+
+```sh
+podman run --rm --device nvidia.com/gpu=all --security-opt label=disable \
+  -v "$PWD":/src -w /src -e UV_PROJECT_ENVIRONMENT=/venv \
+  nvcr.io/nvidia/tensorrt:26.05-py3 bash -c \
+  'pip install -q uv && uv sync --frozen --extra bench && uv run --no-sync ocio-codegen bench --output cost.md'
+```
+
+The report's "Graph executor" row names the provider the session took.
 
 ## Verification
 

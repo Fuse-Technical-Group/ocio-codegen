@@ -114,16 +114,15 @@ written artifact against the oracle before anything is written, so a
 consumer that takes only the kernel neither pays for nor depends on the
 graph's executor.
 
-*Why two targets*: each wins where the other loses, and both losses are
-measured. A fusing executor such as TensorRT folds a 1×1 convolution and a
-short elementwise chain into one memory-bound pass, the same cost as a
-hand-written kernel, and a graph merges into a model's graph so the
-executor fuses color with the network; a kernel offers neither the
-portability nor the merge. An executor that runs the graph node by node,
-such as ONNX Runtime's CUDA provider, pays a frame pass per node, and the
-ACES 2.0 display renders split the graph into memory-bound segments no
-executor rejoins, so in both cases the kernel costs a fraction of the
-graph (§spec:cuda-kernel). No one artifact serves every consumer, so the
+*Why two targets*: the graph runs wherever ONNX runs, and it merges into
+a model's graph so the executor fuses color with the network; a kernel
+offers neither the portability nor the merge. As a standalone transform,
+the graph costs more on both executors measured. ONNX Runtime's CUDA
+provider pays a frame pass per node. TensorRT fuses more, yet a log curve
+and a matrix still take about twice the kernel's time, and only an
+identity transform ties, at the memory-bandwidth floor both share. The
+ACES 2.0 display renders split the graph into segments no executor
+rejoins (§spec:cuda-kernel). No one artifact serves every consumer, so the
 compiler emits both and §spec:artifact-cost reports which costs less, per
 transform, on the consumer's device. *Rejected*: carrying the kernel inside
 the graph as a custom op, which ties the graph to one executor's plugin ABI
@@ -611,7 +610,7 @@ about the consumer's executor, not about the reference.
 The kernel is the whole transform as one fused pass, the compiler's second
 target (§spec:emitted-graph). A graph executor pays a full-frame memory
 pass per fusion segment, and the ACES 2.0 display renders carry a chain
-those executors cannot rejoin: at 4K on an RTX 6000 Ada, 9 ms under
+those executors cannot rejoin: at 4K on an RTX 6000 Ada, 6 to 8 ms under
 TensorRT against the 0.26 ms the kernel costs. The gap is structural, not
 tunable — reduced precision recovers a fifth, and baking the render into a
 shaped `Lut3D` fails outright: the gamut compressor has near-cusp curvature
