@@ -52,6 +52,25 @@ def test_a_scalar_constant_is_rank_one():
     assert run_graph(model, SAMPLES) == pytest.approx(SAMPLES + 0.5)
 
 
+@pytest.mark.parametrize(
+    ("low", "high", "expected"),
+    [
+        (0.0, 1.0, np.clip(SAMPLES, 0.0, 1.0)),
+        (0.0, None, np.maximum(SAMPLES, 0.0)),
+        (None, 1.0, np.minimum(SAMPLES, 1.0)),
+    ],
+)
+def test_clip_bounds_are_rank_zero(low, high, expected):
+    """ONNX defines Clip's bounds as scalars, and Core ML's MLProgram
+    rejects a one-element tensor where a scalar belongs."""
+    builder = GraphBuilder()
+    model = builder.build(builder.clip(INPUT, low, high), "clip", {})
+    assert [onnx.numpy_helper.to_array(t).shape for t in model.graph.initializer] == [
+        ()
+    ] * (2 - (low, high).count(None))
+    assert run_graph(model, SAMPLES) == pytest.approx(expected)
+
+
 def test_the_arithmetic_helpers_chain():
     builder = GraphBuilder()
     two = builder.scalar("two", 2.0)

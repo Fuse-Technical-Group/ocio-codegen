@@ -143,6 +143,26 @@ class GraphBuilder:
         )
         return output
 
+    def clip(
+        self,
+        x: str,
+        low: float | None = None,
+        high: float | None = None,
+        hint: str = "clip",
+    ) -> str:
+        """Hold ``x`` within ``[low, high]``, leaving an absent bound open.
+
+        The bounds are rank zero, as ONNX defines them; Core ML's MLProgram
+        rejects the one-element tensor ``scalar`` builds.
+        """
+        bounds = [
+            "" if value is None else self.constant(f"{hint}_{side}", value)
+            for side, value in (("low", low), ("high", high))
+        ]
+        while bounds and not bounds[-1]:
+            bounds.pop()
+        return self.op("Clip", [x, *bounds])
+
     def mul(self, a: str, b: str) -> str:
         return self.op("Mul", [a, b])
 

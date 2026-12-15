@@ -31,6 +31,11 @@ from ocio_codegen.builder import CHANNEL_AXIS, CHANNELS, GraphBuilder
 #: nothing a consumer can feed the graph reaches it.
 UNBOUNDED = 1e30
 
+#: A 1x1 convolution's pads, spelled out. ONNX defaults them to zero, but Core
+#: ML's MLProgram parser rejects a convolution that leaves them implicit while
+#: the spatial dimensions are free.
+UNPADDED = [0, 0, 0, 0]
+
 #: The floor OCIO's own ``Log`` op holds its argument at, so ``log(0)`` never
 #: reaches an output. Measured against the CPU processor: OCIO returns
 #: -37.9298 for log10 of any non-positive input, which is log10 of the
@@ -375,7 +380,7 @@ def emit_matrix(builder: GraphBuilder, transform: Any, x: str) -> str:
         "matrix_weight", matrix[:CHANNELS, :CHANNELS].reshape(CHANNELS, CHANNELS, 1, 1)
     )
     bias = builder.constant("matrix_bias", offset[:CHANNELS])
-    return builder.op("Conv", [x, weight, bias], kernel_shape=[1, 1])
+    return builder.op("Conv", [x, weight, bias], kernel_shape=[1, 1], pads=UNPADDED)
 
 
 def range_bounds(transform: Any) -> tuple[float, float, float, float]:
@@ -421,10 +426,7 @@ def emit_range(builder: GraphBuilder, transform: Any, x: str) -> str:
 
     low = -UNBOUNDED if math.isnan(min_in) else min_in
     high = UNBOUNDED if math.isnan(max_in) else max_in
-    y = builder.op(
-        "Clip",
-        [x, builder.scalar("range_low", low), builder.scalar("range_high", high)],
-    )
+    y = builder.clip(x, low, high, hint="range")
 
     if any(math.isnan(bound) for bound in (min_in, max_in, min_out, max_out)):
         return y
@@ -571,7 +573,6 @@ def emit_exponent_with_linear(builder: GraphBuilder, transform: Any, x: str) -> 
     style = _negative_style(transform, (MIRROR, LINEAR))
 
     source = builder.op("Abs", [x]) if style == MIRROR else x
-    zero = builder.scalar("zero", 0.0)
     slope = builder.per_channel("moncurve_slope", [curve.slope for curve in curves])
     offsets = builder.per_channel("moncurve_offset", offset)
     scaled = builder.per_channel(
@@ -592,7 +593,7 @@ def emit_exponent_with_linear(builder: GraphBuilder, transform: Any, x: str) -> 
         curved = builder.sub(
             builder.mul(
                 builder.pow(
-                    builder.op("Clip", [source, zero]),
+                    builder.clip(source, 0.0, hint="moncurve_floor"),
                     builder.per_channel(
                         "moncurve_reciprocal_gamma", [1.0 / value for value in gamma]
                     ),
@@ -604,8 +605,10 @@ def emit_exponent_with_linear(builder: GraphBuilder, transform: Any, x: str) -> 
     else:
         linear = builder.mul(source, slope)
         curved = builder.pow(
-            builder.op(
-                "Clip", [builder.div(builder.add(source, offsets), scaled), zero]
+            builder.clip(
+                builder.div(builder.add(source, offsets), scaled),
+                0.0,
+                hint="moncurve_floor",
             ),
             builder.per_channel("moncurve_gamma", gamma),
         )
@@ -632,7 +635,7 @@ def emit_log(builder: GraphBuilder, transform: Any, x: str) -> str:
     base = float(transform.getBase())
     if _is_inverse(transform):
         return builder.pow(builder.scalar("log_base", base), x)
-    argument = builder.op("Clip", [x, builder.scalar("log_floor", LOG_FLOOR)])
+    argument = builder.clip(x, LOG_FLOOR, hint="log_floor")
     return builder.mul(
         builder.op("Log", [argument]),
         builder.scalar("log_scale", 1.0 / math.log(base)),
@@ -747,12 +750,10 @@ def emit_log_camera(builder: GraphBuilder, transform: Any, x: str) -> str:
         )
         linear = builder.div(builder.sub(x, linear_offset), linear_slope)
     else:
-        argument = builder.op(
-            "Clip",
-            [
-                builder.add(builder.mul(x, lin_slope), lin_offset),
-                builder.scalar("log_floor", LOG_FLOOR),
-            ],
+        argument = builder.clip(
+            builder.add(builder.mul(x, lin_slope), lin_offset),
+            LOG_FLOOR,
+            hint="log_floor",
         )
         curved = builder.add(
             builder.mul(
@@ -947,14 +948,7 @@ def _uniform_index(
     ``clip(x, 0, 1) * (length - 1)``. No slot offset — the position is the
     whole index."""
     position = builder.mul(
-        builder.op(
-            "Clip",
-            [
-                x,
-                builder.scalar("lut1d_low", LUT1D_DOMAIN[0]),
-                builder.scalar("lut1d_high", LUT1D_DOMAIN[1]),
-            ],
-        ),
+        builder.clip(x, LUT1D_DOMAIN[0], LUT1D_DOMAIN[1], hint="lut1d_domain"),
         builder.scalar("lut1d_scale", float(length - 1)),
     )
     return position, None
@@ -994,9 +988,7 @@ def _half_domain_index(builder: GraphBuilder, x: str) -> tuple[str, str]:
     normal_min = builder.scalar("half_normal_min", HALF_NORMAL_MIN)
     normal = builder.op("Greater", [magnitude, normal_min])
 
-    clipped = builder.op(
-        "Clip", [magnitude, normal_min, builder.scalar("half_max", HALF_MAX)]
-    )
+    clipped = builder.clip(magnitude, HALF_NORMAL_MIN, HALF_MAX, hint="half_range")
     exponent = builder.op(
         "Floor",
         [
@@ -1194,9 +1186,8 @@ def emit_rec2100_surround(builder: GraphBuilder, transform: Any, x: str) -> str:
     luminance = _luminance(
         builder, x, builder.per_channel("rec2100_luma", REC2100_LUMA)
     )
-    floored = builder.op(
-        "Clip",
-        [builder.op("Abs", [luminance]), builder.scalar("rec2100_min_lum", floor)],
+    floored = builder.clip(
+        builder.op("Abs", [luminance]), floor, hint="rec2100_min_lum"
     )
     return builder.mul(
         x, builder.pow(floored, builder.scalar("rec2100_exponent", exponent))
@@ -1312,7 +1303,7 @@ def _matrix3(builder: GraphBuilder, hint: str, matrix: np.ndarray, x: str) -> st
     weight = builder.constant(
         hint, np.asarray(matrix).reshape(CHANNELS, CHANNELS, 1, 1)
     )
-    return builder.op("Conv", [x, weight], kernel_shape=[1, 1])
+    return builder.op("Conv", [x, weight], kernel_shape=[1, 1], pads=UNPADDED)
 
 
 def _channel(builder: GraphBuilder, x: str, index: int) -> str:
@@ -1619,7 +1610,7 @@ def emit_aces_output_transform(builder: GraphBuilder, transform: Any, x: str) ->
         builder.mul(
             builder.scalar("aces2_lightness_scale", aces2.J_SCALE),
             builder.pow(
-                builder.op("Clip", [achromatic, zero]),
+                builder.clip(achromatic, 0.0, hint="aces2_achromatic"),
                 builder.scalar("aces2_cz", aces2.CZ),
             ),
         ),
@@ -2532,14 +2523,7 @@ def _cdl_invert(builder: GraphBuilder, value: str) -> str:
 
 def _cdl_clamp(builder: GraphBuilder, x: str) -> str:
     """Hold a value in the unit interval, which is what makes ``ASC`` ``ASC``."""
-    return builder.op(
-        "Clip",
-        [
-            x,
-            builder.scalar("cdl_low", CDL_CLAMP[0]),
-            builder.scalar("cdl_high", CDL_CLAMP[1]),
-        ],
-    )
+    return builder.clip(x, CDL_CLAMP[0], CDL_CLAMP[1], hint="cdl")
 
 
 def _cdl_power(builder: GraphBuilder, x: str, power: str, clamps: bool) -> str:
