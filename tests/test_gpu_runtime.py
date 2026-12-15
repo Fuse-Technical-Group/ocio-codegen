@@ -49,3 +49,35 @@ class TestPlugin:
         leftover = types.ModuleType(gpu_runtime.RTX_MODULE)
         monkeypatch.setitem(sys.modules, gpu_runtime.RTX_MODULE, leftover)
         assert gpu_runtime.rtx_plugin() is None
+
+
+class TestStrictSession:
+    def test_the_cuda_provider_computes_in_full_float32(self):
+        """ONNX Runtime's CUDA provider enables TF32 by default, which rounds
+        the 1x1 convolution's inputs to a 10-bit mantissa: a precision choice
+        a consumer makes, not a property of the graph."""
+        assert gpu_runtime.gpu_package_providers() == [
+            ("TensorrtExecutionProvider", {}),
+            ("CUDAExecutionProvider", {"use_tf32": "0"}),
+        ]
+
+    @pytest.mark.parametrize(("cpu_fallback", "entry"), [(False, "1"), (True, "0")])
+    def test_a_strict_session_refuses_cpu_fallback(self, cpu_fallback, entry):
+        """A node the GPU provider cannot place runs on the CPU unless this is
+        set, and agreement would then certify the CPU under the provider's
+        name."""
+        ort = pytest.importorskip("onnxruntime")
+        options = gpu_runtime.session_options(ort, cpu_fallback=cpu_fallback)
+        assert options.get_session_config_entry(gpu_runtime.NO_CPU_FALLBACK) == entry
+
+    def test_a_refused_fallback_is_named(self):
+        message = (
+            "[ONNXRuntimeError] : 1 : FAIL : This session contains graph nodes "
+            "that are assigned to the default CPU EP, but fallback to CPU EP has "
+            "been explicitly disabled by the user."
+        )
+        refusal = gpu_runtime.fallback_refusal(RuntimeError(message))
+        assert isinstance(refusal, gpu_runtime.CpuFallbackError)
+
+    def test_another_failure_is_not_a_refused_fallback(self):
+        assert gpu_runtime.fallback_refusal(RuntimeError("out of memory")) is None

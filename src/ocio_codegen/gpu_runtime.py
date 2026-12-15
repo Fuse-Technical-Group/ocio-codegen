@@ -10,7 +10,9 @@ whichever the environment carries, for the bench's timing and the suite's GPU
 verification alike.
 
 ONNX Runtime falls back to the CPU without raising when a GPU provider fails
-to load, so every session is checked against the provider it reports.
+to load, so every session is checked against the provider it reports. It
+also places a node its provider has no kernel for on the CPU; a verifying
+session refuses that, so agreement is a statement about the GPU.
 """
 
 from __future__ import annotations
@@ -21,9 +23,12 @@ import importlib
 import pathlib
 import sys
 from collections.abc import Mapping, Sequence
+from typing import Any
 
 import numpy as np
 import onnx
+
+from ocio_codegen.oracle import graph_inputs
 
 #: The TensorRT-RTX execution provider. NVIDIA ships it as a plugin library
 #: beside the plain onnxruntime package, which ONNX Runtime registers at run
@@ -43,9 +48,51 @@ PROVIDERS = (RTX_PROVIDER, *GPU_PACKAGE_PROVIDERS)
 #: The CUDA runtime the TensorRT-RTX plugin links against, by soname.
 CUDA_RUNTIME = "libcudart.so.13"
 
+#: The session entry that refuses a node the GPU provider cannot place,
+#: rather than running it on the CPU.
+NO_CPU_FALLBACK = "session.disable_cpu_ep_fallback"
+
+#: What ONNX Runtime's refusal says, which is all that tells it apart: the
+#: runtime raises one exception type for every failure.
+FALLBACK_REFUSED = "fallback to CPU EP has been explicitly disabled"
+
+#: Full float32 arithmetic on the CUDA provider. It enables TF32 by default,
+#: which rounds the 1x1 convolution's inputs to a 10-bit mantissa: a precision
+#: choice a consumer makes, not a property of the graph.
+CUDA_OPTIONS = {"use_tf32": "0"}
+
 
 class NoGpuProviderError(RuntimeError):
     """ONNX Runtime has no GPU execution provider for the graph."""
+
+
+class CpuFallbackError(RuntimeError):
+    """The GPU provider has no kernel for a node of the graph, and the
+    session refused to run that node on the CPU."""
+
+
+def gpu_package_providers() -> list[tuple[str, dict[str, str]]]:
+    """Returns onnxruntime-gpu's providers, preferred first, each with the
+    options its sessions take."""
+    options = {"CUDAExecutionProvider": CUDA_OPTIONS}
+    return [(name, dict(options.get(name, {}))) for name in GPU_PACKAGE_PROVIDERS]
+
+
+def session_options(ort, *, cpu_fallback: bool):
+    """Returns session options that run a node the GPU provider cannot place
+    on the CPU only where ``cpu_fallback`` allows it."""
+    options = ort.SessionOptions()
+    options.log_severity_level = 3
+    options.add_session_config_entry(NO_CPU_FALLBACK, "0" if cpu_fallback else "1")
+    return options
+
+
+def fallback_refusal(error: Exception) -> CpuFallbackError | None:
+    """Returns ``error`` as a `CpuFallbackError` where it is ONNX Runtime
+    refusing a node the GPU provider cannot place, or None."""
+    if FALLBACK_REFUSED in str(error):
+        return CpuFallbackError(str(error).splitlines()[0])
+    return None
 
 
 def gpu_provider(session_providers: Sequence[str]) -> str:
@@ -79,9 +126,15 @@ class GpuRuntime:
     """Builds ONNX Runtime sessions on the environment's GPU execution
     provider: TensorRT-RTX where its plugin is installed, and otherwise
     onnxruntime-gpu's TensorRT provider where its libraries load, then its
-    CUDA provider."""
+    CUDA provider.
 
-    def __init__(self) -> None:
+    A session runs every node on the provider unless ``cpu_fallback`` allows
+    ONNX Runtime to place a node the provider cannot run on the CPU, as a
+    consumer's session does by default.
+    """
+
+    def __init__(self, *, cpu_fallback: bool = False) -> None:
+        self._cpu_fallback = cpu_fallback
         plugin = rtx_plugin()
         if plugin is not None:
             _load_cuda_runtime(pathlib.Path(plugin.get_library_path()).parent)
@@ -96,6 +149,7 @@ class GpuRuntime:
         else:
             self._devices = None
             _require_gpu_package(ort)
+            self._providers = _loadable_providers(ort)
             self._place = ("cuda", 0)
         # ONNX Runtime lists every provider it was built with, loadable or
         # not, so the provider is known once a session reports it.
@@ -112,39 +166,51 @@ class GpuRuntime:
         )
 
     def session(self, model: onnx.ModelProto, sizes: Mapping[str, int] | None = None):
-        """Returns a session running ``model`` on the GPU provider, or raises
-        `NoGpuProviderError` where ONNX Runtime fell back to the CPU.
+        """Returns a session running ``model`` on the GPU provider. Raises
+        `NoGpuProviderError` where ONNX Runtime fell back to the CPU, and
+        `CpuFallbackError` where a node needs the CPU and the runtime
+        refuses that.
 
         ``sizes`` fixes the graph's free dimensions by name. TensorRT-RTX
         otherwise builds an engine for every size the graph accepts; a
         real-time pipeline runs one.
         """
-        options = self._ort.SessionOptions()
-        options.log_severity_level = 3
-        if self._devices is not None:
-            for name, size in (sizes or {}).items():
-                options.add_free_dimension_override_by_name(name, size)
-            options.add_provider_for_devices(self._devices, {})
-            session = self._ort.InferenceSession(
-                model.SerializeToString(), sess_options=options
-            )
-        else:
-            # ONNX Runtime prints a provider that fails to load, and its
-            # fallback, to standard output, where a report goes.
-            with contextlib.redirect_stdout(sys.stderr):
+        options = session_options(self._ort, cpu_fallback=self._cpu_fallback)
+        try:
+            if self._devices is not None:
+                for name, size in (sizes or {}).items():
+                    options.add_free_dimension_override_by_name(name, size)
+                options.add_provider_for_devices(self._devices, {})
                 session = self._ort.InferenceSession(
-                    model.SerializeToString(),
-                    options,
-                    providers=list(GPU_PACKAGE_PROVIDERS),
+                    model.SerializeToString(), sess_options=options
                 )
+            else:
+                # ONNX Runtime prints a provider that fails to load, and its
+                # fallback, to standard output, where a report goes.
+                with contextlib.redirect_stdout(sys.stderr):
+                    session = self._ort.InferenceSession(
+                        model.SerializeToString(),
+                        options,
+                        providers=self._providers,
+                    )
+        except Exception as exc:  # ONNX Runtime raises its own unexported types
+            refusal = fallback_refusal(exc)
+            if refusal is None:
+                raise
+            raise refusal from exc
         self.provider_name = gpu_provider(session.get_providers())
         return session
 
-    def run(self, model: onnx.ModelProto, samples: np.ndarray) -> np.ndarray:
-        """Returns ``model``'s answer for ``samples`` on the GPU provider."""
-        session = self.session(model)
-        feed = {model.graph.input[0].name: np.ascontiguousarray(samples, np.float32)}
-        return session.run(None, feed)[0]
+    def run(
+        self,
+        model: onnx.ModelProto,
+        samples: np.ndarray,
+        parameters: Mapping[str, Any] | None = None,
+    ) -> np.ndarray:
+        """Returns ``model``'s answer for ``samples`` on the GPU provider,
+        with ``parameters`` bound to its live inputs, as
+        `oracle.run_graph` binds them."""
+        return self.session(model).run(None, graph_inputs(samples, parameters))[0]
 
 
 def _load_cuda_runtime(plugin_dir: pathlib.Path) -> None:
@@ -177,6 +243,33 @@ def _rtx_devices(ort, library: str) -> list:
             "needs an NVIDIA RTX card, Ampere or later"
         )
     return devices
+
+
+def _loadable_providers(ort) -> list[tuple[str, dict[str, str]]]:
+    """Returns the onnxruntime-gpu providers whose libraries load here.
+
+    ONNX Runtime lists every provider it was built with, and where one fails
+    to load it retries the session with the CPU provider named explicitly,
+    which a session refusing CPU fallback rejects. A session over a one-node
+    graph finds the loadable ones first, so a refusing session names only
+    those.
+    """
+    image = onnx.helper.make_tensor_value_info("image", onnx.TensorProto.FLOAT, [1])
+    probe = onnx.helper.make_model(
+        onnx.helper.make_graph(
+            [onnx.helper.make_node("Identity", ["image"], ["out"])],
+            "probe",
+            [image],
+            [onnx.helper.make_tensor_value_info("out", onnx.TensorProto.FLOAT, [1])],
+        )
+    )
+    options = ort.SessionOptions()
+    options.log_severity_level = 3
+    with contextlib.redirect_stdout(sys.stderr):
+        loaded = ort.InferenceSession(
+            probe.SerializeToString(), options, providers=gpu_package_providers()
+        ).get_providers()
+    return [entry for entry in gpu_package_providers() if entry[0] in loaded]
 
 
 def _require_gpu_package(ort) -> None:

@@ -176,7 +176,7 @@ live parameters (bind to vary per frame; unbound reads the default):
 ```
 
 From Python, `parameters(model)` answers the same question off the artifact,
-and any runtime binds them the way it binds the image:
+and a runtime binds them the way it binds the image:
 
 ```python
 from ocio_codegen import compile_colorspaces, parameters
@@ -185,6 +185,11 @@ model = compile_colorspaces("ref", "graded", config="grade.ocio")
 parameters(model)  # {"EXPOSURE": array([0.5], dtype=float32), ...}
 session.run(None, {"input": image, "EXPOSURE": [1.5]})
 ```
+
+ONNX Runtime's CPU and CUDA providers apply a bound value. Its TensorRT and
+TensorRT RTX providers ignore it and run the stored default, because both
+compile an input backed by an initializer as a constant. Under either
+TensorRT provider, a live parameter keeps the value it was compiled with.
 
 A knob needs an op to hang on, and OCIO drops an op set to its own identity
 before the compiler sees it. So a template config whose grade is neutral —
@@ -259,7 +264,7 @@ median.
 | Implementation | Fastest | Median | Slowest | Slower than twice the median |
 | --- | ---: | ---: | ---: | --- |
 | CUDA kernel, standalone | 0.26 ms | 0.27 ms | 0.32 to 0.34 ms | none |
-| ONNX graph, CUDA provider | 0.27 ms | 3.0 ms | 63 ms | the 24 ACES 2.0 views, at 48 to 63 ms; the 24 transforms with a 1D table, at 6.8 to 15 ms |
+| ONNX graph, CUDA provider | 0.27 ms | 3.0 ms | 63 ms | the 24 ACES 2.0 views, at 48 to 63 ms; the 24 transforms with a 1D table, at 6.6 to 16 ms |
 | ONNX graph, TensorRT | 0.28 ms | 0.56 ms | 8.1 ms | the 24 ACES 2.0 views, at 6.7 to 8.1 ms |
 | ONNX graph, TensorRT RTX, plugin 0.5.1 | 0.27 ms | 0.77 ms | 8.4 ms | the 24 ACES 2.0 views, at 6.8 to 8.4 ms |
 
@@ -319,7 +324,12 @@ failed, 0 skipped, 159 total**.
 On a machine with a GPU, the test suite also runs every graph under the GPU
 execution provider the environment carries, TensorRT RTX with the
 `bench-rtx` extra and TensorRT or CUDA with the `bench` extra, and holds it
-to the kernel's tolerance. All 159 agree under each of the three.
+to the kernel's tolerance. Every node runs on the GPU, and the CUDA provider
+computes in full float32. Under TensorRT RTX and TensorRT, all 159 agree.
+The CUDA provider has no kernel for `Atan`, the hue angle in each ACES 2.0
+view, so it refuses those 24 graphs, and the other 135 agree. The `gpu`
+workflow runs these tests, and the kernel's, on a self-hosted GPU runner
+when a maintainer labels a pull request `gpu`.
 
 The suite also renders one ACES 2.0 view from each of the config's 18 log
 encodings. The kernel agrees from all 18. The graph disagrees from 11 of

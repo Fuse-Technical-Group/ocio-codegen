@@ -1,9 +1,10 @@
 name: gpu
 
 # The device tests: the CUDA kernel executed against the oracle
-# (§spec:cuda-kernel) and the emitted graph on ONNX Runtime's CUDA executor
-# (§spec:verification). The hosted runners in quality.yml have no GPU, so
-# there these tests find no device and skip; here they run.
+# (§spec:cuda-kernel) and the emitted graph on a GPU execution provider
+# (§spec:verification), once per runtime that carries one. The hosted
+# runners in quality.yml have no GPU, so there these tests find no device
+# and skip; here they run.
 #
 # A maintainer asks for a run: by dispatch, or by labelling a pull request
 # `gpu`, which only someone with triage rights can do. The repository is
@@ -40,10 +41,16 @@ jobs:
        contains(github.event.pull_request.labels.*.name, 'gpu'))
     runs-on: bench-render
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # bench: onnxruntime-gpu, under TensorRT where its libraries load and
+        # the CUDA provider otherwise. bench-rtx: the TensorRT-RTX plugin
+        # beside plain onnxruntime. The two install the same module, so each
+        # runs in its own environment.
+        runtime: [bench, bench-rtx]
     env:
-      # The gpu extra replaces the CPU runtime the verify extra installs; the
-      # two conflict, so this environment carries only the CUDA build.
-      RUN: uv run --locked --python 3.12 --extra gpu --extra dev
+      RUN: uv run --locked --python 3.12 --extra ${{ matrix.runtime }} --extra dev
     steps:
       - uses: actions/checkout@v7
         with:
@@ -62,28 +69,26 @@ jobs:
       - name: Device probes
         run: |
           $RUN python - <<'EOF'
-          import onnxruntime as ort
-
-          from ocio_codegen import cuda
+          from ocio_codegen import cuda, gpu_runtime
           from ocio_codegen.addressing import DEFAULT_CONFIG, load_config, resolve_colorspaces
           from ocio_codegen.compiler import compile_processor
-          from ocio_codegen.oracle import lattice, run_graph
+          from ocio_codegen.oracle import lattice
 
-          print("onnxruntime", ort.__version__, ort.get_available_providers())
-          ort.preload_dlls()
           print("cuda device", cuda.device_arch())
 
-          # run_graph turns CPU fallback off, so this runs only if the CUDA
-          # executor loads its libraries and claims every node.
+          # The runtime refuses CPU fallback, so this runs only if a GPU
+          # provider loads its libraries and claims every node.
+          runtime = gpu_runtime.GpuRuntime()
           config = load_config(DEFAULT_CONFIG)
           resolved = resolve_colorspaces(config, "ACEScg", "ACES2065-1", uri=DEFAULT_CONFIG)
-          run_graph(compile_processor(resolved), lattice(resolved.processor),
-                    provider="CUDAExecutionProvider")
-          print("CUDAExecutionProvider runs a graph")
+          runtime.run(compile_processor(resolved), lattice(resolved.processor))
+          print("onnxruntime", runtime.version, "runs a graph on", runtime.provider_name)
           EOF
 
       - name: Device tests
-        run: $RUN pytest -rs tests/test_cuda.py tests/test_cuda_provider.py
+        # The whole suite: the kernel and GPU-provider tests are spread
+        # across modules, and the rest runs as it does in quality.yml.
+        run: $RUN pytest -rs
 
   # Carries the required check name, as quality.yml's summaries do. It runs
   # whatever the device job concluded, because GitHub counts a skipped

@@ -183,7 +183,8 @@ def gpu_graph():
     environment has no GPU provider or no device.
 
     The graph's arithmetic on a GPU is the device's, as the kernel's is, so it
-    is held to the band the kernel is (§spec:verification).
+    is held to the band the kernel is (§spec:verification). Every node runs on
+    the provider, or the session raises `gpu_runtime.CpuFallbackError`.
     """
     from ocio_codegen import gpu_runtime
     from ocio_codegen.cuda import GPU_TOLERANCE
@@ -195,11 +196,11 @@ def gpu_graph():
         # fail only on answers, never on machinery.
         pytest.skip(f"no GPU execution provider here: {exc}")
 
-    def check(processor, model):
+    def check(processor, model, parameters=None):
         samples = lattice(processor)
         return compare(
             cpu_reference(processor, samples),
-            runtime.run(model, samples),
+            runtime.run(model, samples, parameters),
             samples,
             tolerance=GPU_TOLERANCE,
             band=reference_band(processor, samples),
