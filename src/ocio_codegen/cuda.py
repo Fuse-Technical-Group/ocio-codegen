@@ -20,7 +20,9 @@ by the same philosophy as ``compiler.unsupported_ops`` (§spec:op-coverage).
 
 from __future__ import annotations
 
+import contextlib
 import re
+from collections.abc import Iterator
 
 import numpy as np
 import PyOpenColorIO as OCIO
@@ -48,10 +50,15 @@ __all__ = [
     "GRADED_ENTRY",
     "UnsupportedShaderError",
     "device_arch",
+    "device_name",
+    "device_planes",
     "entry_name",
     "grade_argument",
     "kernel_source",
+    "launch",
+    "loaded",
     "run_kernel",
+    "synchronize",
     "verify",
 ]
 
@@ -631,6 +638,15 @@ def device_arch() -> str:
     return f"compute_{major}{minor}"
 
 
+def device_name() -> str:
+    """Returns device zero's name, as the driver reports it."""
+    from cuda.bindings import driver as cu
+
+    _check(cu.cuInit(0))
+    name = _check(cu.cuDeviceGetName(64, _check(cu.cuDeviceGet(0))))
+    return name.split(b"\0", 1)[0].decode()
+
+
 def compile_ptx(source: str, arch: str | None = None) -> bytes:
     """Compile a generated kernel to PTX, or fail with NVRTC's own log.
 
@@ -696,7 +712,7 @@ def run_kernel(
     grade: Grade | None = None,
     exposure: float | None = None,
 ) -> np.ndarray:
-    """Execute a generated kernel over lattice-shaped samples, on device zero.
+    """Executes a generated kernel over lattice-shaped samples, on device zero.
 
     ``precision`` names the entry point. The half path quantizes the samples
     to float16 on the way in, which is the claim that entry point makes: the
@@ -719,51 +735,83 @@ def run_kernel(
 
     shape = np.shape(samples)
     planes = np.ascontiguousarray(np.reshape(samples, (CHANNELS, -1)), dtype=np.float32)
-    count = planes.shape[1]
     host_in = planes if precision == "f32" else planes.astype(np.float16)
+
+    with loaded(source, entry) as kernel, device_planes(host_in) as (d_in, d_out):
+        launch(kernel, d_in, d_out, planes.shape[1], exposure=exposure, grade=grade)
+        host_out = np.empty_like(host_in)
+        _check(cu.cuMemcpyDtoH(host_out.ctypes.data, d_out, host_out.nbytes))
+    return np.reshape(host_out.astype(np.float32), shape)
+
+
+@contextlib.contextmanager
+def loaded(source: str, entry: str) -> Iterator[object]:
+    """Yields ``entry`` of ``source``, compiled to a cubin for device zero and
+    loaded into its primary context, which stays current for the caller."""
+    from cuda.bindings import driver as cu
 
     code = compile_cubin(source)
     context = _check(cu.cuDevicePrimaryCtxRetain(_check(cu.cuDeviceGet(0))))
     _check(cu.cuCtxSetCurrent(context))
     module = _check(cu.cuModuleLoadData(code))
-    kernel = _check(cu.cuModuleGetFunction(module, entry.encode()))
+    try:
+        yield _check(cu.cuModuleGetFunction(module, entry.encode()))
+    finally:
+        cu.cuModuleUnload(module)
+
+
+@contextlib.contextmanager
+def device_planes(host_in: np.ndarray) -> Iterator[tuple[object, object]]:
+    """Yields an input and an output buffer on the current device, each the
+    size of ``host_in``, with ``host_in`` copied into the first."""
+    from cuda.bindings import driver as cu
 
     d_in = _check(cu.cuMemAlloc(host_in.nbytes))
     d_out = _check(cu.cuMemAlloc(host_in.nbytes))
     try:
         _check(cu.cuMemcpyHtoD(d_in, host_in.ctypes.data, host_in.nbytes))
-        arguments = [
-            np.array([int(d_in)], dtype=np.uint64),
-            np.array([int(d_out)], dtype=np.uint64),
-            np.array([count], dtype=np.int32),
-        ]
-        if exposure is not None:
-            arguments.append(np.array([exposure], dtype=np.float32))
-        if grade is not None:
-            arguments.append(grade_argument(grade))
-        pointers = np.array([a.ctypes.data for a in arguments], dtype=np.uint64)
-        _check(
-            cu.cuLaunchKernel(
-                kernel,
-                (count + BLOCK - 1) // BLOCK,
-                1,
-                1,
-                BLOCK,
-                1,
-                1,
-                0,
-                0,
-                pointers.ctypes.data,
-                0,
-            )
-        )
-        host_out = np.empty_like(host_in)
-        _check(cu.cuMemcpyDtoH(host_out.ctypes.data, d_out, host_out.nbytes))
+        yield d_in, d_out
     finally:
         cu.cuMemFree(d_in)
         cu.cuMemFree(d_out)
-        cu.cuModuleUnload(module)
-    return np.reshape(host_out.astype(np.float32), shape)
+
+
+def launch(
+    kernel,
+    d_in,
+    d_out,
+    count: int,
+    *,
+    exposure: float | None = None,
+    grade: Grade | None = None,
+) -> None:
+    """Launches ``kernel`` over ``count`` planar pixels on the default stream,
+    one thread per pixel, with the by-value arguments its entry point takes."""
+    from cuda.bindings import driver as cu
+
+    arguments = [
+        np.array([int(d_in)], dtype=np.uint64),
+        np.array([int(d_out)], dtype=np.uint64),
+        np.array([count], dtype=np.int32),
+    ]
+    if exposure is not None:
+        arguments.append(np.array([exposure], dtype=np.float32))
+    if grade is not None:
+        arguments.append(grade_argument(grade))
+    pointers = np.array([a.ctypes.data for a in arguments], dtype=np.uint64)
+    blocks = (count + BLOCK - 1) // BLOCK
+    _check(
+        cu.cuLaunchKernel(
+            kernel, blocks, 1, 1, BLOCK, 1, 1, 0, 0, pointers.ctypes.data, 0
+        )
+    )
+
+
+def synchronize() -> None:
+    """Waits for every launch on the current context to finish."""
+    from cuda.bindings import driver as cu
+
+    _check(cu.cuCtxSynchronize())
 
 
 def verify(

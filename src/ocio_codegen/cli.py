@@ -19,6 +19,7 @@ import sys
 from collections.abc import Sequence
 
 import onnx
+import PyOpenColorIO as OCIO
 
 from ocio_codegen import __version__, census
 from ocio_codegen.addressing import (
@@ -87,24 +88,7 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     _add_config(emit)
-    # A mutually exclusive group takes one argument at a time, so the two
-    # forms are told apart by their target: --to or --display. The source is
-    # shared — required by the first form, optional in the second.
-    form = emit.add_mutually_exclusive_group(required=True)
-    form.add_argument(
-        "--to", dest="dst", metavar="SPACE", help="target color space, with --from"
-    )
-    form.add_argument(
-        "--display", metavar="DISPLAY", help="target display, with --view"
-    )
-    emit.add_argument(
-        "--from",
-        dest="src",
-        metavar="SPACE",
-        help="source color space; required with --to, and defaults to the "
-        "config's reference space with --display",
-    )
-    emit.add_argument("--view", metavar="VIEW", help="view on --display")
+    _add_form(emit, required=True)
     emit.add_argument(
         "--grade",
         choices=sorted(GRADE_STYLES),
@@ -147,7 +131,64 @@ def build_parser() -> argparse.ArgumentParser:
     _add_config(report)
     report.set_defaults(run=_census)
 
+    measure = subcommands.add_parser(
+        "bench",
+        help="time both artifacts on a GPU",
+        description=(
+            "Time the ONNX graph and the CUDA kernel on the GPU, for every "
+            "transform in a config or for one request, and report which costs "
+            "less. Needs a CUDA device and the bench extra."
+        ),
+    )
+    _add_config(measure)
+    _add_form(measure, required=False)
+    measure.add_argument(
+        "--size",
+        type=_size,
+        default=None,
+        metavar="WxH",
+        help="frame size in pixels (default: {}x{})".format(*_DEFAULT_SIZE),
+    )
+    measure.add_argument(
+        "-o", "--output", metavar="PATH", help="also write the report here"
+    )
+    measure.set_defaults(run=_bench, grade=None, exposure=False)
+
     return parser
+
+
+#: `bench.DEFAULT_SIZE`, restated so building the parser does not import the
+#: timing module.
+_DEFAULT_SIZE = (3840, 2160)
+
+
+def _size(text: str) -> tuple[int, int]:
+    """``WxH`` as two positive pixel counts, or a usage error."""
+    width, _, height = text.partition("x")
+    if not (width.isdigit() and height.isdigit()) or 0 in (int(width), int(height)):
+        raise argparse.ArgumentTypeError(f"{text!r} is not WxH, such as 1920x1080")
+    return int(width), int(height)
+
+
+def _add_form(parser: argparse.ArgumentParser, *, required: bool) -> None:
+    # A mutually exclusive group takes one argument at a time, so the two
+    # forms are told apart by their target: --to or --display. The source is
+    # shared — required by the first form, optional in the second.
+    form = parser.add_mutually_exclusive_group(required=required)
+    form.add_argument(
+        "--to", dest="dst", metavar="SPACE", help="target color space, with --from"
+    )
+    form.add_argument(
+        "--display", metavar="DISPLAY", help="target display, with --view"
+    )
+    parser.add_argument(
+        "--from",
+        dest="src",
+        metavar="SPACE",
+        help="source color space; required with --to, and defaults to the "
+        "config's reference space with --display",
+    )
+    parser.add_argument("--view", metavar="VIEW", help="view on --display")
 
 
 def _add_config(parser: argparse.ArgumentParser) -> None:
@@ -374,6 +415,60 @@ def _verify(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
 
 def _census(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
     return census.report(args.config)
+
+
+def _bench(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
+    """Time both artifacts of one request, or of every transform in a config
+    (§spec:artifact-cost). A machine that cannot run either artifact on its
+    GPU is a failure with the reason, not a partial report."""
+    try:
+        from ocio_codegen import bench, cuda
+
+        if args.dst is not None or args.display is not None:
+            requests = [_resolve(parser, args)]
+        else:
+            requests = _every_transform(args.config)
+        width, height = args.size or bench.DEFAULT_SIZE
+        image = bench.frame(width, height)
+        graph = bench.GraphTimer(image)
+        kernel = bench.KernelTimer(image)
+        costs = []
+        for resolved in requests:
+            costs.append(bench.measure(resolved, graph, kernel))
+            print(f"timed {resolved.endpoints}", file=sys.stderr)
+        machine = bench.Machine(
+            device=cuda.device_name(),
+            provider=graph.provider or "none",
+            onnxruntime=graph.version,
+            ocio=OCIO.__version__,
+            config=args.config,
+            width=width,
+            height=height,
+        )
+    except (ImportError, RuntimeError) as exc:
+        return _refuse(exc, FAILED)
+
+    report = bench.render(machine, costs)
+    print(report, end="")
+    if args.output:
+        with open(args.output, "w") as written:
+            written.write(report)
+    return OK
+
+
+def _every_transform(uri: str) -> list[Resolved]:
+    """Every transform the census and the sweep walk, resolved."""
+    config = load_config(uri)
+    reference = reference_space(config)
+    return [
+        Resolved(
+            processor=processor,
+            config_name=config.getName(),
+            config_uri=uri,
+            endpoints=label,
+        )
+        for label, processor in enumerate_transforms(config, reference, uri=uri)
+    ]
 
 
 if __name__ == "__main__":  # pragma: no cover

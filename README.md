@@ -25,11 +25,14 @@ or OCIO at execution time:
 - **A fused CUDA kernel** runs the whole transform as one pass on an NVIDIA
   device, on the stream the pipeline already uses.
 
-For a short chain of ops, the two cost the same, because a graph executor
-fuses the chain into one pass anyway. The ACES 2.0 display renders split
-the graph into segments that no executor rejoins, so there the kernel
-costs under a thirtieth of the graph. `ocio-codegen bench` measures both on
-the device in use, so the choice between them rests on a number.
+Which one costs less depends on the executor and the transform. A fusing
+executor such as TensorRT runs a short chain of ops in one pass, the same
+cost as the kernel. An executor that runs the graph node by node, such as
+ONNX Runtime's CUDA provider, pays a pass over the frame per node. The ACES
+2.0 display renders split the graph into segments that no executor rejoins.
+In those last two cases the kernel costs a fraction of the graph.
+`ocio-codegen bench` measures both on the device in use, so the choice
+between them rests on a number.
 
 OCIO stays the authority for what a transform *is*. This project only
 changes what can execute it.
@@ -229,6 +232,16 @@ Each row reports the median frame time of each artifact and which costs
 less. The report heads with the device, the execution provider and the
 library versions, because each one moves the numbers. `bench` needs the
 `bench` extra, which installs `onnxruntime-gpu` in place of `onnxruntime`.
+
+One run across the pinned config, on an RTX 6000 Ada at 4K with the graph
+under ONNX Runtime 1.32's CUDA provider, shows the spread. The kernel took
+0.26 to 0.33 ms on every transform, because one pass over the frame bounds
+it. The graph took from 0.27 ms on the raw views to 63 ms on the heaviest
+ACES 2.0 render, with a median of 3.0 ms. So the kernel cost less on 157
+of the 159 transforms and tied on the other two. TensorRT's provider fuses
+more of the graph than the CUDA provider does, so where the TensorRT
+libraries load, `bench` takes that provider, and its numbers are the ones
+to choose by.
 
 ## Verification
 

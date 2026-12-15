@@ -94,7 +94,7 @@ baseline of known violations exists.
   reach the compiler from their operator, so no outside party reaches it.
 
 ## What the compiler emits §spec:emitted-graph
-*Status: in progress*
+*Status: complete*
 
 Two artifacts per transform, from one resolved request: an ONNX graph and a
 fused CUDA kernel. They share the request, the provenance, the three-channel
@@ -115,13 +115,15 @@ consumer that takes only the kernel neither pays for nor depends on the
 graph's executor.
 
 *Why two targets*: each wins where the other loses, and both losses are
-measured. A graph executor fuses a 1×1 convolution and a short elementwise
-chain into one memory-bound pass, the same cost as a hand-written kernel,
-and a graph merges into a model's graph so the executor fuses color with
-the network; a kernel offers neither the portability nor the merge. The
+measured. A fusing executor such as TensorRT folds a 1×1 convolution and a
+short elementwise chain into one memory-bound pass, the same cost as a
+hand-written kernel, and a graph merges into a model's graph so the
+executor fuses color with the network; a kernel offers neither the
+portability nor the merge. An executor that runs the graph node by node,
+such as ONNX Runtime's CUDA provider, pays a frame pass per node, and the
 ACES 2.0 display renders split the graph into memory-bound segments no
-executor rejoins, and there the kernel costs under a thirtieth of the graph
-(§spec:cuda-kernel). No one artifact serves every consumer, so the
+executor rejoins, so in both cases the kernel costs a fraction of the
+graph (§spec:cuda-kernel). No one artifact serves every consumer, so the
 compiler emits both and §spec:artifact-cost reports which costs less, per
 transform, on the consumer's device. *Rejected*: carrying the kernel inside
 the graph as a custom op, which ties the graph to one executor's plugin ABI
@@ -604,7 +606,7 @@ clearing that flag removes it (§spec:verification). The caution above is
 about the consumer's executor, not about the reference.
 
 ## CUDA kernel §spec:cuda-kernel
-*Status: in progress*
+*Status: complete*
 
 The kernel is the whole transform as one fused pass, the compiler's second
 target (§spec:emitted-graph). A graph executor pays a full-frame memory
@@ -675,7 +677,7 @@ unsuffixed literal drops an expression chain to double-precision
 arithmetic.
 
 ## Artifact cost §spec:artifact-cost
-*Status: not started*
+*Status: complete*
 
 A consumer choosing between the graph and the kernel needs the cost of
 each, on its device, for its transform. `ocio-codegen bench` measures both
@@ -689,9 +691,11 @@ per frame and which costs less.
 - The graph runs under ONNX Runtime on a GPU execution provider: TensorRT
   where it loads, CUDA otherwise. With no GPU provider the command refuses,
   because a CPU graph beside a GPU kernel measures the device rather than
-  the artifact.
-- Both artifacts run at float32 planar RGB, 3840×2160 unless `--size` names
-  another frame, with input and output resident on the device. The time is
+  the artifact. ONNX Runtime falls back to the CPU without raising, so the
+  provider checked is the one the session reports it runs on.
+- Both artifacts read one seeded frame of uniform values in `[0, 1]`, at
+  float32 planar RGB, 3840×2160 unless `--size` names another size, with
+  input and output resident on the device. The time is
   the median wall time of a synchronized run, after warm-up runs, so
   engine builds and module loads stay out of it.
 - An artifact that refuses the transform is a row stating the refusal, as

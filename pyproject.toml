@@ -29,6 +29,14 @@ verify = ["onnxruntime>=1.19"]
 # NVRTC library. Generating its source does not, so these stay optional the
 # same way the ONNX runtime does (§spec:cuda-kernel).
 cuda = ["cuda-python>=13", "nvidia-cuda-nvrtc>=13"]
+# Timing both artifacts on a GPU (§spec:artifact-cost) runs the graph under a
+# GPU execution provider. onnxruntime-gpu installs the same module as
+# onnxruntime, so the two extras conflict; 1.27 is the first release built
+# against CUDA 13, the major the cuda extra's NVRTC targets.
+bench = [
+    "ocio-codegen[cuda]",
+    "onnxruntime-gpu[cuda,cudnn]>=1.27; sys_platform != 'darwin' and python_version >= '3.11'",
+]
 # The test suite compiles every transpiled kernel with NVRTC, which needs no
 # device, so CPU-only CI carries the cuda extra too (§spec:cuda-kernel).
 # NVIDIA publishes no macOS wheel; there the compile census skips.
@@ -42,6 +50,7 @@ packages = ["src/ocio_codegen"]
 
 [tool.uv]
 required-version = ">=0.12"
+conflicts = [[{ extra = "verify" }, { extra = "bench" }]]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
