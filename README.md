@@ -251,21 +251,30 @@ uv sync --exact --extra bench --extra dev --reinstall-package onnxruntime-gpu
 uv sync --exact --extra verify --extra bench-rtx --extra dev --reinstall-package onnxruntime
 ```
 
-Three runs across the pinned config, on an RTX 6000 Ada at 4K with ONNX
-Runtime 1.32, show the spread. The kernel took 0.26 to 0.34 ms on every
-transform, because one pass over the frame bounds it.
+Three runs across the pinned config's 159 transforms, on an RTX 6000 Ada at
+4K with ONNX Runtime 1.32, show the spread. Each row stands on its own: the
+last column names the transforms that took more than twice that row's
+median.
 
-| Graph executor | Graph, fastest | Graph, median | Graph, slowest | Kernel faster |
-| --- | ---: | ---: | ---: | ---: |
-| CUDA provider | 0.27 ms | 3.0 ms | 63 ms | 157 of 159 |
-| TensorRT provider | 0.28 ms | 0.56 ms | 8.1 ms | 159 of 159 |
-| TensorRT RTX provider, plugin 0.5.1 | 0.27 ms | 0.77 ms | 8.4 ms | 152 of 159 |
+| Implementation | Fastest | Median | Slowest | Slower than twice the median |
+| --- | ---: | ---: | ---: | --- |
+| CUDA kernel, standalone | 0.26 ms | 0.27 ms | 0.32 to 0.34 ms | none |
+| ONNX graph, CUDA provider | 0.27 ms | 3.0 ms | 63 ms | the 24 ACES 2.0 views, at 48 to 63 ms; the 24 transforms with a 1D table, at 6.8 to 15 ms |
+| ONNX graph, TensorRT | 0.28 ms | 0.56 ms | 8.1 ms | the 24 ACES 2.0 views, at 6.7 to 8.1 ms |
+| ONNX graph, TensorRT RTX, plugin 0.5.1 | 0.27 ms | 0.77 ms | 8.4 ms | the 24 ACES 2.0 views, at 6.8 to 8.4 ms |
 
-On the identity transforms, such as the raw views, both artifacts only
-copy the frame and land within 3% of each other, so the faster of the two
-there is noise. Elsewhere both TensorRT compilers leave the graph at two to
-three times the kernel on a short chain and 26 to 29 times on an ACES 2.0
-render. Choose by the run on the executor your pipeline uses.
+The kernel's slowest transform takes 1.2 times its median, because one
+pass over the frame bounds every transform. Under either TensorRT
+compiler, the graph splits in two: the 135 transforms outside the ACES 2.0
+views stay under 1 ms on TensorRT and 1.3 ms on TensorRT RTX, and the
+ACES 2.0 render costs about ten times the median. The CUDA provider has no `Atan`
+kernel, so each ACES 2.0 view copies the frame to the host and back, which
+is about a quarter of its time. On the identity transforms, such as the
+raw views, every implementation only copies the frame, so the four land
+within 3% of each other.
+
+Choose the row for the executor your pipeline uses and the transforms it
+runs.
 
 ### Run the benchmark under TensorRT
 
