@@ -329,7 +329,8 @@ computes in full float32. Under TensorRT RTX and TensorRT, all 159 agree.
 The CUDA provider has no kernel for `Atan`, the hue angle in each ACES 2.0
 view, so it refuses those 24 graphs, and the other 135 agree. The `gpu`
 workflow runs these tests, and the kernel's, on a self-hosted GPU runner
-when a maintainer labels a pull request `gpu`.
+for every pull request from a branch of this repository and every push to
+`main`.
 
 The suite also renders one ACES 2.0 view from each of the config's 18 log
 encodings. The kernel agrees from all 18. The graph disagrees from 11 of

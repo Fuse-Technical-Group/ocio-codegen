@@ -6,8 +6,8 @@ runs it under TensorRT, TensorRT-RTX or CUDA, which compile and fuse the same
 graph each its own way, so the answer on the consumer's executor is a separate
 claim. The provider is the one the environment carries: TensorRT-RTX with the
 bench-rtx extra; TensorRT where its libraries load, then CUDA, with the bench
-extra. Without one, every test here skips; the gpu workflow runs them on a
-maintainer's request.
+extra. Without one, every test here skips; the gpu workflow runs them on
+every pull request.
 
 Every node runs on the provider, or the session is refused: a node left on
 the CPU would make agreement a statement about the CPU.

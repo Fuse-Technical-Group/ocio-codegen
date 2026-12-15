@@ -6,25 +6,26 @@ name: gpu
 # runners in quality.yml have no GPU, so there these tests find no device
 # and skip; here they run.
 #
-# A maintainer asks for a run: by dispatch, or by labelling a pull request
-# `gpu`, which only someone with triage rights can do. The repository is
-# public, so the label is the trust boundary for a self-hosted runner, and a
-# pull request nobody labelled queues nothing. The runner group serving the
-# bench admits this repository before the job has a runner to land on; until
-# then a requested run waits and is cancelled.
+# Every pull request from a branch of this repository runs here, as does
+# every push to main. Dependabot's branches are among them, and its runtime
+# bumps merge once the required checks pass, so a release that changes what
+# runs on the GPU meets these tests before it lands. The runner group serving
+# the bench admits this repository, public repositories included.
 #
 # The summary job at the end, `gpu / device`, carries the check name, as in
-# quality.yml. It is not a required check.
+# quality.yml, so branch protection can require it.
 on:
   pull_request:
-    types: [opened, synchronize, reopened, labeled]
+  push:
+    branches: [main]
   workflow_dispatch:
 
-# One bench GPU serves every pull request, so a new push cancels the run it
-# supersedes rather than queueing behind a stale commit.
+# One bench GPU serves every pull request, so a new push to a pull request
+# cancels the run it supersedes rather than queueing behind a stale commit.
+# Each push to main keeps its run, so every merged commit is tested.
 concurrency:
-  group: gpu-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  group: gpu-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -33,12 +34,12 @@ jobs:
   device:
     # The repository is public and the runner is self-hosted, so a pull
     # request from a fork would run its own code on the bench. Only branches
-    # of this repository reach it; a fork's change runs here after a
-    # maintainer pushes it to a branch or dispatches the workflow.
+    # of this repository reach it, and only someone with write access pushes
+    # one; a fork's change runs here after a maintainer pushes it to a branch
+    # or dispatches the workflow.
     if: >-
-      github.event_name == 'workflow_dispatch' ||
-      (github.event.pull_request.head.repo.full_name == github.repository &&
-       contains(github.event.pull_request.labels.*.name, 'gpu'))
+      github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name == github.repository
     runs-on: bench-render
     timeout-minutes: 30
     strategy:
