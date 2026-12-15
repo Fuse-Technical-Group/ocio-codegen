@@ -231,6 +231,9 @@ carries:
 - With the `bench` extra, under TensorRT where its libraries load, and the
   CUDA provider otherwise. The extra installs `onnxruntime-gpu` in place of
   `onnxruntime`.
+- On macOS, with the `verify` extra, under Apple's Core ML provider, which
+  the plain `onnxruntime` package carries. A Mac has no CUDA device, so the
+  kernel's column reads `not run`.
 
 ```sh
 ocio-codegen bench --display "sRGB - Display" --view "ACES 2.0 - SDR 100 nits (Rec.709)"
@@ -252,9 +255,9 @@ uv sync --exact --extra verify --extra bench-rtx --extra dev --reinstall-package
 ```
 
 Three runs across the pinned config's 159 transforms, on an RTX 6000 Ada at
-4K with ONNX Runtime 1.32, show the spread. Each row stands on its own: the
-last column names the transforms that took more than twice that row's
-median.
+4K with ONNX Runtime 1.32, show the spread, and one run under Core ML on an
+Apple M2 Max adds the Mac. Each row stands on its own: the last column
+names the transforms that took more than twice that row's median.
 
 | Implementation | Fastest | Median | Slowest | Slower than twice the median |
 | --- | ---: | ---: | ---: | --- |
@@ -262,6 +265,7 @@ median.
 | ONNX graph, CUDA provider | 0.27 ms | 3.0 ms | 63 ms | the 24 ACES 2.0 views, at 48 to 63 ms; the 24 transforms with a 1D table, at 6.8 to 15 ms |
 | ONNX graph, TensorRT | 0.28 ms | 0.56 ms | 8.1 ms | the 24 ACES 2.0 views, at 6.7 to 8.1 ms |
 | ONNX graph, TensorRT RTX, plugin 0.5.1 | 0.27 ms | 0.77 ms | 8.4 ms | the 24 ACES 2.0 views, at 6.8 to 8.4 ms |
+| ONNX graph, Core ML, Apple M2 Max, one run | 1.8 ms | 32 ms | 6.6 s | the 24 ACES 2.0 views, at 4.6 to 6.6 s; the 24 transforms split into five to nine Core ML segments, at 177 to 319 ms |
 
 The kernel's slowest transform takes 1.2 times its median, because one
 pass over the frame bounds every transform. Under either TensorRT
@@ -272,6 +276,15 @@ kernel, so each ACES 2.0 view copies the frame to the host and back, which
 is about a quarter of its time. On the identity transforms, such as the
 raw views, every implementation only copies the frame, so the four land
 within 3% of each other.
+
+Core ML runs the graph in pieces. ONNX Runtime's Core ML provider takes
+only part of ONNX's operator set and leaves `Where`, `Less`, `Log`, `Exp`,
+`Atan` and `Gather` to the CPU, so most graphs split into Core ML segments
+with CPU work between them. The frame time follows the number of segments.
+A matrix, which Core ML takes whole, costs 6.6 ms; a transform in two
+segments costs about 40 ms; an ACES 2.0 view, in 18 or more, costs about
+5 s. ONNX Runtime's own CPU provider renders the SDR view in 0.61 s, so on a
+Mac the graph is portable rather than fast.
 
 Choose the row for the executor your pipeline uses and the transforms it
 runs.
@@ -291,6 +304,22 @@ podman run --rm --device nvidia.com/gpu=all --security-opt label=disable \
 ```
 
 The report's "Graph executor" row names the provider the session took.
+
+### Run the benchmark on macOS
+
+The `verify` extra's `onnxruntime` carries the Core ML provider on macOS,
+so no other runtime is needed:
+
+```sh
+uv sync --extra verify
+uv run ocio-codegen bench --output cost.md
+```
+
+The graph compiles as a Core ML program for the CPU and GPU. Core ML's
+older format and the Neural Engine compute in half precision, which misses
+the GPU tolerance. The kernel's column reads `not run`, because a Mac has
+no CUDA device. At 4K the full config takes about an hour, most of it in
+the ACES 2.0 views.
 
 ## Verification
 
@@ -317,9 +346,10 @@ Against the pinned ACES Studio config: **159 verified, 0 refused, 0
 failed, 0 skipped, 159 total**.
 
 On a machine with a GPU, the test suite also runs every graph under the GPU
-execution provider the environment carries, TensorRT RTX with the
-`bench-rtx` extra and TensorRT or CUDA with the `bench` extra, and holds it
-to the kernel's tolerance. All 159 agree under each of the three.
+execution provider the environment carries, and holds it to the kernel's
+tolerance. That provider is TensorRT RTX with the `bench-rtx` extra,
+TensorRT or CUDA with the `bench` extra, and Core ML on macOS with the
+`verify` extra. All 159 agree under each of the four.
 
 The suite also renders one ACES 2.0 view from each of the config's 18 log
 encodings. The kernel agrees from all 18. The graph disagrees from 11 of
