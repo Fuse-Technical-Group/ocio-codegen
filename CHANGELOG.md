@@ -1,3 +1,14 @@
+# [0.8.0](https://github.com/Fuse-Technical-Group/ocio-codegen/compare/v0.7.0...v0.8.0) (2026-12-15)
+
+
+### Features
+
+* **bench:** time both artifacts on the GPU and report the cheaper ([4e88c3d](https://github.com/Fuse-Technical-Group/ocio-codegen/commit/4e88c3d2263eabc9b635cccb79d792f6ac7b566b))
+* **bench:** time the graph under TensorRT-RTX beside TensorRT and CUDA ([f513f4a](https://github.com/Fuse-Technical-Group/ocio-codegen/commit/f513f4a57f345aadba006e91acd34344920b26a3))
+* **cli:** let compile write the graph, the kernel, or both ([e15fa99](https://github.com/Fuse-Technical-Group/ocio-codegen/commit/e15fa99548ea7901959395fcc78ffe9fa994e82f))
+* **cli:** name the graph flag --onnx, as --cuda names the kernel ([6fddc6b](https://github.com/Fuse-Technical-Group/ocio-codegen/commit/6fddc6ba01cee78fd8ae7e79a1cdbfd85a0d76ad))
+* **cuda:** sample linear and two-dimensional tables as GL does ([6ae5d07](https://github.com/Fuse-Technical-Group/ocio-codegen/commit/6ae5d0772b5cad9c366f6084b6afc14bb5932491))
+
 # [0.7.0](https://github.com/Fuse-Technical-Group/ocio-codegen/compare/v0.6.0...v0.7.0) (2026-12-15)
 
 
