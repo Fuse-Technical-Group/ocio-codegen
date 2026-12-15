@@ -1,3 +1,10 @@
+# [0.7.0](https://github.com/Fuse-Technical-Group/ocio-codegen/compare/v0.6.0...v0.7.0) (2026-12-15)
+
+
+### Features
+
+* **cuda:** take a live exposure as a kernel argument ([ae57f21](https://github.com/Fuse-Technical-Group/ocio-codegen/commit/ae57f216f9eeebe7178a57543384a48418009ad3))
+
 # [0.6.0](https://github.com/Fuse-Technical-Group/ocio-codegen/compare/v0.5.0...v0.6.0) (2026-12-14)
 
 
