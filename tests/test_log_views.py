@@ -9,8 +9,15 @@ config's log-encoded spaces is rendered here through one ACES 2.0 view, by
 every implementation: the graph on the CPU, the graph on a GPU execution
 provider, and the kernel.
 
-The graph answers 1, or NaN, where OCIO answers 0 for eleven of them (issue
-#44). Those are expected failures, strictly, so a fix shows up as a pass
+For eleven of them the graph answers 1, an overflowed highlight rendered
+white, where OCIO answers 0 (issue #44). OCIO's answer is an artifact of its
+4x4 matrices: the alpha row multiplies an infinite channel by zero, alpha
+becomes NaN, the next matrix carries the NaN into RGB, and the final clamp
+turns it into 0 (OpenColorIO issue #166). The kernel is OCIO's own shader,
+so it inherits the artifact and agrees. One sample in six of those spaces
+also overflows two channels at once, a matrix row computes inf - inf, and
+the graph's clamp passes the NaN where OCIO's answers 0. Those are expected
+failures, strictly, so a change in either implementation shows up as a pass
 that has to be acknowledged rather than as silence.
 """
 
@@ -69,7 +76,7 @@ GRAPH_CASES = [
         space,
         marks=pytest.mark.xfail(
             strict=True,
-            reason="issue #44: the render answers 1 or NaN for an overflowed decode",
+            reason="issue #44: OCIO answers 0 for an overflowed decode (OCIO #166)",
         ),
     )
     if space in GRAPH_DISAGREES

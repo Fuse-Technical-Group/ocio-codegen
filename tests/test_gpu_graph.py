@@ -31,7 +31,7 @@ UNPLACED = {"CUDAExecutionProvider": ("Atan", 24)}
 
 #: The providers that run a live parameter at the default the graph stores
 #: for it, whatever value the session binds: both TensorRT compilers take a
-#: graph input that also carries an initializer as a constant.
+#: graph input that also carries an initializer as a constant (issue #46).
 IGNORES_BOUND_DEFAULTS = frozenset(
     {"TensorrtExecutionProvider", "NvTensorRTRTXExecutionProvider"}
 )
@@ -83,5 +83,5 @@ def test_a_live_parameter_binds_on_the_gpu(config, compile_bare, gpu_graph):
         # Held strictly: a release that binds the value fails here, so the
         # exemption is removed rather than left to hide a regression.
         assert not result.ok, f"{provider} binds a live parameter; drop the exemption"
-        pytest.xfail(f"{provider} runs a live parameter at its stored default")
+        pytest.xfail(f"issue #46: {provider} runs a live parameter at its default")
     assert result.ok, str(result)

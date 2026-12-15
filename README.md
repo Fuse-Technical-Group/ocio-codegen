@@ -189,7 +189,8 @@ session.run(None, {"input": image, "EXPOSURE": [1.5]})
 ONNX Runtime's CPU and CUDA providers apply a bound value. Its TensorRT and
 TensorRT RTX providers ignore it and run the stored default, because both
 compile an input backed by an initializer as a constant. Under either
-TensorRT provider, a live parameter keeps the value it was compiled with.
+TensorRT provider, a live parameter keeps the value it was compiled with
+([#46](https://github.com/Fuse-Technical-Group/ocio-codegen/issues/46)).
 
 A knob needs an op to hang on, and OCIO drops an op set to its own identity
 before the compiler sees it. So a template config whose grade is neutral —
@@ -335,9 +336,15 @@ for every pull request from a branch of this repository and every push to
 The suite also renders one ACES 2.0 view from each of the config's 18 log
 encodings. The kernel agrees from all 18. The graph disagrees from 11 of
 them, the camera logs from ARRI, Blackmagic, DJI, Panasonic, RED and Sony,
-on pixels whose log value decodes past float32's range: there it answers 1
-or NaN where OCIO answers 0
+on pixels whose log value decodes past float32's range, which takes a log
+value near 10 or above
 ([#44](https://github.com/Fuse-Technical-Group/ocio-codegen/issues/44)).
+There the graph renders the overflowed highlight white, and OCIO renders it
+black. OCIO's black comes from its 4x4 matrices: the alpha row multiplies
+the infinite channel by zero, alpha becomes NaN, and the next matrix carries
+that NaN into the color, which the final clamp turns into 0
+([OpenColorIO #166](https://github.com/AcademySoftwareFoundation/OpenColorIO/issues/166)).
+The kernel is OCIO's own shader, so it renders these pixels black too.
 
 ## Trusting a config
 
