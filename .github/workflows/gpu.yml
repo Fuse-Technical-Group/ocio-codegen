@@ -48,10 +48,20 @@ jobs:
         # bench: onnxruntime-gpu, under TensorRT where its libraries load and
         # the CUDA provider otherwise. bench-rtx: the TensorRT-RTX plugin
         # beside plain onnxruntime. The two install the same module, so each
-        # runs in its own environment.
-        runtime: [bench, bench-rtx]
+        # runs in its own environment. The bench's TensorRT loads, so
+        # onnxruntime-gpu never reaches its CUDA provider unless a run names
+        # it; that run is the one that holds the CUDA provider's refusals.
+        include:
+          - runtime: bench-rtx
+          - runtime: bench
+          - runtime: bench
+            provider: CUDAExecutionProvider
+    name: device (${{ matrix.provider || matrix.runtime }})
     env:
       RUN: uv run --locked --python 3.12 --extra ${{ matrix.runtime }} --extra dev
+      # Read by the GPU tests' fixture and the probe below; empty means the
+      # environment's preferred provider.
+      OCIO_CODEGEN_GPU_PROVIDER: ${{ matrix.provider }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -72,6 +82,8 @@ jobs:
       - name: Device probes
         run: |
           $RUN python - <<'EOF'
+          import os
+
           from ocio_codegen import cuda, gpu_runtime
           from ocio_codegen.addressing import DEFAULT_CONFIG, load_config, resolve_colorspaces
           from ocio_codegen.compiler import compile_processor
@@ -80,8 +92,11 @@ jobs:
           print("cuda device", cuda.device_arch())
 
           # The runtime refuses CPU fallback, so this runs only if a GPU
-          # provider loads its libraries and claims every node.
-          runtime = gpu_runtime.GpuRuntime()
+          # provider loads its libraries and claims every node, and refuses a
+          # named provider that does not load rather than running on another.
+          runtime = gpu_runtime.GpuRuntime(
+              provider=os.environ.get("OCIO_CODEGEN_GPU_PROVIDER") or None
+          )
           config = load_config(DEFAULT_CONFIG)
           resolved = resolve_colorspaces(config, "ACEScg", "ACES2065-1", uri=DEFAULT_CONFIG)
           runtime.run(compile_processor(resolved), lattice(resolved.processor))

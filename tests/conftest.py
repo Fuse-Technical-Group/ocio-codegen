@@ -6,6 +6,8 @@ does this processor's emitted graph agree with OCIO's CPU processor — and only
 the processor changes.
 """
 
+import os
+
 import numpy as np
 import pytest
 
@@ -176,6 +178,12 @@ def row():
     return row
 
 
+#: Names the one GPU execution provider the GPU tests run on. Unset, they run
+#: on the environment's preferred provider; the gpu workflow sets it to reach
+#: the CUDA provider on a runner whose TensorRT loads.
+GPU_PROVIDER_VARIABLE = "OCIO_CODEGEN_GPU_PROVIDER"
+
+
 @pytest.fixture(scope="session")
 def gpu_graph():
     """Hold one processor's emitted graph against the oracle on the
@@ -189,9 +197,14 @@ def gpu_graph():
     from ocio_codegen import gpu_runtime
     from ocio_codegen.cuda import GPU_TOLERANCE
 
+    provider = os.environ.get(GPU_PROVIDER_VARIABLE) or None
     try:
-        runtime = gpu_runtime.GpuRuntime()
+        runtime = gpu_runtime.GpuRuntime(provider=provider)
     except (ImportError, OSError, RuntimeError) as exc:
+        if provider is not None:
+            # A run that named its provider asked for that provider's answer;
+            # skipping would report it as given.
+            raise
         # Any miss means "no GPU provider here", not a failure: the tests
         # fail only on answers, never on machinery.
         pytest.skip(f"no GPU execution provider here: {exc}")

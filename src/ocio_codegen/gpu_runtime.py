@@ -128,14 +128,25 @@ class GpuRuntime:
     onnxruntime-gpu's TensorRT provider where its libraries load, then its
     CUDA provider.
 
+    ``provider`` names the one provider to run on, where the environment
+    carries it, and raises `NoGpuProviderError` where it does not.
+
     A session runs every node on the provider unless ``cpu_fallback`` allows
     ONNX Runtime to place a node the provider cannot run on the CPU, as a
     consumer's session does by default.
     """
 
-    def __init__(self, *, cpu_fallback: bool = False) -> None:
+    def __init__(
+        self, *, cpu_fallback: bool = False, provider: str | None = None
+    ) -> None:
+        if provider is not None and provider not in PROVIDERS:
+            raise ValueError(f"{provider!r} is not one of {', '.join(PROVIDERS)}")
         self._cpu_fallback = cpu_fallback
-        plugin = rtx_plugin()
+        plugin = rtx_plugin() if provider in (None, RTX_PROVIDER) else None
+        if provider == RTX_PROVIDER and plugin is None:
+            raise NoGpuProviderError(
+                f"{RTX_PROVIDER} needs its plugin; install the bench-rtx extra"
+            )
         if plugin is not None:
             _load_cuda_runtime(pathlib.Path(plugin.get_library_path()).parent)
         import onnxruntime as ort
@@ -149,7 +160,7 @@ class GpuRuntime:
         else:
             self._devices = None
             _require_gpu_package(ort)
-            self._providers = _loadable_providers(ort)
+            self._providers = restrict(_loadable_providers(ort), provider)
             self._place = ("cuda", 0)
         # ONNX Runtime lists every provider it was built with, loadable or
         # not, so the provider is known once a session reports it.
@@ -243,6 +254,20 @@ def _rtx_devices(ort, library: str) -> list:
             "needs an NVIDIA RTX card, Ampere or later"
         )
     return devices
+
+
+def restrict(
+    loaded: list[tuple[str, dict[str, str]]], provider: str | None
+) -> list[tuple[str, dict[str, str]]]:
+    """Returns the ``loaded`` provider entries a runtime asked for ``provider``
+    runs on: all of them where it names none. Raises `NoGpuProviderError`
+    where the named provider did not load."""
+    if provider is None:
+        return loaded
+    kept = [entry for entry in loaded if entry[0] == provider]
+    if not kept:
+        raise NoGpuProviderError(f"{provider} does not load in this environment")
+    return kept
 
 
 def _loadable_providers(ort) -> list[tuple[str, dict[str, str]]]:
