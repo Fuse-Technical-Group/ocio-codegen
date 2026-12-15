@@ -187,7 +187,8 @@ declares. `--exposure` on the command line, or `exposure=True` from Python,
 puts OCIO's linear `ExposureContrast` ahead of the transform, so the graph
 takes `EXPOSURE` in stops and multiplies scene-linear light by `2 ** stops`,
 unclamped. It works for a same-space request too, which leaves the gain
-alone. The CUDA kernel refuses an exposure; the graph carries it.
+alone. The CUDA kernel takes the exposure as an argument too, under the
+`apply_exp_*` entry points.
 
 ```sh
 ocio-codegen compile --from ACEScg --to ACEScg --exposure -o gain.onnx

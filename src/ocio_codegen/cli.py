@@ -224,12 +224,14 @@ def _compile(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
             # No device is not a quiet pass: a caller asking for a verified
             # kernel on a machine that cannot execute one gets an answer.
             try:
-                kernel = cuda.verify(resolved, source)
+                kernels = _held(cuda.verify, resolved, source)
             except (ImportError, RuntimeError) as exc:
                 return _refuse(exc, FAILED)
-            print(f"{'kernel verified' if kernel.ok else 'kernel FAILED'}: {kernel}")
-            if not kernel.ok:
-                return FAILED
+            for kernel in kernels:
+                verdict = "kernel verified" if kernel.ok else "kernel FAILED"
+                print(f"{verdict}: {kernel}")
+                if not kernel.ok:
+                    return FAILED
 
     onnx.save(model, args.output)
     print(f"wrote {args.output}")
