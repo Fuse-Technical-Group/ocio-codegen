@@ -191,8 +191,8 @@ def test_compile_emits_an_exposed_kernel(graph, tmp_path):
     assert "apply_exp_f32" in kernel.read_text()
 
 
-def test_verify_holds_an_exposed_kernel_at_each_setting(graph, tmp_path, capsys):
-    """``--verify`` holds the kernel at every setting it holds the graph at."""
+def needs_a_cuda_device():
+    """Skip where the CUDA bindings or a device are absent."""
     from ocio_codegen import cuda
 
     pytest.importorskip("cuda.bindings")
@@ -200,6 +200,11 @@ def test_verify_holds_an_exposed_kernel_at_each_setting(graph, tmp_path, capsys)
         cuda.device_arch()
     except Exception as exc:  # any miss means "no GPU here", not a failure
         pytest.skip(f"no usable CUDA runtime: {exc}")
+
+
+def test_verify_holds_an_exposed_kernel_at_each_setting(graph, tmp_path, capsys):
+    """``--verify`` holds the kernel at every setting it holds the graph at."""
+    needs_a_cuda_device()
     # A scene-linear source, which is what an exposure leads.
     argv = ["compile", "--from", PAIR[1], "--display", ACES_VIEW[0]]
     argv += ["--view", ACES_VIEW[1], "--exposure", "-o", graph]
@@ -208,31 +213,48 @@ def test_verify_holds_an_exposed_kernel_at_each_setting(graph, tmp_path, capsys)
     assert capsys.readouterr().out.count("kernel verified") == len(EXPOSURE_CHECKS)
 
 
+def test_compile_writes_the_kernel_alone(tmp_path, capsys):
+    """Either artifact is a target in its own right (§spec:emitted-graph): a
+    request naming only the kernel writes only the kernel."""
+    kernel = tmp_path / "kernel.cu"
+    argv = ["compile", "--display", ACES_VIEW[0], "--view", ACES_VIEW[1]]
+    assert main([*argv, "--cuda", str(kernel)]) == OK
+
+    assert 'extern "C"' in kernel.read_text()
+    assert [path.name for path in tmp_path.iterdir()] == ["kernel.cu"]
+    assert capsys.readouterr().out.splitlines() == [f"wrote {kernel}"]
+
+
+def test_compile_verifies_the_kernel_alone(tmp_path, capsys):
+    """``--verify`` holds the artifacts the request names, so a request for
+    the kernel alone neither runs nor reports a graph."""
+    needs_a_cuda_device()
+    kernel = tmp_path / "kernel.cu"
+    argv = ["compile", "--display", HLG_VIEW[0], "--view", HLG_VIEW[1]]
+    assert main([*argv, "--cuda", str(kernel), "--verify"]) == OK
+
+    out = capsys.readouterr().out
+    assert "kernel verified" in out
+    assert not re.search(r"^verified:", out, flags=re.MULTILINE)
+    assert kernel.exists()
+
+
 def test_an_untranspilable_shader_refuses_the_kernel_and_writes_nothing(
-    graph, tmp_path, capsys
+    config_with_a_live_grade, graph, tmp_path, capsys
 ):
-    """The HLG decode publishes an interpolated `Lut1D` texture, which the
-    transpiler refuses by name — and neither artifact lands, so a caller
+    """A config's own dynamic property reaches the shader as a uniform, which
+    the transpiler refuses by name — and neither artifact lands, so a caller
     never holds a graph whose requested twin silently failed."""
     kernel = tmp_path / "kernel.cu"
-    argv = [
-        "compile",
-        "--from",
-        "Rec.2100-HLG - Display",
-        "--to",
-        PAIR[1],
-        "-o",
-        graph,
-        "--cuda",
-        str(kernel),
-    ]
+    argv = ["compile", "--from", "ref", "--to", "graded"]
+    argv += ["--config", config_with_a_live_grade, "-o", graph, "--cuda", str(kernel)]
     assert main(argv) == WILL_NOT_EMIT
 
     err = capsys.readouterr().err
-    assert "ocio_lut1d" in err
+    assert "uniform" in err
     assert "Traceback" not in err
     assert not kernel.exists()
-    assert not (tmp_path / "graph.onnx").exists()
+    assert not pathlib.Path(graph).exists()
 
 
 def test_a_display_view_carrying_the_aces_output_transform_verifies(graph, capsys):
@@ -619,10 +641,15 @@ def test_a_half_stated_form_says_which_half_is_missing(graph, capsys):
     assert "--view" in capsys.readouterr().err
 
 
-def test_compile_needs_somewhere_to_write():
+def test_compile_needs_somewhere_to_write(capsys):
+    """A request naming neither artifact is a usage error that names both."""
     with pytest.raises(SystemExit) as caught:
         main(["compile", "--from", PAIR[0], "--to", PAIR[1]])
     assert caught.value.code == USAGE
+    err = capsys.readouterr().err
+    (error,) = [line for line in err.splitlines() if "error:" in line]
+    assert "-o" in error
+    assert "--cuda" in error
 
 
 def buckets(printed):

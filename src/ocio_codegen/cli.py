@@ -70,17 +70,20 @@ def build_parser() -> argparse.ArgumentParser:
     """The whole command surface."""
     parser = argparse.ArgumentParser(
         prog="ocio_codegen",
-        description="Compile an OpenColorIO transform into an ONNX graph.",
+        description=(
+            "Compile an OpenColorIO transform into an ONNX graph, a fused CUDA "
+            "kernel, or both."
+        ),
     )
     parser.add_argument("--version", action="version", version=__version__)
     subcommands = parser.add_subparsers(dest="command", required=True)
 
     emit = subcommands.add_parser(
         "compile",
-        help="emit one transform as an ONNX graph",
+        help="emit one transform as an ONNX graph, a CUDA kernel, or both",
         description=(
-            "Emit one transform as an ONNX graph. Name either a color space "
-            "pair or a display view."
+            "Emit one transform as an ONNX graph (-o), a fused CUDA kernel "
+            "(--cuda), or both. Name either a color space pair or a display view."
         ),
     )
     _add_config(emit)
@@ -110,20 +113,17 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_exposure(emit)
     emit.add_argument(
-        "-o", "--output", required=True, metavar="PATH", help="where to write the graph"
+        "-o", "--output", metavar="PATH", help="write the ONNX graph here"
     )
     emit.add_argument(
-        "--cuda",
-        metavar="PATH",
-        help="also emit the transform as a fused CUDA kernel source "
-        "(§spec:cuda-kernel)",
+        "--cuda", metavar="PATH", help="write the fused CUDA kernel source here"
     )
     emit.add_argument(
         "--verify",
         action="store_true",
-        help="hold the artifacts against OCIO's CPU processor before writing "
-        "them; with --cuda this compiles and executes the kernel, which "
-        "needs a CUDA device",
+        help="hold each artifact against OCIO's CPU processor before writing "
+        "anything; holding the kernel compiles and runs it, which needs a CUDA "
+        "device",
     )
     emit.set_defaults(run=_compile)
 
@@ -199,8 +199,14 @@ def _resolve(parser: argparse.ArgumentParser, args: argparse.Namespace) -> Resol
 
 
 def _compile(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
+    if args.output is None and args.cuda is None:
+        parser.error(
+            "name an artifact to write: -o for the graph, --cuda for the kernel"
+        )
     resolved = _resolve(parser, args)
-    model = compile_processor(resolved)
+    # Each artifact is compiled only when requested (§spec:emitted-graph), so
+    # a request for the kernel alone never depends on the graph's emitters.
+    model = compile_processor(resolved) if args.output else None
 
     # Generated before anything verifies or writes, so a shader the
     # transpiler refuses leaves both paths unwritten (§spec:cuda-kernel).
@@ -215,10 +221,11 @@ def _compile(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
         # not, so the import stays inside the branch that uses it.
         from ocio_codegen.oracle import verify
 
-        for result in _held(verify, resolved, model):
-            print(f"{'verified' if result.ok else 'FAILED'}: {result}")
-            if not result.ok:
-                return FAILED
+        if model is not None:
+            for result in _held(verify, resolved, model):
+                print(f"{'verified' if result.ok else 'FAILED'}: {result}")
+                if not result.ok:
+                    return FAILED
 
         if source is not None:
             # No device is not a quiet pass: a caller asking for a verified
@@ -233,13 +240,15 @@ def _compile(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
                 if not kernel.ok:
                     return FAILED
 
-    onnx.save(model, args.output)
-    print(f"wrote {args.output}")
+    if model is not None:
+        onnx.save(model, args.output)
+        print(f"wrote {args.output}")
     if source is not None:
         with open(args.cuda, "w") as artifact:
             artifact.write(source)
         print(f"wrote {args.cuda}")
-    _report_parameters(model)
+    if model is not None:
+        _report_parameters(model)
     return OK
 
 
