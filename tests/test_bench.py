@@ -8,8 +8,6 @@ skips where either is absent.
 
 import importlib.util
 import itertools
-import sys
-import types
 
 import pytest
 
@@ -48,42 +46,6 @@ class TestMedian:
             lambda: None, warmup=0, repeats=3, clock=lambda: next(stamps)
         )
         assert median == pytest.approx(1.0)
-
-
-class TestProvider:
-    @pytest.mark.parametrize(
-        "provider",
-        [
-            "NvTensorRTRTXExecutionProvider",
-            "TensorrtExecutionProvider",
-            "CUDAExecutionProvider",
-        ],
-    )
-    def test_a_gpu_provider_is_reported(self, provider):
-        assert bench.gpu_provider([provider, "CPUExecutionProvider"]) == provider
-
-    def test_a_cpu_fallback_is_refused(self):
-        """ONNX Runtime falls back to the CPU without raising when a GPU
-        provider fails to load; a CPU graph beside a GPU kernel measures the
-        device, not the artifact."""
-        with pytest.raises(bench.NoGpuProviderError, match="GPU execution provider"):
-            bench.gpu_provider(["CPUExecutionProvider"])
-
-
-class TestPlugin:
-    def test_an_installed_plugin_is_found(self, monkeypatch):
-        plugin = types.ModuleType(bench.RTX_MODULE)
-        plugin.get_library_path = lambda: "/plugin/libprovider.so"
-        monkeypatch.setitem(sys.modules, bench.RTX_MODULE, plugin)
-        assert bench.rtx_plugin() is plugin
-
-    def test_an_uninstalled_plugins_leftovers_are_not_the_plugin(self, monkeypatch):
-        """The plugin writes soname links into its own directory when imported,
-        and uninstalling it leaves them: Python then imports the bare directory
-        as an empty namespace package."""
-        leftover = types.ModuleType(bench.RTX_MODULE)
-        monkeypatch.setitem(sys.modules, bench.RTX_MODULE, leftover)
-        assert bench.rtx_plugin() is None
 
 
 class TestCost:

@@ -48,7 +48,7 @@ outside world.
 | Isolated side effects | `GraphBuilder` and parameter binding work on plain values | review |
 | Explicit domain | frozen dataclasses: `Resolved`, `Grade`, `Tolerance`, `Comparison`, `Census`, and the ACES 2.0 parameter records | review |
 | One source of truth | the emitter registry alone decides what compiles (§spec:op-coverage) | review |
-| Grouped by reason to change | a module per concern: addressing, emission, ACES 2.0 tables, oracle, CUDA, census, bench | review |
+| Grouped by reason to change | a module per concern: addressing, emission, ACES 2.0 tables, oracle, CUDA, GPU runtime, census, bench | review |
 | Explicit wiring | the CLI and the public API resolve a request and pass it down | review |
 
 **Entry points**: the `ocio-codegen` command (`compile`, `verify`, `census`,
@@ -58,7 +58,8 @@ and the public API (`compile_colorspaces`, `compile_display_view`,
 
 **External systems**: OCIO, read through `addressing` for configs and
 processors; onnxruntime, through `oracle.run_graph` on the CPU and through
-`bench` on a GPU execution provider; the CUDA driver and NVRTC, through
+`gpu_runtime` on a GPU execution provider, which `bench` and the GPU
+verification share; the CUDA driver and NVRTC, through
 `cuda`; the filesystem, through the CLI.
 
 **Checkers**: the `python` job in `quality.yml` runs `tools/ci.sh`, which
@@ -86,9 +87,15 @@ baseline of known violations exists.
   changes collide in one file.
 - `census` prints from the library, so its report is unavailable without
   standard output.
-- The kernel tests skip without a usable CUDA runtime, which the hosted
-  runners lack, so CI compiles every kernel and executes none; neither do
-  the cost measurements run there (§spec:artifact-cost).
+- The kernel and GPU-provider tests skip without a usable CUDA runtime or
+  GPU execution provider, which the hosted runners lack, so CI compiles
+  every kernel and executes none, and holds the graph on the CPU only;
+  neither do the cost measurements run there (§spec:artifact-cost).
+- When a log decode overflows float32, the graph's ACES 2.0 render answers
+  1 or NaN where OCIO answers 0. Eleven of the pinned config's 18
+  log-encoded spaces reach it through an ACES 2.0 view, so a camera-log
+  pixel far above the camera's range renders wrong in the graph; the kernel
+  agrees. The suite holds those eleven as expected failures (issue #44).
 - A config names arbitrary LUT files, so compiling a config from an
   untrusted source embeds files it can read into the artifact. Configs
   reach the compiler from their operator, so no outside party reaches it.
@@ -475,6 +482,18 @@ misreading; a lattice against the reference does.
 Coverage is asserted, not sampled: for every color space pair in the
 pinned config, the compiler either emits a verified graph or refuses with
 a named op. All 159 verify.
+
+On a GPU, the suite also runs every one of those graphs under the
+environment's GPU execution provider, TensorRT-RTX, TensorRT or CUDA, and
+holds it at the kernel's tolerance, because the provider's arithmetic is
+the device's (§spec:cuda-kernel). All 159 agree under each. *Why each
+provider*: each compiles and fuses the graph its own way, so agreement on
+the CPU says nothing about the executor a consumer runs.
+
+The pinned-config sweep renders every view from the reference space, so it
+never hands a view the overflowed pixel a log decode produces. A display
+view rendered from each of the config's 18 log-encoded spaces is held as
+well, by the graph on the CPU and on a GPU provider, and by the kernel.
 
 ### What counts as evidence §spec:evidence-floor
 

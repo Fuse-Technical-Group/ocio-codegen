@@ -14,15 +14,10 @@ both load their runtime lazily, as the oracle does.
 
 from __future__ import annotations
 
-import contextlib
-import ctypes
 import dataclasses
-import importlib
-import pathlib
 import statistics
-import sys
 import time
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable
 
 import numpy as np
 import onnx
@@ -32,6 +27,7 @@ from ocio_codegen.addressing import Resolved
 from ocio_codegen.builder import CHANNELS, IMAGE_SHAPE
 from ocio_codegen.compiler import compile_processor
 from ocio_codegen.emitters import UnsupportedOpError
+from ocio_codegen.gpu_runtime import GpuRuntime
 
 #: The frame a consumer's real-time pipeline most often carries: UHD.
 DEFAULT_SIZE = (3840, 2160)
@@ -43,31 +39,8 @@ WARMUP = 5
 #: Timed runs per artifact. The median of these is the figure.
 REPEATS = 30
 
-#: The TensorRT-RTX execution provider. NVIDIA ships it as a plugin library
-#: beside the plain onnxruntime package, which ONNX Runtime registers at run
-#: time.
-RTX_PROVIDER = "NvTensorRTRTXExecutionProvider"
-
-#: The module the TensorRT-RTX plugin's package installs.
-RTX_MODULE = "onnxruntime_ep_nv_tensorrt_rtx"
-
-#: The providers onnxruntime-gpu carries, preferred first: TensorRT fuses more
-#: of the graph where its libraries load.
-GPU_PACKAGE_PROVIDERS = ("TensorrtExecutionProvider", "CUDAExecutionProvider")
-
-#: Every GPU execution provider the graph may run under. The two runtimes
-#: install the same module, so one environment carries one of them.
-PROVIDERS = (RTX_PROVIDER, *GPU_PACKAGE_PROVIDERS)
-
-#: The CUDA runtime the TensorRT-RTX plugin links against, by soname.
-CUDA_RUNTIME = "libcudart.so.13"
-
 #: The seed of the frame both artifacts read, so two runs time one input.
 SEED = 0
-
-
-class NoGpuProviderError(RuntimeError):
-    """ONNX Runtime has no GPU execution provider for the graph."""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -121,109 +94,39 @@ def median_ms(
     return statistics.median(durations) * 1e3
 
 
-def gpu_provider(session_providers: Sequence[str]) -> str:
-    """Returns the GPU provider a session runs on, or raises
-    `NoGpuProviderError`. ONNX Runtime falls back to the CPU without raising
-    when a GPU provider fails to load, so the session's own list is the one
-    that answers."""
-    first = session_providers[0] if session_providers else None
-    if first not in PROVIDERS:
-        raise NoGpuProviderError(
-            "ONNX Runtime fell back to the CPU because no GPU execution provider "
-            "loaded; check that the bench or bench-rtx extra's libraries load"
-        )
-    return first
-
-
 def frame(width: int, height: int) -> np.ndarray:
     """Returns a seeded frame of uniform values in [0, 1], channels first."""
     rng = np.random.default_rng(SEED)
     return rng.random((1, CHANNELS, height, width), dtype=np.float32)
 
 
-def _load_cuda_runtime(plugin_dir: pathlib.Path) -> None:
-    """Loads the CUDA runtime the TensorRT-RTX plugin links against.
-
-    The plugin finds the runtime by soname. A host with CUDA installed
-    resolves it there, as the consumer's image does. The wheel bundles a copy
-    under a versioned file name only, so a host without CUDA cannot resolve
-    the soname, and this loads the bundled copy under it.
-    """
-    try:
-        ctypes.CDLL(CUDA_RUNTIME, mode=ctypes.RTLD_GLOBAL)
-    except OSError:
-        bundled = sorted(plugin_dir.glob(f"{CUDA_RUNTIME}.*"))
-        if not bundled:
-            raise
-        ctypes.CDLL(str(bundled[-1]), mode=ctypes.RTLD_GLOBAL)
-
-
 class GraphTimer:
-    """Times graphs under ONNX Runtime on a GPU execution provider, with the
-    frame and the output bound on the device so no host transfer is timed.
+    """Times graphs under ONNX Runtime on the runtime's GPU execution
+    provider, with the frame and the output bound on the device so no host
+    transfer is timed."""
 
-    The provider follows the runtime the environment carries: the TensorRT-RTX
-    plugin where the bench-rtx extra installed it, and otherwise
-    onnxruntime-gpu's TensorRT provider where its libraries load, then its CUDA
-    provider.
-    """
-
-    def __init__(self, image: np.ndarray) -> None:
-        plugin = rtx_plugin()
-        if plugin is not None:
-            _load_cuda_runtime(pathlib.Path(plugin.get_library_path()).parent)
-        import onnxruntime as ort
-
-        self._ort = ort
-        self._shape = dict(zip(IMAGE_SHAPE, image.shape, strict=True))
-        if plugin is not None:
-            self._devices = _rtx_devices(ort, plugin.get_library_path())
-            # The plugin's device carries NVIDIA's vendor id, and ONNX Runtime
-            # has no transfer path to a vendor-less GPU device.
-            place = ("gpu", 0, ort.OrtDeviceVendorId.NVIDIA)
-        else:
-            self._devices = None
-            _require_gpu_package(ort)
-            place = ("cuda", 0)
-        self._image = ort.OrtValue.ortvalue_from_shape_and_type(
-            image.shape, np.float32, *place
-        )
+    def __init__(self, image: np.ndarray, runtime: GpuRuntime) -> None:
+        self._runtime = runtime
+        self._sizes = {
+            name: size
+            for name, size in zip(IMAGE_SHAPE, image.shape, strict=True)
+            if isinstance(name, str)
+        }
+        self._image = runtime.device_value(image.shape)
         self._image.update_inplace(image)
-        self._output = ort.OrtValue.ortvalue_from_shape_and_type(
-            image.shape, np.float32, *place
-        )
-        self.provider: str | None = None
+        self._output = runtime.device_value(image.shape)
+
+    @property
+    def provider(self) -> str | None:
+        return self._runtime.provider_name
 
     @property
     def version(self) -> str:
-        return self._ort.__version__
-
-    def _session(self, model: onnx.ModelProto):
-        options = self._ort.SessionOptions()
-        options.log_severity_level = 3
-        if self._devices is not None:
-            # TensorRT-RTX builds an engine for every size the graph accepts
-            # unless told the one it runs at; a real-time pipeline runs one.
-            for name, size in self._shape.items():
-                if isinstance(name, str):
-                    options.add_free_dimension_override_by_name(name, size)
-            options.add_provider_for_devices(self._devices, {})
-            return self._ort.InferenceSession(
-                model.SerializeToString(), sess_options=options
-            )
-        # ONNX Runtime prints a provider that fails to load, and its fallback,
-        # to standard output, where the report goes.
-        with contextlib.redirect_stdout(sys.stderr):
-            return self._ort.InferenceSession(
-                model.SerializeToString(),
-                options,
-                providers=list(GPU_PACKAGE_PROVIDERS),
-            )
+        return self._runtime.version
 
     def __call__(self, model: onnx.ModelProto) -> float:
         """Returns the graph's median frame time in milliseconds."""
-        session = self._session(model)
-        self.provider = gpu_provider(session.get_providers())
+        session = self._runtime.session(model, self._sizes)
         binding = session.io_binding()
         binding.bind_ortvalue_input(model.graph.input[0].name, self._image)
         binding.bind_ortvalue_output(model.graph.output[0].name, self._output)
@@ -233,50 +136,6 @@ class GraphTimer:
             binding.synchronize_outputs()
 
         return median_ms(run)
-
-
-def rtx_plugin():
-    """Returns the TensorRT-RTX plugin's module, or None where it is not
-    installed."""
-    try:
-        plugin = importlib.import_module(RTX_MODULE)
-    except ImportError:
-        return None
-    # The plugin writes soname links into its own directory when imported,
-    # and uninstalling it leaves them: Python then imports the bare directory
-    # as an empty namespace package.
-    return plugin if hasattr(plugin, "get_library_path") else None
-
-
-def _rtx_devices(ort, library: str) -> list:
-    """Returns the TensorRT-RTX plugin's devices, registering it first."""
-    # Registering a plugin twice in one process is an error, and a process
-    # may build more than one timer.
-    if not any(d.ep_name == RTX_PROVIDER for d in ort.get_ep_devices()):
-        ort.register_execution_provider_library(RTX_PROVIDER, library)
-    devices = [d for d in ort.get_ep_devices() if d.ep_name == RTX_PROVIDER]
-    if not devices:
-        raise NoGpuProviderError(
-            "the TensorRT-RTX execution provider found no supported GPU; it "
-            "needs an NVIDIA RTX card, Ampere or later"
-        )
-    return devices
-
-
-def _require_gpu_package(ort) -> None:
-    """Raises `NoGpuProviderError` unless onnxruntime-gpu's CUDA provider is
-    available."""
-    # The CUDA and cuDNN libraries the bench extra installs from PyPI are not
-    # on the loader's path until this loads them. The CPU-only package has no
-    # such function, and the provider check below refuses.
-    preload = getattr(ort, "preload_dlls", None)
-    if preload is not None:
-        preload()
-    if "CUDAExecutionProvider" not in ort.get_available_providers():
-        raise NoGpuProviderError(
-            "this ONNX Runtime has no GPU execution provider; install the bench "
-            "extra for TensorRT and CUDA, or bench-rtx for TensorRT-RTX"
-        )
 
 
 class KernelTimer:

@@ -364,17 +364,6 @@ def test_the_verified_kernel_is_native_code(untonemapped):
     assert cubin.startswith(ELF_MAGIC)
 
 
-@pytest.fixture(scope="module")
-def cuda_runtime():
-    """Skip where the NVRTC library or a CUDA device is absent, so the
-    execution tests fail only on answers, never on machinery."""
-    pytest.importorskip("cuda.bindings")
-    try:
-        cuda.device_arch()
-    except Exception as exc:  # any miss means "no GPU here", not a failure
-        pytest.skip(f"no usable CUDA runtime: {exc}")
-
-
 @pytest.mark.usefixtures("cuda_runtime")
 class TestKernel:
     def test_kernel_agrees_with_oracle(self, aces2_sdr):

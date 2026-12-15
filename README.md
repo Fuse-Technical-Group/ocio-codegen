@@ -307,6 +307,18 @@ ocio-codegen verify [--config URI]
 Against the pinned ACES Studio config: **159 verified, 0 refused, 0
 failed, 0 skipped, 159 total**.
 
+On a machine with a GPU, the test suite also runs every graph under the GPU
+execution provider the environment carries, TensorRT RTX with the
+`bench-rtx` extra and TensorRT or CUDA with the `bench` extra, and holds it
+to the kernel's tolerance. All 159 agree under each of the three.
+
+The suite also renders one ACES 2.0 view from each of the config's 18 log
+encodings. The kernel agrees from all 18. The graph disagrees from 11 of
+them, the camera logs from ARRI, Blackmagic, DJI, Panasonic, RED and Sony,
+on pixels whose log value decodes past float32's range: there it answers 1
+or NaN where OCIO answers 0
+([#44](https://github.com/Fuse-Technical-Group/ocio-codegen/issues/44)).
+
 ## Trusting a config
 
 Loading a config is trusting it. An OCIO config may reference LUT files by

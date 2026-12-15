@@ -420,7 +420,7 @@ def _bench(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
     (§spec:artifact-cost). A machine that cannot run either artifact on its
     GPU is a failure with the reason, not a partial report."""
     try:
-        from ocio_codegen import bench, cuda
+        from ocio_codegen import bench, cuda, gpu_runtime
 
         if args.dst is not None or args.display is not None:
             requests = [_resolve(parser, args)]
@@ -428,7 +428,7 @@ def _bench(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
             requests = _every_transform(args.config)
         width, height = args.size or bench.DEFAULT_SIZE
         image = bench.frame(width, height)
-        graph = bench.GraphTimer(image)
+        graph = bench.GraphTimer(image, gpu_runtime.GpuRuntime())
         kernel = bench.KernelTimer(image)
         costs = []
         for resolved in requests:
