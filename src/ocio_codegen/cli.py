@@ -81,10 +81,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     emit = subcommands.add_parser(
         "compile",
-        help="emit one transform as an ONNX graph, a CUDA kernel, or both",
+        help="emit one transform as a CUDA kernel, an ONNX graph, or both",
         description=(
-            "Emit one transform as an ONNX graph (-o), a fused CUDA kernel "
-            "(--cuda), or both. Name either a color space pair or a display view."
+            "Emit one transform as a fused CUDA kernel (--cuda), an ONNX graph "
+            "(--onnx), or both. Name either a color space pair or a display view."
         ),
     )
     _add_config(emit)
