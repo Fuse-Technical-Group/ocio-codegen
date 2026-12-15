@@ -6,18 +6,21 @@ measurement itself needs a GPU execution provider and a CUDA device, and
 skips where either is absent.
 """
 
+import dataclasses
 import importlib.util
 import itertools
 
 import pytest
 
 from ocio_codegen import bench
+from ocio_codegen.addressing import resolve_colorspaces
 from ocio_codegen.cli import OK, USAGE, main
 
 ACES_VIEW = ("sRGB - Display", "ACES 2.0 - SDR 100 nits (Rec.709)")
 
 MACHINE = bench.Machine(
     device="A test device",
+    kernel_runs=True,
     provider="CUDAExecutionProvider",
     onnxruntime="1.0.0",
     ocio="2.5.0",
@@ -78,6 +81,36 @@ class TestRender:
         (row,) = [line for line in report.splitlines() if "| a -> b |" in line]
         assert "refused" in row
         assert "uniform 'x'" in report
+
+
+class TestNoKernel:
+    """On a machine with no CUDA device the kernel does not run, which is not
+    a refusal: the compiler emitted it, and nothing here can execute it."""
+
+    def test_measure_leaves_the_kernel_unrun(self, config, config_uri):
+        resolved = resolve_colorspaces(config, "ACEScg", "ACES2065-1", uri=config_uri)
+        cost = bench.measure(resolved, lambda model: 1.0, None)
+        assert cost.graph_ms == 1.0
+        assert cost.kernel_ms is None
+        assert cost.kernel_refusal is None
+
+    def test_the_row_says_not_run_and_the_report_says_why(self):
+        machine = dataclasses.replace(MACHINE, kernel_runs=False)
+        report = bench.render(machine, [bench.Cost("a -> b", graph_ms=1.0)])
+        (row,) = [line for line in report.splitlines() if "| a -> b |" in line]
+        assert "not run" in row
+        assert "refused" not in row
+        assert "no CUDA device" in report
+
+    def test_core_ml_says_where_the_frame_lives(self):
+        """Core ML reads its input from host memory, which Apple silicon
+        shares with its GPU, so the report does not claim device memory."""
+        machine = dataclasses.replace(
+            MACHINE, kernel_runs=False, provider="CoreMLExecutionProvider"
+        )
+        report = bench.render(machine, [])
+        assert "shares with its GPU" in report
+        assert "on the device" not in report
 
 
 @pytest.mark.parametrize("size", ["1920", "x1080", "0x10", "axb"])

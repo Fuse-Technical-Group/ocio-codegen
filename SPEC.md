@@ -287,6 +287,12 @@ and an affine, the exponential and logarithmic ops elementwise chains.
 ONNX has no per-element branching, so an op with a breakpoint evaluates
 both sides and selects; that costs arithmetic, not correctness.
 
+A clamp's bounds are scalars, as ONNX defines them, and every 1×1
+convolution states its zero pads. Core ML's ML program parser rejects a
+one-element bound and a convolution whose pads are implicit while the
+spatial dimensions are free, and the other executors accept either
+spelling, so the graph uses the one all of them parse.
+
 **Two ops' arithmetic crosses channels.** `REC2100_SURROUND` scales all
 three by a single luminance per pixel, so a per-channel reading of it
 agrees on every neutral pixel and disagrees on every coloured one — a
@@ -485,9 +491,10 @@ pinned config, the compiler either emits a verified graph or refuses with
 a named op. All 159 verify.
 
 On a GPU, the suite also runs every one of those graphs under the
-environment's GPU execution provider, TensorRT-RTX, TensorRT or CUDA, and
-holds it at the kernel's tolerance, because the provider's arithmetic is
-the device's (§spec:cuda-kernel). All 159 agree under each. *Why each
+environment's GPU execution provider, TensorRT-RTX, TensorRT or CUDA, or
+Core ML on macOS, and holds it at the kernel's tolerance, because the
+provider's arithmetic is the device's (§spec:cuda-kernel). All 159 agree
+under each. *Why each
 provider*: each compiles and fuses the graph its own way, so agreement on
 the CPU says nothing about the executor a consumer runs.
 
@@ -715,9 +722,17 @@ per frame and which costs less.
   because a CPU graph beside a GPU kernel measures the device rather than
   the artifact. ONNX Runtime falls back to the CPU without raising, so the
   provider checked is the one the session reports it runs on.
+- On macOS the graph runs under Core ML, compiled as an ML program for the
+  CPU and GPU. The NeuralNetwork format and the Neural Engine compute in
+  half precision, which misses the GPU tolerance. Core ML takes the ops it
+  supports and ONNX Runtime runs the rest on the CPU, so the figure is the
+  split graph's. A Mac has no CUDA device, so the kernel does not run: its
+  cell reads `not run`, which is not a refusal, and the transform has no
+  winner.
 - Both artifacts read one seeded frame of uniform values in `[0, 1]`, at
   float32 planar RGB, 3840×2160 unless `--size` names another size, with
-  input and output resident on the device. The time is
+  input and output resident on the device, or in host memory under Core
+  ML, which reads its input there. The time is
   the median wall time of a synchronized run, after warm-up runs, so
   engine builds and module loads stay out of it.
 - An artifact that refuses the transform is a row stating the refusal, as

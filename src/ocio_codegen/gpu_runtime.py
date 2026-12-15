@@ -1,13 +1,14 @@
 """ONNX Runtime on a GPU execution provider (§spec:artifact-cost,
 §spec:verification).
 
-A consumer runs the graph under TensorRT, TensorRT-RTX or CUDA. Two runtimes
-carry those providers and install the same onnxruntime module, so an
-environment holds one of them: the plain onnxruntime package beside NVIDIA's
-TensorRT-RTX plugin (the bench-rtx extra), or onnxruntime-gpu with its
-TensorRT and CUDA providers (the bench extra). `GpuRuntime` builds sessions on
-whichever the environment carries, for the bench's timing and the suite's GPU
-verification alike.
+A consumer runs the graph under TensorRT, TensorRT-RTX or CUDA on an NVIDIA
+device, or under Core ML on a Mac. Two runtimes carry the NVIDIA providers and
+install the same onnxruntime module, so an environment holds one of them: the
+plain onnxruntime package beside NVIDIA's TensorRT-RTX plugin (the bench-rtx
+extra), or onnxruntime-gpu with its TensorRT and CUDA providers (the bench
+extra). On macOS the plain package carries the Core ML provider itself.
+`GpuRuntime` builds sessions on whichever the environment carries, for the
+bench's timing and the suite's GPU verification alike.
 
 ONNX Runtime falls back to the CPU without raising when a GPU provider fails
 to load, so every session is checked against the provider it reports.
@@ -37,8 +38,18 @@ RTX_MODULE = "onnxruntime_ep_nv_tensorrt_rtx"
 #: of the graph where its libraries load.
 GPU_PACKAGE_PROVIDERS = ("TensorrtExecutionProvider", "CUDAExecutionProvider")
 
+#: Apple's Core ML provider, which the plain onnxruntime package carries on
+#: macOS.
+COREML_PROVIDER = "CoreMLExecutionProvider"
+
+#: How the Core ML provider compiles the graph. The NeuralNetwork format
+#: computes in half precision on the GPU and misses the GPU tolerance on half
+#: the pinned config; an ML program computes in float32. ``CPUAndGPU`` keeps
+#: the graph off the Neural Engine, which computes only in half precision.
+COREML_OPTIONS = {"ModelFormat": "MLProgram", "MLComputeUnits": "CPUAndGPU"}
+
 #: Every GPU execution provider a graph may run under.
-PROVIDERS = (RTX_PROVIDER, *GPU_PACKAGE_PROVIDERS)
+PROVIDERS = (RTX_PROVIDER, *GPU_PACKAGE_PROVIDERS, COREML_PROVIDER)
 
 #: The CUDA runtime the TensorRT-RTX plugin links against, by soname.
 CUDA_RUNTIME = "libcudart.so.13"
@@ -62,6 +73,12 @@ def gpu_provider(session_providers: Sequence[str]) -> str:
     return first
 
 
+def platform_runtime(platform: str) -> str:
+    """Returns which family of GPU providers ``platform`` runs the graph
+    under: ``coreml`` on macOS, and ``nvidia`` elsewhere."""
+    return "coreml" if platform == "darwin" else "nvidia"
+
+
 def rtx_plugin():
     """Returns the TensorRT-RTX plugin's module, or None where it is not
     installed."""
@@ -77,11 +94,26 @@ def rtx_plugin():
 
 class GpuRuntime:
     """Builds ONNX Runtime sessions on the environment's GPU execution
-    provider: TensorRT-RTX where its plugin is installed, and otherwise
-    onnxruntime-gpu's TensorRT provider where its libraries load, then its
-    CUDA provider."""
+    provider: Core ML on macOS; elsewhere TensorRT-RTX where its plugin is
+    installed, and otherwise onnxruntime-gpu's TensorRT provider where its
+    libraries load, then its CUDA provider."""
 
     def __init__(self) -> None:
+        # ONNX Runtime lists every provider it was built with, loadable or
+        # not, so the provider is known once a session reports it.
+        self.provider_name: str | None = None
+        if platform_runtime(sys.platform) == "coreml":
+            import onnxruntime as ort
+
+            self._ort = ort
+            self._devices = None
+            self._coreml = True
+            _require_coreml(ort)
+            # Apple silicon shares one memory between the CPU and the GPU, and
+            # the Core ML provider reads its input from host memory.
+            self._place = ("cpu", 0)
+            return
+        self._coreml = False
         plugin = rtx_plugin()
         if plugin is not None:
             _load_cuda_runtime(pathlib.Path(plugin.get_library_path()).parent)
@@ -97,9 +129,6 @@ class GpuRuntime:
             self._devices = None
             _require_gpu_package(ort)
             self._place = ("cuda", 0)
-        # ONNX Runtime lists every provider it was built with, loadable or
-        # not, so the provider is known once a session reports it.
-        self.provider_name: str | None = None
 
     @property
     def version(self) -> str:
@@ -121,7 +150,15 @@ class GpuRuntime:
         """
         options = self._ort.SessionOptions()
         options.log_severity_level = 3
-        if self._devices is not None:
+        if self._coreml:
+            for name, size in (sizes or {}).items():
+                options.add_free_dimension_override_by_name(name, size)
+            session = self._ort.InferenceSession(
+                model.SerializeToString(),
+                options,
+                providers=[(COREML_PROVIDER, COREML_OPTIONS)],
+            )
+        elif self._devices is not None:
             for name, size in (sizes or {}).items():
                 options.add_free_dimension_override_by_name(name, size)
             options.add_provider_for_devices(self._devices, {})
@@ -177,6 +214,28 @@ def _rtx_devices(ort, library: str) -> list:
             "needs an NVIDIA RTX card, Ampere or later"
         )
     return devices
+
+
+def _require_coreml(ort) -> None:
+    """Raises `NoGpuProviderError` unless this ONNX Runtime carries the Core
+    ML provider."""
+    if COREML_PROVIDER not in ort.get_available_providers():
+        raise NoGpuProviderError(
+            "this ONNX Runtime has no Core ML execution provider; install the "
+            "verify extra, whose onnxruntime carries it on macOS"
+        )
+
+
+def device_name() -> str:
+    """Returns the Mac's chip, which holds its GPU, as the system reports it."""
+    import subprocess
+
+    return subprocess.run(
+        ["sysctl", "-n", "machdep.cpu.brand_string"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
 
 
 def _require_gpu_package(ort) -> None:

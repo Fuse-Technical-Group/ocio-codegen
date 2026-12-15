@@ -135,7 +135,8 @@ def build_parser() -> argparse.ArgumentParser:
         description=(
             "Time the ONNX graph and the CUDA kernel on the GPU, for every "
             "transform in a config or for one request, and report which costs "
-            "less. Needs a CUDA device and the bench extra."
+            "less. Needs a CUDA device and the bench extra; on macOS, times the "
+            "graph alone under Core ML, with the verify extra."
         ),
     )
     _add_config(measure)
@@ -429,13 +430,16 @@ def _bench(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
         width, height = args.size or bench.DEFAULT_SIZE
         image = bench.frame(width, height)
         graph = bench.GraphTimer(image, gpu_runtime.GpuRuntime())
-        kernel = bench.KernelTimer(image)
+        # A Mac has no CUDA device, so there the kernel does not run.
+        has_cuda = gpu_runtime.platform_runtime(sys.platform) == "nvidia"
+        kernel = bench.KernelTimer(image) if has_cuda else None
         costs = []
         for resolved in requests:
             costs.append(bench.measure(resolved, graph, kernel))
             print(f"timed {resolved.endpoints}", file=sys.stderr)
         machine = bench.Machine(
-            device=cuda.device_name(),
+            device=cuda.device_name() if has_cuda else gpu_runtime.device_name(),
+            kernel_runs=has_cuda,
             provider=graph.provider or "none",
             onnxruntime=graph.version,
             ocio=OCIO.__version__,

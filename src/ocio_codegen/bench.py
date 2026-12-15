@@ -5,7 +5,8 @@ depends on the device, the executor and the transform, so this module
 measures rather than quotes. The graph runs under ONNX Runtime on a GPU
 execution provider and the kernel under the CUDA driver, each over the same
 frame resident on the device, and each figure is the median wall time of a
-synchronized run after warm-up.
+synchronized run after warm-up. A Mac has no CUDA device, so there the graph
+runs under Core ML and the kernel does not run.
 
 The arithmetic of a report — the median, the winner, the table — works on
 plain values. The two timers are the only parts that touch a device, and
@@ -27,7 +28,7 @@ from ocio_codegen.addressing import Resolved
 from ocio_codegen.builder import CHANNELS, IMAGE_SHAPE
 from ocio_codegen.compiler import compile_processor
 from ocio_codegen.emitters import UnsupportedOpError
-from ocio_codegen.gpu_runtime import GpuRuntime
+from ocio_codegen.gpu_runtime import COREML_PROVIDER, GpuRuntime
 
 #: The frame a consumer's real-time pipeline most often carries: UHD.
 DEFAULT_SIZE = (3840, 2160)
@@ -42,12 +43,19 @@ REPEATS = 30
 #: The seed of the frame both artifacts read, so two runs time one input.
 SEED = 0
 
+#: Where the frame lives under Core ML, which reads its input from host memory.
+UNIFIED_MEMORY = "in host memory, which Apple silicon shares with its GPU"
+
+#: What a report says in place of the kernel's device on a machine without one.
+KERNEL_NOT_RUN = "not run: no CUDA device"
+
 
 @dataclasses.dataclass(frozen=True)
 class Machine:
     """What a report was measured on: each field moves the numbers."""
 
     device: str
+    kernel_runs: bool
     provider: str
     onnxruntime: str
     ocio: str
@@ -162,20 +170,22 @@ class KernelTimer:
 def measure(
     resolved: Resolved,
     graph: Callable[[onnx.ModelProto], float],
-    kernel: Callable[[str], float],
+    kernel: Callable[[str], float] | None,
 ) -> Cost:
     """Returns both artifacts' frame times for ``resolved``, with a refusal in
-    place of either the compiler will not emit."""
+    place of either the compiler will not emit. With no ``kernel`` timer, the
+    kernel is neither timed nor refused."""
     times: dict[str, float | None] = {"graph": None, "kernel": None}
     refusals: dict[str, str | None] = {"graph": None, "kernel": None}
     try:
         times["graph"] = graph(compile_processor(resolved))
     except UnsupportedOpError as exc:
         refusals["graph"] = str(exc)
-    try:
-        times["kernel"] = kernel(cuda.kernel_source(resolved))
-    except UnsupportedOpError as exc:
-        refusals["kernel"] = str(exc)
+    if kernel is not None:
+        try:
+            times["kernel"] = kernel(cuda.kernel_source(resolved))
+        except UnsupportedOpError as exc:
+            refusals["kernel"] = str(exc)
     return Cost(
         resolved.endpoints,
         graph_ms=times["graph"],
@@ -189,19 +199,21 @@ def render(machine: Machine, costs: Iterable[Cost]) -> str:
     """Returns the report as Markdown: the machine, then a row per
     transform, then the reason for each refusal."""
     costs = list(costs)
+    where = UNIFIED_MEMORY if machine.provider == COREML_PROVIDER else "on the device"
     lines = [
         "# Artifact cost",
         "",
         "| Measured on | |",
         "| --- | --- |",
         f"| Device | {machine.device} |",
+        *([] if machine.kernel_runs else [f"| Kernel | {KERNEL_NOT_RUN} |"]),
         f"| Frame | {machine.width}x{machine.height} float32 planar RGB |",
         f"| Graph executor | ONNX Runtime {machine.onnxruntime}, {machine.provider} |",
         f"| OCIO | {machine.ocio} |",
         f"| Config | {machine.config} |",
         "",
-        "Median wall time per frame in milliseconds, input and output on the "
-        f"device, after {WARMUP} warm-up runs, over {REPEATS} runs.",
+        f"Median wall time per frame in milliseconds, input and output {where}, "
+        f"after {WARMUP} warm-up runs, over {REPEATS} runs.",
         "",
         "| Transform | Graph (ms) | Kernel (ms) | Cheaper |",
         "| --- | ---: | ---: | --- |",
@@ -215,7 +227,10 @@ def render(machine: Machine, costs: Iterable[Cost]) -> str:
         ):
             if refusal is not None:
                 refusals.append(f"- {cost.label}, {artifact}: {refusal}")
-            cells.append("refused" if ms is None else f"{ms:.3f}")
+            if ms is not None:
+                cells.append(f"{ms:.3f}")
+            else:
+                cells.append("refused" if refusal is not None else "not run")
         cheaper = ""
         if cost.faster is not None:
             ratio = max(cost.graph_ms, cost.kernel_ms) / min(

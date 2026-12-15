@@ -20,6 +20,7 @@ class TestProvider:
             "NvTensorRTRTXExecutionProvider",
             "TensorrtExecutionProvider",
             "CUDAExecutionProvider",
+            "CoreMLExecutionProvider",
         ],
     )
     def test_a_gpu_provider_is_reported(self, provider):
@@ -49,3 +50,22 @@ class TestPlugin:
         leftover = types.ModuleType(gpu_runtime.RTX_MODULE)
         monkeypatch.setitem(sys.modules, gpu_runtime.RTX_MODULE, leftover)
         assert gpu_runtime.rtx_plugin() is None
+
+
+class TestCoreML:
+    def test_the_graph_runs_as_an_ml_program_on_the_gpu(self):
+        """The NeuralNetwork format computes in half precision on the GPU and
+        misses the GPU tolerance on half the pinned config; an ML program
+        computes in float32. ``CPUAndGPU`` keeps the graph off the Neural
+        Engine, which computes only in half precision."""
+        assert gpu_runtime.COREML_OPTIONS == {
+            "ModelFormat": "MLProgram",
+            "MLComputeUnits": "CPUAndGPU",
+        }
+
+    def test_macos_takes_core_ml(self):
+        assert gpu_runtime.platform_runtime("darwin") == "coreml"
+
+    @pytest.mark.parametrize("platform", ["linux", "win32"])
+    def test_elsewhere_takes_nvidia(self, platform):
+        assert gpu_runtime.platform_runtime(platform) == "nvidia"
