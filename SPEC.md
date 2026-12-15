@@ -124,9 +124,10 @@ graph's executor.
 *Why two targets*: the graph runs wherever ONNX runs, and it merges into
 a model's graph so the executor fuses color with the network; a kernel
 offers neither the portability nor the merge. As a standalone transform,
-the graph costs more on both executors measured. ONNX Runtime's CUDA
-provider pays a frame pass per node. TensorRT fuses more, yet a log curve
-and a matrix still take about twice the kernel's time, and only an
+the graph costs more on every executor measured. ONNX Runtime's CUDA
+provider pays a frame pass per node. TensorRT and TensorRT-RTX fuse more,
+yet a log curve and a matrix still take two to three times the kernel's
+time, and only an
 identity transform ties, at the memory-bandwidth floor both share. The
 ACES 2.0 display renders split the graph into segments no executor
 rejoins (§spec:cuda-kernel). No one artifact serves every consumer, so the
@@ -629,8 +630,8 @@ about the consumer's executor, not about the reference.
 The kernel is the whole transform as one fused pass, the compiler's second
 target (§spec:emitted-graph). A graph executor pays a full-frame memory
 pass per fusion segment, and the ACES 2.0 display renders carry a chain
-those executors cannot rejoin: at 4K on an RTX 6000 Ada, 6 to 8 ms under
-TensorRT against the 0.26 ms the kernel costs. The gap is structural, not
+those executors cannot rejoin: at 4K on an RTX 6000 Ada, 6.7 to 8.4 ms under
+TensorRT and TensorRT-RTX against the 0.26 ms the kernel costs. The gap is structural, not
 tunable — reduced precision recovers a fifth, and baking the render into a
 shaped `Lut3D` fails outright: the gamut compressor has near-cusp curvature
 that a 129³ lattice still misses by 0.13 in display space on saturated

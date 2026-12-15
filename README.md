@@ -28,8 +28,8 @@ or OCIO at execution time:
 Which one costs less depends on the executor and the transform. An
 executor that runs the graph node by node, such as ONNX Runtime's CUDA
 provider, pays a pass over the frame per node. A fusing executor such as
-TensorRT closes most of that gap, but a short chain of ops still costs
-about twice the kernel. The ACES 2.0 display renders split the graph into
+TensorRT or TensorRT RTX closes most of that gap, but a short chain of ops
+still costs two to three times the kernel. The ACES 2.0 display renders split the graph into
 segments that no executor rejoins, so there the kernel costs a fraction of
 the graph under any executor. The graph earns its place where it merges
 into a model's graph, or where the consumer has no CUDA device.
