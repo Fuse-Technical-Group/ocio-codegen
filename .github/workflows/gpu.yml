@@ -58,9 +58,11 @@ jobs:
           persist-credentials: false
       # Pinned to an exact release: setup-uv stopped publishing floating
       # major tags at v8, so `@v9` does not exist and `@v7` would be mutable.
+      # uv's own cache stays on the bench between runs, so the GitHub Actions
+      # cache would only upload the CUDA and TensorRT wheels it already holds.
       - uses: astral-sh/setup-uv@v9.0.0
         with:
-          enable-cache: true
+          enable-cache: false
 
       - name: GPU identity
         run: nvidia-smi
