@@ -1,9 +1,9 @@
 """The fused CUDA kernel artifact (§spec:cuda-kernel).
 
-The ONNX graph is the portable artifact; the kernel exists for the one
-transform class that defeats graph executors — the ACES 2.0 display renders,
-whose fusion-hostile op chain costs a memory pass per segment under TensorRT.
-The kernel is transpiled from the shader OCIO's own GPU renderer emits, so
+The kernel is the compiler's second target beside the ONNX graph
+(§spec:emitted-graph): the whole transform as one fused pass, which is what
+the ACES 2.0 display renders need and graph executors cannot reach. It is
+transpiled from the shader OCIO's own GPU renderer emits, so
 the tests hold three claims: the source is self-contained, the transpiler
 refuses what it cannot carry, and the compiled kernel agrees with the same
 oracle every graph answers to — at the GPU tolerance, which is the band
@@ -44,12 +44,19 @@ PLAIN_VIEW = "Un-tone-mapped"
 CENSUS_ARCH = "compute_75"
 
 #: The fused-kernel partition of the pinned config's 159 transforms
-#: (§spec:cuda-kernel). ``refused`` carries a ``Lut1D`` whose table OCIO
-#: publishes as a two-dimensional texture, which the transpiler names and the
-#: graph serves; ``compiled`` is every other transform, through NVRTC.
-#: Pinned the way ``test_census.OP_CENSUS`` is: a builtin form the prelude
-#: lacks moves a transform out of ``compiled``.
-KERNEL_CENSUS = {"compiled": 119, "refused": 40}
+#: (§spec:cuda-kernel): every one compiles through NVRTC, the 40 whose
+#: ``Lut1D`` OCIO publishes as a two-dimensional texture included. Pinned the
+#: way ``test_census.OP_CENSUS`` is: a builtin form the prelude lacks, or a
+#: texture shape the sampler lacks, moves a transform out of ``compiled``.
+KERNEL_CENSUS = {"compiled": 159, "refused": 0}
+
+#: A half-domain ``Lut1D``: OCIO publishes its 65536 entries as a 4096-wide
+#: two-dimensional texture, addressed from the input's float16 decomposition
+#: and sampled bilinearly.
+HALF_DOMAIN = ("Rec.2100-HLG - Display", "Video (colorimetric)")
+
+#: A uniform-domain ``Lut1D`` longer than one texture row: 4096 x 2.
+UNIFORM_DOMAIN = "ACEScc"
 
 #: Every closed-form curve family the pinned config carries, each named by
 #: one color space: the camera log curves (``LogCamera``, ``Log``) and the
@@ -251,16 +258,57 @@ class TestRefusal:
         with pytest.raises(cuda.UnsupportedShaderError, match="uniform"):
             cuda.kernel_source(bare(config, config_uri, transform))
 
-    def test_interpolated_texture_refused(self, config, config_uri):
-        """A linearly-interpolated texture has no transpiled equivalent yet;
-        the refusal names the texture. The table is non-identity because an
-        identity ``Lut1D`` optimizes away before any texture is published."""
-        transform = OCIO.Lut1DTransform(length=8)
-        for i in range(8):
-            value = (i / 7) ** 0.5
-            transform.setValue(i, value, value, value)
-        with pytest.raises(cuda.UnsupportedShaderError, match="ocio_lut1d"):
-            cuda.kernel_source(bare(config, config_uri, transform))
+    def test_three_dimensional_texture_refused(self, config, config_uri):
+        """A 3D LUT has no sampler here, and the graph emits none either; the
+        refusal names the texture. The lattice is non-identity because an
+        identity ``Lut3D`` optimizes away before any texture is published."""
+        with pytest.raises(cuda.UnsupportedShaderError, match="three-dimensional"):
+            cuda.kernel_source(bare(config, config_uri, curved_lut3d()))
+
+
+def curved_lut1d(length=8):
+    """A non-identity ``Lut1D``: an identity one optimizes away before any
+    texture is published."""
+    transform = OCIO.Lut1DTransform(length=length)
+    for i in range(length):
+        value = (i / (length - 1)) ** 0.5
+        transform.setValue(i, value, value, value)
+    return transform
+
+
+def curved_lut3d(size=3):
+    transform = OCIO.Lut3DTransform(gridSize=size)
+    for r in range(size):
+        for g in range(size):
+            for b in range(size):
+                value = [(c / (size - 1)) ** 0.5 for c in (r, g, b)]
+                transform.setValue(r, g, b, *value)
+    return transform
+
+
+class TestTables:
+    """Every texture shape the pinned config publishes reaches the kernel as
+    a global array behind a sampler with GL's arithmetic (§spec:cuda-kernel)."""
+
+    def test_linear_1d_texture_transpiles(self, config, config_uri):
+        source = cuda.kernel_source(bare(config, config_uri, curved_lut1d()))
+        assert "texture(" not in source
+        assert "ocio_lut1d_0_data[8]" in source
+
+    def test_half_domain_table_is_one_array(self, config, config_uri):
+        """The 2D texture's rows land as one array of width x height texels."""
+        source = cuda.kernel_source(
+            resolve_display_view(config, *HALF_DOMAIN, src="ACES2065-1", uri=config_uri)
+        )
+        assert "texture(" not in source
+        assert "ocio_lut1d_0_data[69632]" in source
+
+    def test_uniform_domain_table_is_one_array(self, config, config_uri):
+        reference = reference_space(config)
+        source = cuda.kernel_source(
+            resolve_colorspaces(config, UNIFORM_DOMAIN, reference, uri=config_uri)
+        )
+        assert "ocio_lut1d_0_data[8192]" in source
 
 
 @pytest.mark.usefixtures("nvrtc")
@@ -288,7 +336,6 @@ class TestCompile:
         failures = []
         for label, _, source, refusal in kernel_census(config):
             if refusal is not None:
-                assert "ocio_lut1d" in str(refusal), label
                 census["refused"] += 1
                 continue
             try:
@@ -342,6 +389,31 @@ class TestKernel:
         """A camera log curve's shader compares vec3s; the kernel compiles and
         agrees with the oracle from that source too."""
         result = cuda.verify(red_log_camera)
+        assert result.ok, str(result)
+
+    def test_linear_1d_table_agrees(self, config, config_uri):
+        """Bilinear weights at float32, texel centres at half-integers: a
+        short table interpolates between its entries as the CPU does."""
+        result = cuda.verify(bare(config, config_uri, curved_lut1d()))
+        assert result.ok, str(result)
+
+    def test_half_domain_table_agrees(self, config, config_uri):
+        """OCIO's float16 decomposition addresses the wrapped rows, both
+        signs, denormals and the top of the half range included."""
+        result = cuda.verify(
+            resolve_display_view(config, *HALF_DOMAIN, src="ACES2065-1", uri=config_uri)
+        )
+        assert result.ok, str(result)
+
+    @pytest.mark.parametrize("direction", ["decode", "encode"])
+    def test_uniform_domain_table_agrees(self, config, config_uri, direction):
+        reference = reference_space(config)
+        src, dst = (
+            (UNIFORM_DOMAIN, reference)
+            if direction == "decode"
+            else (reference, UNIFORM_DOMAIN)
+        )
+        result = cuda.verify(resolve_colorspaces(config, src, dst, uri=config_uri))
         assert result.ok, str(result)
 
     @pytest.mark.parametrize("direction", ["decode", "encode"])
