@@ -18,8 +18,11 @@ post-processing, has no graphics context. Without one, it has to choose
 between an OpenGL interop round trip on every frame, a baked LUT that cannot
 carry a live parameter, or reimplementing vendor curves by hand.
 `ocio-codegen` compiles the transform into the pipeline's own execution
-environment instead, and neither artifact needs a graphics context or OCIO
-at run time:
+environment instead. OCIO and the config run once, at compile time, and the
+artifact carries the transform's coefficients and tables as constants, so a
+change to the config means recompiling. At run time, the kernel needs only
+NVRTC and a CUDA device, and the graph needs only an ONNX executor. The
+compiler writes two artifacts:
 
 - **A fused CUDA kernel** is the primary artifact. It runs the whole
   transform as one pass over the frame on an NVIDIA device, on the stream
