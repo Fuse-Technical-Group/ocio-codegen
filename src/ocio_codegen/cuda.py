@@ -16,7 +16,7 @@ from typing import Any
 
 import numpy as np
 
-from ocio_codegen.transpiler import CHANNELS, Kernel
+from ocio_codegen.transpiler import CHANNELS, Argument, Kernel
 
 __all__ = [
     "compile_cubin",
@@ -151,7 +151,7 @@ def run_kernel(
         loaded(kernel.code, kernel.entry(precision)) as function,
         device_planes(host_in) as (d_in, d_out),
     ):
-        launch(function, d_in, d_out, planes.shape[1], values)
+        launch(function, d_in, d_out, planes.shape[1], values, kernel.arguments)
         host_out = np.empty_like(host_in)
         _check(cu.cuMemcpyDtoH(host_out.ctypes.data, d_out, host_out.nbytes))
     return np.reshape(host_out.astype(np.float32), shape)
@@ -194,20 +194,25 @@ def launch(
     d_in,
     d_out,
     count: int,
-    values: Sequence[tuple[float, ...]] = (),
+    values: Sequence[tuple[float, ...]],
+    arguments: Sequence[Argument],
 ) -> None:
     """Launches ``kernel`` over ``count`` planar pixels on the default stream,
     one thread per pixel, with ``values`` as the by-value arguments its entry
-    point takes, in `Kernel.arguments` order."""
+    point takes, described by ``arguments``, in `Kernel.arguments` order.
+    Raises ``ValueError`` when the two hold different counts."""
     from cuda.bindings import driver as cu
 
-    arguments = [
+    packed = [
         np.array([int(d_in)], dtype=np.uint64),
         np.array([int(d_out)], dtype=np.uint64),
         np.array([count], dtype=np.int32),
     ]
-    arguments += [np.array(value, dtype=np.float32) for value in values]
-    pointers = np.array([a.ctypes.data for a in arguments], dtype=np.uint64)
+    packed += [
+        np.array(value, dtype=argument.dtype)
+        for value, argument in zip(values, arguments, strict=True)
+    ]
+    pointers = np.array([a.ctypes.data for a in packed], dtype=np.uint64)
     blocks = (count + BLOCK - 1) // BLOCK
     _check(
         cu.cuLaunchKernel(

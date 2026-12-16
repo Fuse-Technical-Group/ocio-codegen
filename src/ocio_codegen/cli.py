@@ -360,7 +360,7 @@ def _compile(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
     if args.verify:
         # The oracle executes a graph, which needs a runtime; compiling does
         # not, so the import stays inside the branch that uses it.
-        from ocio_codegen.oracle import checked_settings, verify, verify_kernel
+        from ocio_codegen.oracle import checks, verify, verify_kernel
 
         if model is not None:
             result = verify(resolved, model)
@@ -369,10 +369,10 @@ def _compile(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
                 return FAILED
 
         if kernel is not None:
-            # Held at the settings the chain authors and at settings off them,
-            # so "verified" covers each knob rather than its default
-            # (§spec:chain).
-            for settings in checked_settings(resolved.chain):
+            # Held at the settings the chain and the config author and at
+            # settings off them, so "verified" covers each knob rather than
+            # its default (§spec:chain, §spec:dynamic-properties).
+            for settings in checks(resolved, kernel):
                 # No device is not a quiet pass: a caller asking for a verified
                 # kernel on a machine that cannot execute one gets an answer.
                 try:
@@ -398,17 +398,32 @@ def _compile(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
 
 def _at(kernel: transpiler.Kernel, settings) -> str:
     """Says which live settings a kernel was held at: nothing for a kernel
-    with none, the authored settings, or each argument's value."""
+    with none, the authored settings, or each live step's value and then each
+    property's, once per kind, where ``settings`` moves it."""
     if not kernel.arguments:
         return ""
     if settings is None:
-        return " at the chain's own settings"
-    return " at " + ", ".join(
-        f"{argument.name}={' '.join(f'{v:g}' for v in value)}"
-        for argument, value in zip(
-            kernel.arguments, kernel.values(settings), strict=True
-        )
-    )
+        return " at the authored settings"
+    pairs = list(zip(kernel.arguments, settings, strict=True))
+    held = [
+        f"{a.name}={_numbers(transpiler.argument_values(a, setting))}"
+        for a, setting in pairs
+        if not a.from_config
+    ]
+    properties = {
+        a.step: setting for a, setting in pairs if a.from_config and setting is not None
+    }
+    # A grading property's setting is an OCIO object, which names itself.
+    held += [
+        f"{kind}={_numbers([value]) if isinstance(value, float) else value}"
+        for kind, value in properties.items()
+    ]
+    return " at " + ", ".join(held)
+
+
+def _numbers(values) -> str:
+    """Returns ``values`` as a setting is printed: space-separated."""
+    return " ".join(f"{v:g}" for v in values)
 
 
 def _report_parameters(model: onnx.ModelProto) -> None:

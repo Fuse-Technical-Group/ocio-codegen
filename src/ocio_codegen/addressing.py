@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import dataclasses
 import functools
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from typing import Any, ClassVar, get_args
 
 import PyOpenColorIO as OCIO
@@ -96,6 +96,135 @@ GRADE_STYLES = {"ASC": OCIO.CDL_ASC}
 #: selects. Linear alone: it multiplies scene-linear light by ``2 ** stops``
 #: with no curve, which is what exposure means photometrically.
 EXPOSURE_STYLES = {"linear": OCIO.EXPOSURE_CONTRAST_LINEAR}
+
+
+@dataclasses.dataclass(frozen=True)
+class ConfigProperty:
+    """A property a config may declare dynamic, which the kernel takes as
+    arguments (§spec:dynamic-properties).
+
+    ``transform`` carries it, ``dynamic`` names the method asking whether it
+    is dynamic there, and ``setter`` the one setting it. ``tag`` is what it
+    adds to a kernel's entry point names, and ``uniform`` the start of its
+    uniforms' names after the resource prefix, which is how a uniform is
+    told to belong to it. ``checks`` are the settings verification holds it
+    at beside the config's value, each a value or, where the setting depends
+    on the op's style, a function of the style. ``read_back`` says whether
+    a setting reaches the kernel only as OCIO lays it out across its
+    uniforms, read back off the shader: a grading value is an object, where
+    an exposure, contrast or gamma is the one number its uniform carries.
+    """
+
+    transform: type
+    dynamic: str
+    setter: str
+    tag: str
+    uniform: str
+    checks: tuple
+    read_back: bool
+
+
+def _primary(style, *, contrast: float, gamma: float, saturation: float):
+    """Returns a `GradingPrimary` in ``style`` off its identity, with every
+    channel different."""
+    value = OCIO.GradingPrimary(style)
+    value.contrast = OCIO.GradingRGBM(contrast, 1.0, 1.0 / contrast, 1.0)
+    value.gamma = OCIO.GradingRGBM(gamma, 1.0, 1.0 / gamma, 1.0)
+    value.saturation = saturation
+    return value
+
+
+def _tone(style, *, midtones: float, contrast: float):
+    """Returns a `GradingTone` in ``style`` with its midtones moved per
+    channel and its s-contrast off one."""
+    value = OCIO.GradingTone(style)
+    middle = value.midtones
+    value.midtones = OCIO.GradingRGBMSW(
+        midtones, 1.0, 2.0 - midtones, 1.0, middle.start, middle.width
+    )
+    value.scontrast = contrast
+    return value
+
+
+#: The dynamic properties the kernel takes, by OCIO's ``DynamicPropertyType``
+#: name. The two curve families are absent: OCIO passes them as arrays, which
+#: the kernel refuses (§spec:op-coverage). Each is checked two stops either
+#: way, contrast and gamma either side of one, and a grade moving every knob
+#: a style reads.
+CONFIG_PROPERTIES = {
+    "EXPOSURE": ConfigProperty(
+        OCIO.ExposureContrastTransform,
+        "isExposureDynamic",
+        "setExposure",
+        tag="exposure",
+        uniform="exposure_contrast_exposureVal",
+        checks=(2.0, -2.0),
+        read_back=False,
+    ),
+    "CONTRAST": ConfigProperty(
+        OCIO.ExposureContrastTransform,
+        "isContrastDynamic",
+        "setContrast",
+        tag="contrast",
+        uniform="exposure_contrast_contrastVal",
+        checks=(1.25, 0.8),
+        read_back=False,
+    ),
+    "GAMMA": ConfigProperty(
+        OCIO.ExposureContrastTransform,
+        "isGammaDynamic",
+        "setGamma",
+        tag="gamma",
+        uniform="exposure_contrast_gammaVal",
+        checks=(1.2, 0.85),
+        read_back=False,
+    ),
+    "GRADING_PRIMARY": ConfigProperty(
+        OCIO.GradingPrimaryTransform,
+        "isDynamic",
+        "setValue",
+        tag="primary",
+        uniform="grading_primary_",
+        checks=(
+            lambda style: _primary(style, contrast=1.1, gamma=0.9, saturation=1.2),
+            lambda style: _primary(style, contrast=0.9, gamma=1.15, saturation=0.8),
+        ),
+        read_back=True,
+    ),
+    "GRADING_TONE": ConfigProperty(
+        OCIO.GradingToneTransform,
+        "isDynamic",
+        "setValue",
+        tag="tone",
+        uniform="grading_tone_",
+        checks=(
+            lambda style: _tone(style, midtones=1.2, contrast=1.1),
+            lambda style: _tone(style, midtones=0.85, contrast=0.9),
+        ),
+        read_back=True,
+    ),
+}
+
+
+def dynamic_transform(processor: OCIO.Processor, kind: str) -> OCIO.Transform | None:
+    """Returns the op in ``processor`` carrying the dynamic property ``kind``,
+    as a transform, or ``None`` where no op carries it dynamic. OCIO keeps one
+    of each kind per processor, so the first is the one."""
+    return carrier(processor.createGroupTransform(), kind)
+
+
+def carrier(transforms: Iterable[OCIO.Transform], kind: str) -> OCIO.Transform | None:
+    """Returns the first of ``transforms`` carrying ``kind`` dynamic, such as
+    the ops of one ``createGroupTransform`` asked for several kinds."""
+    recipe = CONFIG_PROPERTIES[kind]
+    for transform in transforms:
+        if (
+            isinstance(transform, recipe.transform)
+            and getattr(transform, recipe.dynamic)()
+        ):
+            return transform
+    return None
+
 
 #: Where an artifact records its target's OCIO ``encoding``, such as
 #: ``scene-linear``, ``display-linear`` or ``sdr-video``: whether the values it
@@ -401,18 +530,52 @@ class Resolved:
     def processor(self) -> OCIO.Processor:
         """Returns OCIO's processor for the whole chain, each live step at the
         setting it authors."""
-        return self.reference()
+        return self._at_settings(None)
 
-    def reference(self, settings: Sequence[Any] | None = None) -> OCIO.Processor:
+    def reference(
+        self,
+        settings: Sequence[Any] | None = None,
+        properties: Mapping[str, Any] | None = None,
+    ) -> OCIO.Processor:
         """Returns OCIO's processor for the whole chain as one group transform,
         each live step at its entry of ``settings``, in chain order, or at the
         setting it authors when ``settings`` is ``None`` (§spec:chain).
+
+        ``properties`` sets each dynamic property it names, by
+        `CONFIG_PROPERTIES` kind, on the op carrying it; a kind no op carries
+        dynamic changes nothing, and one left out stays at the config's value.
 
         The whole chain rather than its segments, so OCIO optimizes across
         every step, and a mistake in where the kernel cuts it is a difference
         verification sees. Raises ``ValueError`` when ``settings`` does not
         hold one setting per live step.
         """
+        # The group is a copy of the processor's ops, so setting a property
+        # on it leaves the cached processor as the config authors it.
+        processor = self.processor if settings is None else self._at_settings(settings)
+        if not properties:
+            return processor
+        group = processor.createGroupTransform()
+        for kind, value in properties.items():
+            transform = carrier(group, kind)
+            if transform is not None:
+                getattr(transform, CONFIG_PROPERTIES[kind].setter)(value)
+        return _processor(
+            self._uncached, [group], uri=self.config_uri, flags=self.optimization
+        )
+
+    @functools.cached_property
+    def _uncached(self) -> OCIO.Config:
+        """Returns an empty config that caches no processor, which `reference`
+        builds a processor with a property set in. OCIO's processor cache
+        keys a dynamic op without its value, so a caching config would answer
+        with the processor at the config's value."""
+        uncached = OCIO.Config.CreateRaw()
+        uncached.setProcessorCacheFlags(OCIO.PROCESSOR_CACHE_OFF)
+        return uncached
+
+    def _at_settings(self, settings: Sequence[Any] | None) -> OCIO.Processor:
+        """Returns `reference`'s processor before any property is set."""
         live = self.chain.live
         if settings is None:
             settings = [step.setting for step in live]
@@ -443,26 +606,32 @@ class Resolved:
         run of definitions between them, and the live steps themselves, in
         chain order (§spec:chain). OCIO optimizes within a segment and never
         across a live step."""
-        return self._segments
+        return tuple(segment for _, segment in self._segments)
+
+    def segment_starts(self) -> tuple[int, ...]:
+        """Returns the index in the chain's steps of each segment's first
+        step, in `segments`' order."""
+        return tuple(start for start, _ in self._segments)
 
     @functools.cached_property
-    def _segments(self) -> tuple[OCIO.Processor | LiveStep, ...]:
-        """Returns `segments`' answer, built once per chain."""
+    def _segments(self) -> tuple[tuple[int, OCIO.Processor | LiveStep], ...]:
+        """Returns `segments`' answer, each beside its first step's index,
+        built once per chain."""
         if not self.chain.live:
             # One run covering the whole chain is the processor already built.
-            return (self.processor,)
-        segments: list[OCIO.Processor | LiveStep] = []
+            return ((0, self.processor),)
+        segments: list[tuple[int, OCIO.Processor | LiveStep]] = []
         run: list[OCIO.Transform] = []
-        for step in self.chain.steps:
+        for position, step in enumerate(self.chain.steps):
             if isinstance(step, LIVE_STEPS):
                 if run:
-                    segments.append(self._run(run))
+                    segments.append((position - len(run), self._run(run)))
                     run = []
-                segments.append(step)
+                segments.append((position, step))
             else:
                 run.append(step.transform())
         if run:
-            segments.append(self._run(run))
+            segments.append((len(self.chain.steps) - len(run), self._run(run)))
         return tuple(segments)
 
 

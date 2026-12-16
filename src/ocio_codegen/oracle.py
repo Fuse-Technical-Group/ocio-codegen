@@ -24,11 +24,13 @@ import PyOpenColorIO as OCIO
 from ocio_codegen import cuda, emitters, transpiler
 from ocio_codegen.addressing import (
     CDL,
+    CONFIG_PROPERTIES,
     OPTIMIZATION_FLAGS,
     Chain,
     Exposure,
     Grade,
     Resolved,
+    carrier,
 )
 from ocio_codegen.builder import INPUT
 from ocio_codegen.compiler import compile_processor
@@ -42,6 +44,7 @@ __all__ = [
     "OPTIMIZATION_FLAGS",
     "Comparison",
     "checked_settings",
+    "checks",
     "compare",
     "lattice",
     "verify",
@@ -498,11 +501,53 @@ def checked_settings(chain: Chain) -> list[tuple | None]:
         return [None]
     count = max(len(SETTING_CHECKS[type(step)]) for step in chain.live)
     return [None] + [
-        tuple(
-            SETTING_CHECKS[type(step)][k % len(SETTING_CHECKS[type(step)])]
-            for step in chain.live
-        )
+        tuple(_cycled(SETTING_CHECKS[type(step)], k) for step in chain.live)
         for k in range(count)
+    ]
+
+
+def _cycled(values: Sequence, k: int):
+    """Returns the ``k``-th of ``values``, cycling, so a knob with fewer
+    checks than another repeats its own rather than running out."""
+    return values[k % len(values)]
+
+
+def checks(resolved: Resolved, kernel: transpiler.Kernel) -> list[tuple | None]:
+    """Returns the settings a kernel is held at, as `verify_kernel` takes
+    them. The first, ``None``, holds the live steps and the properties where
+    the chain and the config author them. Each after it holds one setting per
+    argument of ``kernel``, moving every live step, as `checked_settings`
+    does, and every property the processor carries dynamic off it at once,
+    as `addressing.ConfigProperty.checks` lists them; a property no op
+    carries dynamic stays at the config's value, ``None``."""
+    steps = checked_settings(resolved.chain)
+    held = {}
+    kinds = dict.fromkeys(a.step for a in kernel.arguments if a.from_config)
+    group = resolved.processor.createGroupTransform() if kinds else ()
+    for kind in kinds:
+        transform = carrier(group, kind)
+        if transform is not None:
+            held[kind] = [
+                value(transform.getStyle()) if callable(value) else value
+                for value in CONFIG_PROPERTIES[kind].checks
+            ]
+    # `checked_settings` lists a live step's setting at its place among the
+    # chain's live steps, which is its argument's among the steps' arguments.
+    slot = {
+        a.position: index
+        for index, a in enumerate(a for a in kernel.arguments if not a.from_config)
+    }
+
+    def setting(argument: transpiler.Argument, k: int) -> Any:
+        if not argument.from_config:
+            return _cycled(steps[1:], k)[slot[argument.position]]
+        if argument.step in held:
+            return _cycled(held[argument.step], k)
+        return None
+
+    count = max(len(steps) - 1, *(len(values) for values in held.values()), 0)
+    return [None] + [
+        tuple(setting(a, k) for a in kernel.arguments) for k in range(count)
     ]
 
 
@@ -511,29 +556,47 @@ def verify_kernel(
     kernel: transpiler.Kernel | None = None,
     *,
     settings: Sequence | None = None,
+    properties: Mapping[str, Any] | None = None,
 ) -> Comparison:
     """Hold a kernel against the oracle at `GPU_TOLERANCE`, on device zero.
 
     The same lattice and the same reference as the graph's verification
     (§spec:verification); only the tolerance differs, for the reason it
     documents. A caller holding the kernel it is about to write hands it
-    over, so what is verified is the artifact. The kernel runs with each live
-    argument at its entry of ``settings``, and the reference is OCIO's
-    processor for the whole chain with each live step at the same setting
-    (§spec:chain); ``None`` holds both at the settings the steps author.
+    over, so what is verified is the artifact.
+
+    ``settings`` holds one setting per argument of ``kernel``, as `checks`
+    gives them: a live step's (§spec:chain), or a property's value, either
+    ``None`` where the chain or the config authors it. ``properties`` sets
+    each property it names by kind, over ``settings``. The reference is
+    OCIO's processor for the whole chain at those settings, and the kernel
+    runs at the same ones, each property argument at the value OCIO's shader
+    for the reference passes. ``None`` and no ``properties`` hold every
+    argument where the chain and the config author it.
     """
-    reference = resolved.processor if settings is None else resolved.reference(settings)
+    kernel = transpiler.transpile(resolved) if kernel is None else kernel
+    if properties:
+        settings = [
+            properties.get(a.step, setting) if a.from_config else setting
+            for a, setting in zip(
+                kernel.arguments,
+                [None] * len(kernel.arguments) if settings is None else settings,
+                strict=True,
+            )
+        ]
+    if settings is None:
+        reference = resolved.processor
+        arguments = None
+    else:
+        reference = resolved.reference(*transpiler.split_settings(kernel, settings))
+        arguments = transpiler.launch_settings(kernel, settings, reference)
     # Per setting, not per chain: a CDL's breakpoints move with its grade
     # (`emitters.cdl_breakpoints`), so the lattice does too.
     samples = lattice(reference)
     cpu = cpu_processor(reference)
     return compare(
         cpu_reference(reference, samples, cpu=cpu),
-        cuda.run_kernel(
-            transpiler.transpile(resolved) if kernel is None else kernel,
-            samples,
-            settings=settings,
-        ),
+        cuda.run_kernel(kernel, samples, settings=arguments),
         samples,
         tolerance=GPU_TOLERANCE,
         band=reference_band(reference, samples, cpu=cpu),

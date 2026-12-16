@@ -189,28 +189,39 @@ def test_compile_verifies_the_kernel_alone(tmp_path, capsys):
 
 
 def test_an_untranspilable_shader_refuses_the_kernel_and_writes_nothing(
-    config_with_a_live_grade, graph, tmp_path, capsys
+    dynamic_config, tmp_path, capsys
 ):
-    """A config's own dynamic property reaches the shader as a uniform, which
-    the transpiler refuses by name — and neither artifact lands, so a caller
-    never holds a graph whose requested twin silently failed."""
+    """A dynamic curve reaches the shader as arrays, which the transpiler
+    refuses by name, and the kernel does not land."""
     kernel = tmp_path / "kernel.cu"
-    argv = ["compile", "--from", "ref", "--to", "graded"]
-    argv += [
-        "--config",
-        config_with_a_live_grade,
-        "--onnx",
-        graph,
-        "--cuda",
-        str(kernel),
-    ]
+    argv = ["compile", "--from", "linear", "--to", "curved"]
+    argv += ["--config", dynamic_config, "--cuda", str(kernel)]
     assert main(argv) == WILL_NOT_EMIT
 
     err = capsys.readouterr().err
-    assert "uniform" in err
+    assert "uniform 'ocio_grading_rgbcurve_knots' (an array" in err
     assert "Traceback" not in err
     assert not kernel.exists()
-    assert not pathlib.Path(graph).exists()
+
+
+def test_compile_verifies_a_configs_dynamic_property(dynamic_config, tmp_path, capsys):
+    """The section's Verify: a config declaring its exposure dynamic compiles
+    to a kernel listing ``EXPOSURE`` at the config's value, and the kernel
+    agrees with OCIO there and at +2 stops (§spec:dynamic-properties)."""
+    needs_a_cuda_device()
+    kernel = tmp_path / "exposed.cu"
+    argv = ["compile", "--from", "linear", "--to", "exposed"]
+    argv += ["--config", dynamic_config, "--cuda", str(kernel), "--verify"]
+    assert main(argv) == OK
+
+    out = capsys.readouterr().out
+    assert "FAILED" not in out
+    assert "kernel verified at the authored settings" in out
+    assert "kernel verified at EXPOSURE=2:" in out
+    assert (
+        "// ocio_codegen.arguments: float ocio_exposure_contrast_exposureVal "
+        "= 0.5 (EXPOSURE)\n"
+    ) in kernel.read_text()
 
 
 def test_a_display_view_carrying_the_aces_output_transform_verifies(graph, capsys):

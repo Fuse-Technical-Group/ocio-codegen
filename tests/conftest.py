@@ -32,6 +32,62 @@ from ocio_codegen.oracle import (
 )
 from ocio_codegen.transpiler import CHANNELS
 
+#: A CTF holding a linear exposure of 0.5 stops whose exposure is dynamic. A
+#: config's YAML declares a property dynamic by omitting it, which holds it at
+#: OCIO's default; a CTF it names declares one at any value.
+EXPOSURE_CTF = """<?xml version="1.0" encoding="UTF-8"?>
+<ProcessList id="exposure" version="2">
+    <ExposureContrast inBitDepth="32f" outBitDepth="32f" style="linear">
+        <ECParams exposure="0.5" contrast="1" pivot="0.18" />
+        <DynamicParameter param="EXPOSURE" />
+    </ExposureContrast>
+</ProcessList>
+"""
+
+#: A CTF holding a dynamic RGB curve, which OCIO passes as arrays.
+CURVE_CTF = """<?xml version="1.0" encoding="UTF-8"?>
+<ProcessList id="curve" version="2">
+    <GradingRGBCurve inBitDepth="32f" outBitDepth="32f" style="log">
+        <Red>
+            <ControlPoints>0 0 0.5 0.6 1 1</ControlPoints>
+        </Red>
+        <DynamicParameter param="RGB_CURVE" />
+    </GradingRGBCurve>
+</ProcessList>
+"""
+
+#: A config whose ``exposed`` space carries the CTF's dynamic exposure,
+#: ``neutral`` one declared in YAML, and ``curved`` the dynamic curve.
+DYNAMIC_CONFIG = """ocio_profile_version: 2
+search_path: .
+roles: {default: linear, reference: linear}
+displays: {sRGB: [!<View> {name: Raw, colorspace: linear}]}
+colorspaces:
+  - !<ColorSpace> {name: linear}
+  - !<ColorSpace>
+    name: exposed
+    from_scene_reference: !<FileTransform> {src: exposure.ctf}
+  - !<ColorSpace>
+    name: neutral
+    from_scene_reference:
+      !<ExposureContrastTransform> {style: linear, contrast: 1, gamma: 1}
+  - !<ColorSpace>
+    name: curved
+    from_scene_reference: !<FileTransform> {src: curve.ctf}
+"""
+
+
+@pytest.fixture(scope="session")
+def dynamic_config(tmp_path_factory):
+    """Writes a config declaring two exposures and an RGB curve dynamic, and
+    the CTFs it names, and returns its path."""
+    root = tmp_path_factory.mktemp("dynamic")
+    (root / "exposure.ctf").write_text(EXPOSURE_CTF)
+    (root / "curve.ctf").write_text(CURVE_CTF)
+    path = root / "config.ocio"
+    path.write_text(DYNAMIC_CONFIG)
+    return str(path)
+
 
 @pytest.fixture(scope="session")
 def config_uri() -> str:

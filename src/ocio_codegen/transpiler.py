@@ -9,8 +9,10 @@ with NVRTC and launches on the stream its tensors already live on.
 
 The rewrite is textual and covers the dialect OCIO emits for closed-form
 transforms and for tables published as 1D or 2D textures, sampled with GL's
-arithmetic. What falls outside — dynamic properties, which arrive as
-uniforms, and 3D textures — is refused by name before anything is emitted
+arithmetic. A property the config declares dynamic arrives as a uniform, which
+the segment's function takes as a parameter and the entry points as a launch
+argument (§spec:dynamic-properties). What falls outside — a uniform holding an
+array, and 3D textures — is refused by name before anything is emitted
 (§spec:op-coverage).
 
 Transpiling works on the text and tables OCIO hands over, as plain values. It
@@ -30,6 +32,7 @@ import PyOpenColorIO as OCIO
 
 from ocio_codegen import __version__
 from ocio_codegen.addressing import (
+    CONFIG_PROPERTIES,
     GRADE_STYLES,
     IDENTITY_GRADE,
     LIVE_STEPS,
@@ -47,6 +50,8 @@ __all__ = [
     "UnsupportedOpError",
     "UnsupportedShaderError",
     "argument_values",
+    "launch_settings",
+    "split_settings",
     "transpile",
 ]
 
@@ -285,6 +290,11 @@ def _vector_code() -> str:
             )
         dot = " + ".join(f"a.{f} * b.{f}" for f in fields)
         anything = " || ".join(f"a.{f} != 0.f" for f in fields)
+        # GLSL's == on vectors holds where every component does.
+        equal = " && ".join(f"a.{f} == b.{f}" for f in fields)
+        pair = f"({vector} a, {vector} b)"
+        lines.append(f"__device__ bool operator=={pair} {{ return {equal}; }}")
+        lines.append(f"__device__ bool operator!={pair} {{ return !(a == b); }}")
         lines.append(
             f"__device__ float dot({vector} a, {vector} b) {{ return {dot}; }}"
         )
@@ -407,11 +417,15 @@ class Argument:
     """One live argument an entry point takes after the pixel count, by value
     (§spec:dynamic-properties).
 
-    ``step`` names the kind of live step it drives and ``position`` that
-    step's index in `Kernel.steps`. ``type`` is its C++ type in the source,
-    and ``default`` the setting the step authors, laid out as the argument
-    is. ``style`` is the step's style, which decides its arithmetic: a CDL's
-    in `GRADE_STYLES` clamps or does not.
+    ``step`` names what it drives: the kind of a live step, or the
+    `addressing.CONFIG_PROPERTIES` kind of a property the config declares
+    dynamic, such as ``EXPOSURE``. ``position`` is the index in `Kernel.steps`
+    of that step, or of the first step of the segment whose shader takes the
+    property. ``type`` is its C++ type in the source, and ``default`` the
+    setting the step authors or the config's value, laid out as the argument
+    is, a flag as 0 or 1. ``style`` is a step's style, which decides its
+    arithmetic: a CDL's in `GRADE_STYLES` clamps or does not. A property has
+    none, so its style is empty.
     """
 
     step: str
@@ -421,10 +435,24 @@ class Argument:
     style: str
     position: int
 
+    @property
+    def from_config(self) -> bool:
+        """Returns whether the argument is a property the config declares
+        dynamic, rather than a live step's."""
+        return self.step in CONFIG_PROPERTIES
+
+    @property
+    def dtype(self) -> type:
+        """Returns the type a launch packs each of the argument's values as:
+        a flag's one byte, and float32 for every other."""
+        layout = _ARGUMENT_TYPES.get(self.type)
+        return np.float32 if layout is None else layout.dtype
+
     def __str__(self) -> str:
         """Returns the argument as a header line lists it."""
         default = " ".join(f"{value:g}" for value in self.default)
-        return f"{self.type} {self.name} = {default} ({self.step} {self.style})"
+        source = " ".join(part for part in (self.step, self.style) if part)
+        return f"{self.type} {self.name} = {default} ({source})"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -483,28 +511,44 @@ class Kernel:
 
     def values(self, settings: Sequence[Any] | None = None) -> list[tuple[float, ...]]:
         """Returns each live argument's value, in launch order: its entry of
-        ``settings`` laid out as the argument is, or its default when
-        ``settings`` is ``None``. Raises ``ValueError`` when ``settings``
-        holds a different count."""
+        ``settings`` laid out as the argument is, or its default where the
+        entry, or ``settings`` itself, is ``None``, as `oracle.checks` leaves a
+        setting it holds at the authored value. Raises ``ValueError`` when
+        ``settings`` holds a different count."""
         if settings is None:
             return [argument.default for argument in self.arguments]
+        self._require_one_per_argument(settings)
+        return [
+            argument.default if setting is None else argument_values(argument, setting)
+            for argument, setting in zip(self.arguments, settings, strict=True)
+        ]
+
+    def _require_one_per_argument(self, settings: Sequence[Any]) -> None:
+        """Raises ``ValueError`` when ``settings`` holds other than one
+        setting per argument."""
         if len(settings) != len(self.arguments):
             names = ", ".join(argument.name for argument in self.arguments) or "none"
             raise ValueError(
                 f"this kernel takes {len(self.arguments)} live settings, one per "
                 f"argument ({names}), given {len(settings)}"
             )
-        return [
-            argument_values(argument, setting)
-            for argument, setting in zip(self.arguments, settings, strict=True)
-        ]
 
 
 def _entry_name(precision: str, arguments: tuple[Argument, ...]) -> str:
-    """Returns ``apply``, a tag per live argument, then ``precision``. Each
-    live argument changes the name, so a consumer launching an entry with an
-    argument missing fails to find it."""
-    return "_".join(["apply", *(_STEPS[a.step].tag for a in arguments), precision])
+    """Returns ``apply``, a tag per live step and per property, then
+    ``precision``. Each changes the name, so a consumer launching an entry
+    with its arguments missing fails to find it. A property passes several
+    uniforms, and tags the name once."""
+    sources = {(a.step, a.position): a for a in arguments}
+    return "_".join(["apply", *(_tag(a) for a in sources.values()), precision])
+
+
+def _tag(argument: Argument) -> str:
+    """Returns the tag ``argument``'s live step kind, or its property's, adds
+    to an entry point's name."""
+    if argument.from_config:
+        return CONFIG_PROPERTIES[argument.step].tag
+    return _STEPS[argument.step].tag
 
 
 def _grade_values(grade: Grade) -> tuple[float, ...]:
@@ -592,8 +636,165 @@ _STEPS = {
 
 def argument_values(argument: Argument, value: Any) -> tuple[float, ...]:
     """Returns the setting ``value`` laid out as ``argument`` is: stops for an
-    exposure, a `Grade` for a CDL."""
-    return _STEPS[argument.step].values(value)
+    exposure, a `Grade` for a CDL, and for a property a number, three numbers
+    or a flag as its type is. Raises ``ValueError`` when a property's setting
+    holds a different count."""
+    if not argument.from_config:
+        return _STEPS[argument.step].values(value)
+    values = tuple(float(v) for v in np.ravel(np.asarray(value, dtype=np.float64)))
+    width = _ARGUMENT_TYPES[argument.type].width
+    if len(values) != width:
+        raise ValueError(
+            f"{argument.name} takes {width} value{'s' if width > 1 else ''}, "
+            f"given {len(values)}"
+        )
+    return (
+        tuple(float(v != 0.0) for v in values) if argument.dtype == np.bool_ else values
+    )
+
+
+def _float32(value: float) -> float:
+    """Returns ``value`` as the float32 a uniform carries. OCIO passes an
+    unbounded clamp as the largest double, which float32 holds as infinity,
+    as OCIO's own GPU path does."""
+    with np.errstate(over="ignore"):
+        return float(np.float32(value))
+
+
+@dataclasses.dataclass(frozen=True)
+class _UniformType:
+    """How one type of uniform reaches the kernel as an argument: its C++
+    type, how many values it holds, the type a launch packs each value as,
+    and how OCIO's value is laid out as the argument is."""
+
+    type: str
+    width: int
+    dtype: type
+    read: Callable[[Any], tuple[float, ...]]
+
+
+#: The uniform types the kernel takes as arguments, by OCIO's uniform type. A
+#: flag is 0 or 1 laid out, and one byte packed, as a C++ ``bool`` is.
+_UNIFORM_TYPES = {
+    OCIO.UNIFORM_DOUBLE: _UniformType(
+        "float", 1, np.float32, lambda u: (_float32(u.getDouble()),)
+    ),
+    OCIO.UNIFORM_FLOAT3: _UniformType(
+        "vec3", 3, np.float32, lambda u: tuple(map(_float32, u.getFloat3()))
+    ),
+    OCIO.UNIFORM_BOOL: _UniformType(
+        "bool", 1, np.bool_, lambda u: (float(u.getBool()),)
+    ),
+}
+
+#: `_UNIFORM_TYPES` by C++ type, as an `Argument` names it.
+_ARGUMENT_TYPES = {uniform.type: uniform for uniform in _UNIFORM_TYPES.values()}
+
+#: A uniform's declaration of a type in `_UNIFORM_TYPES`, which becomes a
+#: parameter of the segment's function.
+_UNIFORM_VALUE = re.compile(rf"^uniform (?:{'|'.join(_ARGUMENT_TYPES)}) \w+;\n", re.M)
+
+
+def _property_of(name: str) -> tuple[str, str] | None:
+    """Returns the kind of property a uniform named ``name`` belongs to and
+    the name without its resource prefix, or ``None`` for a uniform no kind
+    in `addressing.CONFIG_PROPERTIES` claims."""
+    for kind in CONFIG_PROPERTIES:
+        suffix = _suffix(name, kind)
+        if suffix is not None:
+            return kind, suffix
+    return None
+
+
+def _suffix(name: str, kind: str) -> str | None:
+    """Returns a uniform named ``name`` without its resource prefix where it
+    belongs to the property ``kind``, or ``None`` where it does not. The
+    suffix is what names one uniform alike in shaders extracted with
+    different prefixes."""
+    start = name.find(f"_{CONFIG_PROPERTIES[kind].uniform}")
+    return None if start < 0 else name[start + 1 :]
+
+
+def _property_arguments(desc, position: int) -> list[Argument]:
+    """Returns the arguments a segment's shader takes for its uniforms, at
+    the config's value, each belonging to the chain step at ``position``."""
+    arguments = []
+    for name, uniform in desc.getUniforms():
+        kind, _ = _property_of(name)
+        layout = _UNIFORM_TYPES[uniform.type]
+        arguments.append(
+            Argument(kind, name, layout.type, layout.read(uniform), "", position)
+        )
+    return arguments
+
+
+def split_settings(
+    kernel: Kernel, settings: Sequence[Any]
+) -> tuple[list[Any], dict[str, Any]]:
+    """Returns ``settings``, one per argument of ``kernel``, as OCIO's
+    processor takes them: each live step's, in chain order, and each
+    property's by kind. ``None`` holds a live step at the setting it authors,
+    and leaves a property out, at the config's value. Raises ``ValueError``
+    when ``settings`` holds a different count."""
+    kernel._require_one_per_argument(settings)
+    steps = []
+    properties = {}
+    for argument, setting in zip(kernel.arguments, settings, strict=True):
+        if not argument.from_config:
+            steps.append(setting)
+        elif setting is not None:
+            properties[argument.step] = setting
+    return steps, properties
+
+
+def launch_settings(
+    kernel: Kernel, settings: Sequence[Any], processor: OCIO.Processor
+) -> list[Any]:
+    """Returns ``settings``, one per argument of ``kernel``, as a launch takes
+    them: ``None`` at the live step's authored setting or the config's value,
+    and a grading property's at its value in ``processor``, read off the
+    uniform OCIO's shader for it carries. So a kernel launched with them runs
+    as ``processor`` does where a property is set off the config's value."""
+
+    def read_back(argument: Argument) -> bool:
+        return argument.from_config and CONFIG_PROPERTIES[argument.step].read_back
+
+    held = {}
+    # Extracting a shader costs a GPU processor, which only a grading
+    # property's setting needs: any other is the number its uniform carries.
+    if any(map(read_back, kernel.arguments)):
+        desc = OCIO.GpuShaderDesc.CreateShaderDesc(language=LANGUAGE)
+        processor.getOptimizedGPUProcessor(OPTIMIZATION_FLAGS).extractGpuShaderInfo(
+            desc
+        )
+        for name, uniform in desc.getUniforms():
+            claimed = _property_of(name)
+            if claimed is not None and uniform.type in _UNIFORM_TYPES:
+                held[claimed[1]] = _UNIFORM_TYPES[uniform.type].read(uniform)
+
+    if missing := [
+        a.name
+        for a in kernel.arguments
+        if read_back(a) and _suffix(a.name, a.step) not in held
+    ]:
+        raise UnsupportedShaderError(
+            "the reference's shader carries no uniform for "
+            f"{', '.join(missing)}, so its setting cannot be read back"
+        )
+
+    def launched(argument: Argument, setting: Any) -> Any:
+        if read_back(argument):
+            return held[_suffix(argument.name, argument.step)]
+        if setting is not None:
+            return setting
+        if argument.from_config:
+            return argument.default
+        return kernel.steps[argument.position].setting
+
+    return [
+        launched(a, setting)
+        for a, setting in zip(kernel.arguments, settings, strict=True)
+    ]
 
 
 def _functions(call: str, arguments: tuple[Argument, ...]) -> str:
@@ -678,6 +879,10 @@ def transpile(resolved: Resolved) -> Kernel:
     (§spec:graded-render, §spec:exposed-render). The device function calls
     them in the chain's order.
 
+    A property the config declares dynamic is a uniform in its segment's
+    shader, which the segment's function takes as a parameter and the kernel
+    as an argument at the config's value (§spec:dynamic-properties).
+
     Raises `UnsupportedShaderError` naming every uniform and texture the
     transpiler has no path for, across every segment, before anything is
     emitted.
@@ -696,14 +901,30 @@ def transpile(resolved: Resolved) -> Kernel:
         descs.append(desc)
     _refuse_unsupported(descs)
 
-    arguments = _arguments(resolved.chain.steps)
+    steps = resolved.chain.steps
+    # Each segment's properties belong to the first step of its run.
+    starts = [
+        start
+        for start, segment in zip(resolved.segment_starts(), segments, strict=True)
+        if isinstance(segment, OCIO.Processor)
+    ]
+    properties = [_property_arguments(d, i) for d, i in zip(descs, starts, strict=True)]
+    step_arguments = _arguments(steps)
+    arguments = tuple(
+        sorted(
+            [*step_arguments, *(a for each in properties for a in each)],
+            key=lambda a: a.position,
+        )
+    )
     # The live segments come in chain order, as the arguments do.
-    shaders = iter(descs)
-    live_arguments = iter(arguments)
+    shaders = iter(zip(descs, properties, strict=True))
+    live_arguments = iter(step_arguments)
     pixel = "p"
     for segment in segments:
         if isinstance(segment, OCIO.Processor):
-            pixel = f"{next(shaders).getFunctionName()}({pixel})"
+            desc, taken = next(shaders)
+            passed = "".join(f", {a.name}" for a in taken)
+            pixel = f"{desc.getFunctionName()}({pixel}{passed})"
             continue
         argument = next(live_arguments)
         pixel = (
@@ -725,7 +946,10 @@ def transpile(resolved: Resolved) -> Kernel:
             _header(resolved, arguments),
             _PRELUDE,
             *("".join(_table(texture) for texture in d.getTextures()) for d in descs),
-            *(_transpile(d.getShaderText()) for d in descs),
+            *(
+                _transpile(_bind_uniforms(d, t))
+                for d, t in zip(descs, properties, strict=True)
+            ),
             *support,
             _functions(pixel, arguments),
         ]
@@ -743,6 +967,27 @@ def transpile(resolved: Resolved) -> Kernel:
     )
 
 
+def _bind_uniforms(desc, arguments: list[Argument]) -> str:
+    """Returns the segment's shader with its uniforms as parameters of its
+    function, so each is a launch argument passed down by value rather than
+    file-scope state a launch would have to upload. `_refuse_unsupported`
+    has refused a shader with uniforms whose function `_signature` does not
+    declare."""
+    text = desc.getShaderText()
+    if not arguments:
+        return text
+    declared = "".join(f", {a.type} {a.name}" for a in arguments)
+    signature = _signature(desc)
+    text = text.replace(signature, signature.replace(")", f"{declared})"))
+    return _UNIFORM_VALUE.sub("", text)
+
+
+def _signature(desc) -> str:
+    """Returns the declaration of the segment's function as OCIO's shader
+    spells it, which `_bind_uniforms` extends with the uniforms' parameters."""
+    return f"vec4 {desc.getFunctionName()}(vec4 inPixel)"
+
+
 def _refuse_unsupported(descs) -> None:
     """Name everything the transpiler has no path for, across every
     segment's shader, then refuse once.
@@ -751,9 +996,33 @@ def _refuse_unsupported(descs) -> None:
     (§spec:op-coverage).
     """
     blocked: list[str] = []
+    segments: dict[str, int] = {}
     for desc in descs:
-        for name, _ in desc.getUniforms():
-            blocked.append(f"uniform {name!r} (a dynamic property the graph takes)")
+        uniforms = list(desc.getUniforms())
+        # Helpers precede the function and take no parameters for uniforms.
+        helpers, found, _ = desc.getShaderText().partition(_signature(desc))
+        if uniforms and not found:
+            blocked.append(
+                f"function {desc.getFunctionName()!r} (not declared as "
+                f"{_signature(desc)!r}, so its uniforms have no parameters to "
+                "become)"
+            )
+        helpers = _UNIFORM_VALUE.sub("", helpers) if found else ""
+        kinds = set()
+        for name, uniform in uniforms:
+            claimed = _property_of(name)
+            if uniform.type not in _UNIFORM_TYPES:
+                blocked.append(f"uniform {name!r} (an array, which a curve passes)")
+            elif claimed is None:
+                blocked.append(
+                    f"uniform {name!r} (no dynamic property this compiler takes)"
+                )
+            elif re.search(rf"\b{name}\b", helpers):
+                blocked.append(f"uniform {name!r} (read outside the shader's function)")
+            else:
+                kinds.add(claimed[0])
+        for kind in kinds:
+            segments[kind] = segments.get(kind, 0) + 1
         for texture in desc.getTextures():
             if texture.interpolation not in _SAMPLED:
                 blocked.append(
@@ -761,6 +1030,11 @@ def _refuse_unsupported(descs) -> None:
                 )
         for texture in desc.get3DTextures():
             blocked.append(f"texture {texture.textureName!r} (three-dimensional)")
+    # OCIO drives one property of each kind per processor, so the whole
+    # chain's reference could hold only one of the segments' arguments.
+    for kind, count in segments.items():
+        if count > 1:
+            blocked.append(f"dynamic property {kind} (in {count} segments)")
     if blocked:
         raise UnsupportedShaderError(
             f"{', '.join(blocked)} {'is' if len(blocked) == 1 else 'are'} not "
@@ -868,12 +1142,22 @@ def _transpile(glsl: str) -> str:
     out = _CONST_ARRAY.sub(r"__device__ const float \1[\2] = {\3};", out)
     out = re.sub(r"texture\((\w+)Sampler,\s*", r"\1_texel(", out)
     out = _FUNCTION.sub(r"__device__ \1", out)
+    # A compound write to a swizzle reads it first, so it becomes a write of
+    # the read before the plain writes below are rewritten.
+    out = re.sub(
+        r"^(\s*)([A-Za-z_]\w*)\.rgb\s*([-+*/])=\s*(.*);",
+        r"\1\2.set_rgb(\2.rgb \3 (\4));",
+        out,
+        flags=re.M,
+    )
     out = re.sub(
         r"^(\s*)([A-Za-z_]\w*)\.rgb\s*=\s*(.*);",
         r"\1\2.set_rgb(\3);",
         out,
         flags=re.M,
     )
+    # A component of the swizzle is the vector's own component.
+    out = re.sub(r"\.rgb\.([rgb])\b", r".\1", out)
     out = re.sub(r"\.rgb\b", ".rgb()", out)
     out = re.sub(r"\.rg\b", ".rg()", out)
     return _UNSUFFIXED_FLOAT.sub(r"\1f", out)

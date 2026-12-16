@@ -238,12 +238,16 @@ class TestSource:
 
 
 class TestRefusal:
-    def test_dynamic_property_refused(self, built):
-        """A dynamic property is a uniform, and the kernel bakes everything;
-        the refusal names the mechanism rather than emitting a stale value."""
-        transform = OCIO.ExposureContrastTransform()
-        transform.makeExposureDynamic()
-        with pytest.raises(transpiler.UnsupportedShaderError, match="uniform"):
+    def test_array_uniform_refused(self, built):
+        """A dynamic curve passes its control points as array uniforms, which
+        no by-value argument carries; the refusal names each array
+        (§spec:dynamic-properties)."""
+        transform = OCIO.GradingRGBCurveTransform(OCIO.GRADING_LOG)
+        transform.makeDynamic()
+        with pytest.raises(
+            transpiler.UnsupportedShaderError,
+            match="'ocio_grading_rgbcurve_knots' \\(an array",
+        ):
             transpiler.transpile(built(transform))
 
     def test_three_dimensional_texture_refused(self, built):

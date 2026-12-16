@@ -58,9 +58,9 @@ and adds planar RGB entry points. The `.cu` file is self-contained: NVRTC
 compiles it with `--use_fast_math` and no include paths.
 
 Kernel coverage is therefore OCIO's shader coverage, less what the
-transpiler refuses by name: a dynamic property, which OCIO's shader takes as
-a uniform, and a 3D table. The pinned config holds neither, so every one of
-its 159 transforms produces a kernel that compiles and verifies.
+transpiler refuses by name: a curve OCIO's shader takes as an array uniform,
+and a 3D table. The pinned config holds neither, so every one of its 159
+transforms produces a kernel that compiles and verifies.
 
 ### Graph
 
@@ -146,8 +146,8 @@ G, then all of B. Launch one thread per pixel, on any block size; a thread
 past `n` returns at once.
 
 A transform the compiler cannot carry is refused and exits non-zero. The
-kernel refuses a shader it cannot transpile, such as one carrying a 3D LUT,
-naming each blocking uniform or table. The graph refuses an op it does not
+kernel refuses a shader it cannot transpile, such as one carrying a 3D LUT
+or a dynamic curve, naming each blocking uniform or table. The graph refuses an op it does not
 emit, naming the op, the transform and its endpoints:
 
 ```text
@@ -271,8 +271,24 @@ taking `Grade g, float stops` after `n`; a chain with no live step publishes
 name, such as `stops2`. The record's `arguments` list each one with the
 step it drives, its type and its default.
 
-The kernel refuses a dynamic property that a config declares, because OCIO's
-shader takes it as a uniform. The graph carries those.
+A property the config declares dynamic is live in the kernel too. OCIO's
+shader takes it as a uniform, and the kernel takes each scalar,
+three-component or flag uniform as an argument of the matching type
+(`float`, `vec3` or `bool`), defaulting to the config's value. Its argument
+sits at the place of the conversion or view that carries it, and the record
+lists it with the property it belongs to, such as `EXPOSURE`,
+`GRADING_PRIMARY` or `GRADING_TONE`. Each property adds a tag to the entry
+point's name: `exposure`, `contrast`, `gamma`, `primary` or `tone`.
+
+```text
+// ocio_codegen.entry.f32: apply_exposure_f32
+// ocio_codegen.arguments: float ocio_exposure_contrast_exposureVal = 0.5 (EXPOSURE)
+```
+
+OCIO drives one property of each kind per processor, so a chain whose
+segments each carry the same kind is refused, naming it. `compile --verify`
+holds the kernel against OCIO's processor at the config's value and with
+each property set off it, at the same setting on both sides.
 
 ### Graph inputs
 
@@ -328,9 +344,11 @@ from_scene_reference: !<ExposureContrastTransform> {style: linear, contrast: 1, 
 A CDL has no such declaration — OCIO defines no dynamic property for one —
 so a neutral CDL meant to be driven has to be authored off its identity.
 
-The four `GRADING_*` families are compiled into neither artifact, because
-their parameters are control points rather than values. Each refuses by
-name until a consumer needs curve-based grading rather than CDL.
+The graph emits none of the four `GRADING_*` families. The kernel takes a
+config's dynamic `GradingPrimary` and `GradingTone` as arguments, and
+refuses the two curve families, `GradingRGBCurve` and `GradingHueCurve`,
+because OCIO passes their control points as arrays. Each refusal names the
+array until a consumer needs curve-based grading.
 
 ## Choosing an artifact
 
@@ -471,11 +489,10 @@ Coverage is complete for the pinned config: every one of its 159
 transforms compiles to a kernel and to a graph, and each verifies against
 OCIO's CPU processor, including the ACES 2.0 display renderings. The kernel
 compiles a chain of conversions, views, and live exposure and ASC CDL steps,
-held against OCIO across each knob's range rather than at its default. The
-graph takes a config's own dynamic properties, swept against the oracle the
-same way. The curve-shaped
-`GRADING_*` families are deferred until a consumer needs one, and refuse by
-name meanwhile. Packaging is what is left in [ROADMAP.md](ROADMAP.md).
+held against OCIO across each knob's range rather than at its default. Both
+artifacts take a config's own dynamic properties, held against the oracle
+the same way. The curve-shaped `GRADING_*` families are deferred until a
+consumer needs one, and refuse by name meanwhile. Packaging is what is left in [ROADMAP.md](ROADMAP.md).
 
 ## License
 
