@@ -194,12 +194,13 @@ def launch(
     d_in,
     d_out,
     count: int,
-    values: Sequence[tuple[float, ...]] = (),
-    arguments: Sequence[Argument] = (),
+    values: Sequence[tuple[float, ...]],
+    arguments: Sequence[Argument],
 ) -> None:
     """Launches ``kernel`` over ``count`` planar pixels on the default stream,
     one thread per pixel, with ``values`` as the by-value arguments its entry
-    point takes, described by ``arguments``, in `Kernel.arguments` order."""
+    point takes, described by ``arguments``, in `Kernel.arguments` order.
+    Raises ``ValueError`` when the two hold different counts."""
     from cuda.bindings import driver as cu
 
     packed = [
