@@ -133,11 +133,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     measure = subcommands.add_parser(
         "bench",
-        help="time both artifacts on a GPU",
+        help="time each transform's kernel on a GPU",
         description=(
-            "Time the ONNX graph and the CUDA kernel on the GPU, for every "
-            "transform in a config or for one request, and report which costs "
-            "less. Needs a CUDA device and the bench extra."
+            "Time the CUDA kernel on the GPU, for every transform in a config "
+            "or for one request. Needs a CUDA device."
         ),
     )
     _add_config(measure)
@@ -559,31 +558,26 @@ def _census(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
 
 
 def _bench(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
-    """Time both artifacts of one request, or of every transform in a config
-    (§spec:artifact-cost). A machine that cannot run either artifact on its
-    GPU is a failure with the reason, not a partial report."""
+    """Time the kernel of one request, or of every transform in a config
+    (§spec:artifact-cost). A machine that cannot run a kernel on its GPU is a
+    failure with the reason, not a partial report."""
     try:
-        from ocio_codegen import bench, cuda, gpu_runtime
+        from ocio_codegen import bench, cuda
 
         if args.dst is not None or args.display is not None or args.chain:
             requests = [_resolve(parser, args)]
         else:
             requests = _every_transform(args.config)
         width, height = args.size or bench.DEFAULT_SIZE
-        image = bench.frame(width, height)
-        # The bench times what a consumer's session runs, and ONNX Runtime
-        # places a node the provider has no kernel for on the CPU by default.
-        runtime = gpu_runtime.GpuRuntime(cpu_fallback=True)
-        graph = bench.GraphTimer(image, runtime)
-        kernel = bench.KernelTimer(image)
+        kernel = bench.KernelTimer(bench.frame(width, height))
         costs = []
         for resolved in requests:
-            costs.append(bench.measure(resolved, graph, kernel))
+            costs.append(bench.measure(resolved, kernel))
             print(f"timed {resolved.endpoints}", file=sys.stderr)
         machine = bench.Machine(
             device=cuda.device_name(),
-            provider=graph.provider or "none",
-            onnxruntime=graph.version,
+            driver=cuda.driver_version(),
+            nvrtc=cuda.nvrtc_version(),
             ocio=OCIO.__version__,
             config=args.config,
             width=width,

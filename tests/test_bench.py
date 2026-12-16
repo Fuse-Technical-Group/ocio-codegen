@@ -1,24 +1,25 @@
 """Artifact cost (§spec:artifact-cost).
 
-The arithmetic of a report — the median, the winner, the refusal rows, the
-provider check — runs on plain values, so it is held here in CPU-only CI. The
-measurement itself needs a GPU execution provider and a CUDA device, and
-skips where either is absent.
+The arithmetic of a report — the median, the refusal rows, the facts that
+move the numbers — runs on plain values, so it is held here in CPU-only CI.
+The measurement itself needs a CUDA device, and skips where none is present.
 """
 
 import itertools
 
+import PyOpenColorIO as OCIO
 import pytest
 
-from ocio_codegen import bench, gpu_runtime
+from ocio_codegen import bench
+from ocio_codegen.addressing import resolve_colorspaces
 from ocio_codegen.cli import OK, USAGE, main
 
 ACES_VIEW = ("sRGB - Display", "ACES 2.0 - SDR 100 nits (Rec.709)")
 
 MACHINE = bench.Machine(
     device="A test device",
-    provider="CUDAExecutionProvider",
-    onnxruntime="1.0.0",
+    driver="13.1",
+    nvrtc="13.2",
     ocio="2.5.0",
     config="ocio://a-config",
     width=64,
@@ -28,8 +29,8 @@ MACHINE = bench.Machine(
 
 class TestMedian:
     def test_runs_warmup_then_times_each_repeat(self):
-        """Warm-up runs are not timed, so a first run's engine build or
-        module load stays out of the figure."""
+        """Warm-up runs are not timed, so a first run's module load stays out
+        of the figure."""
         calls = []
         ticks = itertools.count(step=0.5)
         median = bench.median_ms(
@@ -47,32 +48,40 @@ class TestMedian:
         assert median == pytest.approx(1.0)
 
 
-class TestCost:
-    def test_the_cheaper_artifact_wins(self):
-        assert bench.Cost("t", graph_ms=2.0, kernel_ms=0.5).faster == "kernel"
-        assert bench.Cost("t", graph_ms=0.5, kernel_ms=2.0).faster == "graph"
+class TestMeasure:
+    def test_a_kernel_is_timed(self, config, config_uri):
+        resolved = resolve_colorspaces(config, "ACEScg", "ACES2065-1", uri=config_uri)
+        cost = bench.measure(resolved, lambda kernel: 0.25)
+        assert cost == bench.Cost(resolved.endpoints, kernel_ms=0.25)
 
-    def test_one_artifact_has_no_winner(self):
-        cost = bench.Cost("t", graph_ms=2.0, kernel_refusal="uniform 'x'")
-        assert cost.faster is None
+    def test_a_refused_kernel_is_a_cost_carrying_the_refusal(self, built):
+        curve = OCIO.GradingRGBCurveTransform(OCIO.GRADING_LOG)
+        curve.makeDynamic()
+        cost = bench.measure(built(curve), lambda kernel: pytest.fail("timed"))
+        assert cost.kernel_ms is None
+        assert "uniform" in cost.refusal
 
 
 class TestRender:
     def test_names_what_moves_the_numbers(self):
         report = bench.render(MACHINE, [])
-        for fact in ("A test device", "CUDAExecutionProvider", "1.0.0", "2.5.0"):
+        for fact in ("A test device", "13.1", "13.2", "2.5.0", "ocio://a-config"):
             assert fact in report
         assert "64x32" in report
 
-    def test_a_row_per_transform_with_the_ratio(self):
-        report = bench.render(MACHINE, [bench.Cost("a -> b", 2.0, 0.5)])
+    def test_names_no_graph_executor(self):
+        report = bench.render(MACHINE, [])
+        assert "ONNX" not in report
+        assert "Graph" not in report
+
+    def test_a_row_per_transform_with_the_kernels_time(self):
+        report = bench.render(MACHINE, [bench.Cost("a -> b", kernel_ms=0.5)])
         (row,) = [line for line in report.splitlines() if "a -> b" in line]
-        assert "2.000" in row
-        assert "0.500" in row
-        assert "kernel 4.0x" in row
+        cells = [cell.strip() for cell in row.strip("|").split("|")]
+        assert cells == ["a -> b", "0.500"]
 
     def test_a_refusal_is_a_row_with_its_reason(self):
-        cost = bench.Cost("a -> b", graph_ms=1.0, kernel_refusal="uniform 'x'")
+        cost = bench.Cost("a -> b", refusal="uniform 'x'")
         report = bench.render(MACHINE, [cost])
         (row,) = [line for line in report.splitlines() if "| a -> b |" in line]
         assert "refused" in row
@@ -87,30 +96,28 @@ def test_a_malformed_size_is_a_usage_error(size, capsys):
     assert "--size" in capsys.readouterr().err
 
 
-@pytest.fixture(scope="module")
-def gpu():
-    """Skip without a GPU execution provider or a CUDA device: the bench
-    measures, and there is nothing to measure on. Either runtime counts: the
-    TensorRT-RTX plugin, or onnxruntime-gpu's CUDA provider."""
-    ort = pytest.importorskip("onnxruntime")
-    # The plugin's leftovers after an uninstall still import, as an empty
-    # namespace package, so finding the module is not finding the plugin.
-    plugin = gpu_runtime.rtx_plugin()
-    if plugin is None and "CUDAExecutionProvider" not in ort.get_available_providers():
-        pytest.skip("no GPU execution provider for onnxruntime here")
-    pytest.importorskip("cuda.bindings")
+def test_the_help_names_the_kernel_alone(capsys):
+    with pytest.raises(SystemExit):
+        main(["bench", "--help"])
+    help_text = capsys.readouterr().out
+    assert "kernel" in help_text
+    assert "graph" not in help_text.lower()
+
+
+@pytest.mark.usefixtures("cuda_runtime")
+def test_the_versions_are_read_off_the_driver_and_nvrtc():
     from ocio_codegen import cuda
 
-    try:
-        cuda.device_arch()
-    except Exception as exc:  # any miss means "no GPU here", not a failure
-        pytest.skip(f"no usable CUDA runtime: {exc}")
+    for version in (cuda.driver_version(), cuda.nvrtc_version()):
+        major, _, minor = version.partition(".")
+        assert major.isdigit()
+        assert minor.isdigit()
 
 
-@pytest.mark.usefixtures("gpu")
-def test_bench_times_both_artifacts_of_one_request(tmp_path, capsys):
-    """One request, end to end: both artifacts timed on the device, the
-    report printed and written."""
+@pytest.mark.usefixtures("cuda_runtime")
+def test_bench_times_the_kernel_of_one_request(tmp_path, capsys):
+    """One request, end to end: the kernel timed on the device, the report
+    printed and written."""
     report = tmp_path / "cost.md"
     argv = ["bench", "--display", ACES_VIEW[0], "--view", ACES_VIEW[1]]
     assert main([*argv, "--size", "256x128", "--output", str(report)]) == OK
@@ -118,7 +125,6 @@ def test_bench_times_both_artifacts_of_one_request(tmp_path, capsys):
     written = report.read_text()
     assert written in capsys.readouterr().out
     (row,) = [line for line in written.splitlines() if ACES_VIEW[1] in line]
-    assert "refused" not in row
     cells = [cell.strip() for cell in row.strip("|").split("|")]
+    assert len(cells) == 2
     assert float(cells[1]) > 0
-    assert float(cells[2]) > 0

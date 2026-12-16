@@ -24,8 +24,10 @@ __all__ = [
     "device_arch",
     "device_name",
     "device_planes",
+    "driver_version",
     "launch",
     "loaded",
+    "nvrtc_version",
     "run_kernel",
     "synchronize",
 ]
@@ -61,6 +63,25 @@ def device_name() -> str:
     _check(cu.cuInit(0))
     name = _check(cu.cuDeviceGetName(64, _check(cu.cuDeviceGet(0))))
     return name.split(b"\0", 1)[0].decode()
+
+
+def driver_version() -> str:
+    """Returns the CUDA version the driver supports, as ``major.minor``."""
+    from cuda.bindings import driver as cu
+
+    _check(cu.cuInit(0))
+    version = _check(cu.cuDriverGetVersion())
+    return f"{version // 1000}.{version % 1000 // 10}"
+
+
+def nvrtc_version() -> str:
+    """Returns the NVRTC library's version, as ``major.minor``."""
+    from cuda.bindings import nvrtc
+
+    err, major, minor = nvrtc.nvrtcVersion()
+    if err != nvrtc.nvrtcResult.NVRTC_SUCCESS:
+        raise RuntimeError(f"NVRTC: {err}")
+    return f"{major}.{minor}"
 
 
 def compile_ptx(source: str, arch: str | None = None) -> bytes:
