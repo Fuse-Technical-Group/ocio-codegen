@@ -17,7 +17,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Any
 
 import onnx
@@ -288,12 +288,13 @@ def _parse_step(item: Any, where: str) -> Step:
             )
         if kind == "exposure":
             return Exposure(_number(item["exposure"]))
-        identity = Grade()
+        # Only the keys the file names: Grade's defaults are the identity.
         grade = Grade(
-            slope=_triple(item.get("slope", identity.slope), "slope"),
-            offset=_triple(item.get("offset", identity.offset), "offset"),
-            power=_triple(item.get("power", identity.power), "power"),
-            saturation=_number(item.get("saturation", identity.saturation)),
+            **{
+                key: read(item[key], key)
+                for key, read in _GRADE_KEYS.items()
+                if key in item
+            }
         )
         return CDL(grade, _text(item["cdl"]))
     except (TypeError, ValueError) as exc:
@@ -320,6 +321,15 @@ def _triple(value: Any, name: str) -> tuple[float, float, float]:
         raise TypeError(f"{name} takes three numbers, one per channel; found {value!r}")
     red, green, blue = (_number(v) for v in value)
     return red, green, blue
+
+
+#: How a CDL step reads each `Grade` field a chain file may name.
+_GRADE_KEYS: dict[str, Callable[[Any, str], Any]] = {
+    "slope": _triple,
+    "offset": _triple,
+    "power": _triple,
+    "saturation": lambda value, _: _number(value),
+}
 
 
 def _compile(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
