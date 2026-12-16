@@ -23,7 +23,12 @@ from typing import Any
 import numpy as np
 
 from ocio_codegen import aces2
-from ocio_codegen.addressing import OCIO_ERRORS
+from ocio_codegen.addressing import (
+    OCIO_ERRORS,
+    op_label,
+    op_name,
+)
+from ocio_codegen.addressing import enum_member as _enum_member
 from ocio_codegen.builder import CHANNEL_AXIS, CHANNELS, GraphBuilder
 from ocio_codegen.transpiler import UnsupportedOpError
 
@@ -202,42 +207,6 @@ class Emitter:
 
     emit: Emit
     breakpoints: Breakpoints = no_breakpoints
-
-
-def _enum_member(value: Any, prefix: str) -> str:
-    """An OCIO enum member's bare name. ``str`` gives ``Class.MEMBER``, and the
-    member repeats its class in the prefix callers drop here."""
-    return str(value).rsplit(".", 1)[-1].removeprefix(prefix)
-
-
-def op_name(transform: Any) -> str:
-    """One op's bare type name, without whatever distinguishes it."""
-    return type(transform).__name__.removesuffix("Transform")
-
-
-#: Op types whose behaviour is set by an attribute rather than by the type
-#: alone, and the reading that names it. ``FixedFunction`` is two unrelated
-#: transforms sharing a class — ``REC2100_SURROUND`` and
-#: ``ACES_OUTPUT_TRANSFORM_20`` differ by an order of magnitude in cost and in
-#: risk, and are separate workstreams (§spec:op-coverage). The class is
-#: therefore too coarse to key an emitter on, let alone to refuse by: one style
-#: emits while the other does not.
-DISTINGUISHING: dict[str, Callable[[Any], str]] = {
-    "FixedFunction": lambda transform: _enum_member(
-        transform.getStyle(), "FIXED_FUNCTION_"
-    ),
-}
-
-
-def op_label(transform: Any) -> str:
-    """How this compiler names one op, everywhere it names one.
-
-    An op type with a ``DISTINGUISHING`` attribute names it; one without names
-    the type alone.
-    """
-    op = op_name(transform)
-    attribute = DISTINGUISHING.get(op)
-    return f"{op}[{attribute(transform)}]" if attribute is not None else op
 
 
 #: Op label -> emitter.

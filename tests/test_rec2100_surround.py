@@ -7,7 +7,7 @@ else. The tests below hold a coloured pixel rather than a grey one for that
 reason.
 
 It is also the first op whose emitter is chosen by a style rather than by a
-class, which is what ``emitters.DISTINGUISHING`` exists for.
+class, which is what ``addressing.DISTINGUISHING`` exists for.
 """
 
 import numpy as np
