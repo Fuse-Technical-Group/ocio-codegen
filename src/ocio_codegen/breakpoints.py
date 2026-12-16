@@ -22,7 +22,7 @@ import numpy as np
 from ocio_codegen.ops import enum_member, op_label
 from ocio_codegen.transpiler import CHANNELS
 
-__all__ = ["BREAKPOINTS", "breakpoints", "range_bounds"]
+__all__ = ["BREAKPOINTS", "breakpoints"]
 
 #: The domain a uniform ``Lut1D`` spans and clamps outside.
 LUT1D_DOMAIN = (0.0, 1.0)
@@ -70,7 +70,7 @@ def _channels(values: Any) -> list[float]:
     return [float(value) for value in values][:CHANNELS]
 
 
-def range_bounds(transform: Any) -> tuple[float, float, float, float]:
+def _range_bounds(transform: Any) -> tuple[float, float, float, float]:
     """Returns ``(min_in, max_in, min_out, max_out)``, with the direction
     applied: an inverse ``Range`` maps its output interval back onto its
     input one, so the two pairs swap. A bound the config left unset is NaN.
@@ -88,7 +88,7 @@ def range_bounds(transform: Any) -> tuple[float, float, float, float]:
 
 def _range(transform: Any) -> list[float]:
     """Returns the clamp bounds, in the input domain."""
-    min_in, max_in, _, _ = range_bounds(transform)
+    min_in, max_in, _, _ = _range_bounds(transform)
     return [value for value in (min_in, max_in) if not math.isnan(value)]
 
 

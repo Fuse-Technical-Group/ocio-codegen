@@ -67,15 +67,6 @@ SCALING = (-0.36, 1.5, 0.0, 1.0)
 
 
 class TestRange:
-    def test_an_inverse_swaps_the_bound_pairs(self):
-        assert breakpoints.range_bounds(range_transform(*SCALING)) == SCALING
-        assert breakpoints.range_bounds(inverse(range_transform(*SCALING))) == (
-            0.0,
-            1.0,
-            -0.36,
-            1.5,
-        )
-
     def test_the_breakpoints_are_the_clamp_bounds(self):
         assert breakpoints.breakpoints(range_transform(*SCALING)) == [-0.36, 1.5]
         assert breakpoints.breakpoints(inverse(range_transform(*SCALING))) == [
@@ -86,6 +77,13 @@ class TestRange:
     def test_an_unset_bound_declares_none(self):
         transform = range_transform(0.0, math.nan, 0.0, math.nan)
         assert breakpoints.breakpoints(transform) == [0.0]
+
+    def test_an_inverse_reads_its_bounds_off_the_output_pair(self):
+        """An inverse maps the output interval back onto the input one, so
+        its clamp sits at the output bounds, and an unset one still declares
+        none."""
+        transform = inverse(range_transform(0.0, math.nan, 0.25, math.nan))
+        assert breakpoints.breakpoints(transform) == [0.25]
 
     def test_the_clamp_engages_at_the_bounds(self):
         transform = range_transform(*SCALING)
