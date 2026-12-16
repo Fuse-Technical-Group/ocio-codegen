@@ -9,20 +9,12 @@ means the work is not done.
 Every property OCIO passes as a scalar uniform reaches the kernel as a
 launch argument (§spec:dynamic-properties).
 
-### Take a config's dynamic properties as arguments §road:config-dynamic-arguments
-
-Turn each scalar, three-component and flag uniform in OCIO's shader into a
-by-value argument at the config's value, listed in the record and named
-apart in the entry point, in `cuda.py`, and retire the refusal of every
-uniform but arrays (§spec:dynamic-properties, §spec:op-coverage).
-
 ### Grade with GradingPrimary and GradingTone steps §road:grading-steps
 
 Accept `GradingPrimary` and `GradingTone` as chain steps whose properties
 are live through their uniforms, verified across each property's range,
 in `addressing.py` and `cuda.py`; the two curve families refuse by name
-(§spec:dynamic-properties, §spec:chain). Depends on
-§road:config-dynamic-arguments.
+(§spec:dynamic-properties, §spec:chain).
 
 **Verify:** A config declaring its `ExposureContrast` exposure dynamic
 compiles to a kernel whose record lists `EXPOSURE` at the config's value,
@@ -50,8 +42,8 @@ hold a graph on the CPU or on a GPU provider move to the kernel, including
 `tests/` (§spec:verification, §spec:op-coverage). Depends on
 §road:prepare-verify-census. Blocked — consumers still take the graph's
 metadata and its fallback for a config's dynamic properties. Unblocked when
-a release carrying the chain and §road:config-dynamic-arguments has
-replaced the graph for them.
+a release carrying the chain and a config's dynamic properties as kernel
+arguments has replaced the graph for them.
 
 ### Bench the kernel alone §road:kernel-bench
 
