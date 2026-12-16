@@ -488,11 +488,9 @@ class _GradingOp:
             held = getattr(value, attribute)
             width = _KNOB_WIDTHS.get(type(held), 1)
             try:
-                if (width == 1) == isinstance(setting, tuple) or (
-                    width > 1 and len(setting) != width
-                ):
+                if width > 1 and len(setting) != width:
                     raise TypeError(setting)
-                knob = float(setting) if width == 1 else type(held)(*setting)
+                knob = type(held)(*setting) if width > 1 else float(setting)
             except (TypeError, ValueError) as exc:
                 raise AddressError(
                     f"{self.op_name} {field.name} takes {width} "
@@ -727,13 +725,10 @@ class Resolved:
 
     @functools.cached_property
     def _uncached(self) -> OCIO.Config:
-        """Returns an empty config that caches no processor, which `reference`
-        builds a processor with a property set in. OCIO's processor cache
-        keys a dynamic op without its value, so a caching config would answer
-        with the processor at the config's value."""
-        uncached = OCIO.Config.CreateRaw()
-        uncached.setProcessorCacheFlags(OCIO.PROCESSOR_CACHE_OFF)
-        return uncached
+        """Returns an empty config caching no processor, which `reference`
+        builds a processor with a property set in: the group it builds holds
+        resolved ops, so no color space needs the config's names."""
+        return _cache_off(OCIO.Config.CreateRaw())
 
     def _at_settings(self, settings: Sequence[Any] | None) -> OCIO.Processor:
         """Returns `reference`'s processor before any property is set."""
@@ -764,15 +759,12 @@ class Resolved:
     @functools.cached_property
     def _building(self) -> OCIO.Config:
         """Returns the config the chain's processors are built in: the config
-        itself, or a copy caching no processor where a step is a grading op.
-        OCIO's processor cache keys a dynamic op without its value, so a
-        caching config answers a grading step with the processor it built for
-        an earlier step of the same op at another value."""
+        itself, or a copy caching no processor where a step is a grading op,
+        whose value is dynamic. The copy keeps the config's color spaces,
+        which the chain's definitions name."""
         if not any(isinstance(step, GRADING_OPS) for step in self.chain.steps):
             return self.config
-        uncached = copy.deepcopy(self.config)
-        uncached.setProcessorCacheFlags(OCIO.PROCESSOR_CACHE_OFF)
-        return uncached
+        return _cache_off(copy.deepcopy(self.config))
 
     def segments(self) -> tuple[OCIO.Processor | LiveStep, ...]:
         """Returns the chain cut at each grading step: OCIO's processor for
@@ -790,7 +782,7 @@ class Resolved:
     def _segments(self) -> tuple[tuple[int, OCIO.Processor | LiveStep], ...]:
         """Returns `segments`' answer, each beside its first step's index,
         built once per chain."""
-        if len(self.chain.definitions) == len(self.chain.steps):
+        if all(isinstance(step, DEFINITIONS) for step in self.chain.steps):
             # One run covering the whole chain is the processor already built.
             return ((0, self.processor),)
         segments: list[tuple[int, OCIO.Processor | LiveStep]] = []
@@ -946,6 +938,15 @@ def enumerate_requests(
                 f"view {display}/{view}",
                 resolve_display_view(config, display, view, src=reference, uri=uri),
             )
+
+
+def _cache_off(config: OCIO.Config) -> OCIO.Config:
+    """Returns ``config`` with its processor cache off, for building a
+    processor that carries a dynamic value. OCIO's processor cache keys a
+    dynamic op without its value, so a caching config answers with the
+    processor it built for the same op at another value."""
+    config.setProcessorCacheFlags(OCIO.PROCESSOR_CACHE_OFF)
+    return config
 
 
 def _processor(
