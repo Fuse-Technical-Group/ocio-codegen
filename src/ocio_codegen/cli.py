@@ -15,6 +15,7 @@ parsing text.
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 import math
 import sys
@@ -33,8 +34,12 @@ from ocio_codegen.addressing import (
     DisplayView,
     Exposure,
     Grade,
+    HueCurve,
+    Primary,
     Resolved,
+    RGBCurve,
     Step,
+    Tone,
     enumerate_requests,
     load_config,
     reference_space,
@@ -179,7 +184,8 @@ def _add_form(parser: argparse.ArgumentParser, *, required: bool) -> None:
         "--chain",
         metavar="PATH",
         help="a JSON file listing the chain's steps in order: conversions, "
-        "views, and live CDL and exposure steps (§spec:chain)",
+        "views, and live CDL, exposure, GradingPrimary and GradingTone steps "
+        "(§spec:chain)",
     )
     parser.add_argument(
         "--from",
@@ -241,6 +247,15 @@ def read_chain(path: str) -> Chain:
     return Chain(parse_steps(raw, path))
 
 
+#: The grading op steps a chain file places, by the key naming the step's
+#: style. Each takes its knobs under their own names.
+_GRADING_OPS = {
+    "primary": Primary,
+    "tone": Tone,
+    "rgb_curve": RGBCurve,
+    "hue_curve": HueCurve,
+}
+
 #: The keys each step of a chain file takes, by the key that names its kind,
 #: and the keys it needs. A key outside these is refused, so a misspelt
 #: setting fails rather than reading as its default.
@@ -249,6 +264,13 @@ _STEP_KEYS = {
     "display": ({"from", "display", "view"}, {"from", "display", "view"}),
     "cdl": ({"cdl", "slope", "offset", "power", "saturation"}, {"cdl"}),
     "exposure": ({"exposure"}, {"exposure"}),
+    **{
+        key: (
+            {key} | {f.name for f in dataclasses.fields(op)} - {"style"},
+            {key},
+        )
+        for key, op in _GRADING_OPS.items()
+    },
 }
 
 
@@ -269,7 +291,7 @@ def _parse_step(item: Any, where: str) -> Step:
     kinds = [kind for kind in _STEP_KEYS if kind in item]
     if len(kinds) != 1:
         raise AddressError(
-            f"{where} names one of 'to', 'display', 'cdl' or 'exposure'; "
+            f"{where} names one of {', '.join(map(repr, _STEP_KEYS))}; "
             f"found {sorted(item)}"
         )
     (kind,) = kinds
@@ -290,6 +312,9 @@ def _parse_step(item: Any, where: str) -> Step:
             )
         if kind == "exposure":
             return Exposure(_number(item["exposure"], "exposure"))
+        if kind in _GRADING_OPS:
+            knobs = {key: _knob(item[key], key) for key in item if key != kind}
+            return _GRADING_OPS[kind](_text(item[kind]), **knobs)
         # Only the keys the file names: Grade's defaults are the identity.
         grade = Grade(
             **{
@@ -321,6 +346,14 @@ def _number(value: Any, name: str) -> float:
     if not math.isfinite(value):
         raise ValueError(f"{name} takes a finite number, found {value!r}")
     return float(value)
+
+
+def _knob(value: Any, name: str) -> float | tuple[float, ...]:
+    """Returns a grading knob: a number, or a list of numbers as a tuple,
+    whose count the step checks against the knob."""
+    if isinstance(value, list):
+        return tuple(_number(v, name) for v in value)
+    return _number(value, name)
 
 
 def _triple(value: Any, name: str) -> tuple[float, float, float]:

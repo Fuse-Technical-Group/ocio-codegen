@@ -745,3 +745,75 @@ def test_a_chain_file_setting_a_non_finite_value_is_refused_by_name(
     assert main(argv) == CANNOT_RESOLVE
     assert "exposure" in capsys.readouterr().err
     assert not kernel.exists()
+
+
+#: A GradingPrimary graded in ACEScct, then decoded to scene-linear AP1.
+GRADED = [
+    {"primary": "log", "saturation": 1.2, "contrast": [1.1, 1, 0.9, 1]},
+    {"from": "ACEScct", "to": "ACEScg"},
+]
+
+
+def test_a_chain_file_places_a_grading_primary(tmp_path):
+    """The section's Verify: a chain with a GradingPrimary step lists its
+    brightness, contrast, gamma and saturation as arguments, at the values
+    the file authors."""
+    kernel = tmp_path / "chain.cu"
+    argv = ["compile", "--chain", chain_file(tmp_path, GRADED), "--cuda", str(kernel)]
+    assert main(argv) == OK
+    header = kernel.read_text().split("\n// ocio_codegen.device_function", 1)[0]
+    for knob in ("brightness", "contrast", "gamma"):
+        assert f"vec3 ocio_segment0_grading_primary_{knob} = " in header
+    assert "float ocio_segment0_grading_primary_saturation = 1.2 (GRADING_PRIMARY)" in (
+        header
+    )
+    assert "void apply_primary_f32(" in kernel.read_text()
+
+
+@pytest.mark.usefixtures("cuda_runtime")
+def test_compile_verifies_a_grading_step_at_each_setting(tmp_path, capsys):
+    kernel = tmp_path / "chain.cu"
+    argv = ["compile", "--chain", chain_file(tmp_path, GRADED), "--cuda", str(kernel)]
+    assert main([*argv, "--verify"]) == OK
+    out = capsys.readouterr().out
+    assert "FAILED" not in out
+    verified = [line for line in out.splitlines() if line.startswith("kernel verified")]
+    assert len(verified) == 3
+    assert "GRADING_PRIMARY=" in out
+
+
+@pytest.mark.parametrize(
+    ("key", "uniform"),
+    [("rgb_curve", "grading_rgbcurve_knots"), ("hue_curve", "grading_huecurve_knots")],
+)
+def test_a_curve_step_is_refused_naming_its_array_uniform(
+    key, uniform, tmp_path, capsys
+):
+    steps = [{key: "log"}, {"from": "ACEScct", "to": "ACEScg"}]
+    kernel = tmp_path / "chain.cu"
+    argv = ["compile", "--chain", chain_file(tmp_path, steps), "--cuda", str(kernel)]
+    assert main(argv) == WILL_NOT_EMIT
+    assert uniform in capsys.readouterr().err
+    assert not kernel.exists()
+
+
+@pytest.mark.parametrize(
+    ("step", "complaint"),
+    [
+        ({"primary": "cineon"}, "'cineon'"),
+        ({"primary": "log", "brightness": [1, 2]}, "brightness"),
+        ({"tone": "log", "warmth": 1}, "'warmth'"),
+        ({"tone": "log", "scontrast": [1, 1]}, "scontrast"),
+        ({"tone": "log", "midtones": [1, 1, 1, 1, "x", 1]}, "midtones"),
+    ],
+)
+def test_a_malformed_grading_step_is_refused_naming_it(
+    step, complaint, tmp_path, capsys
+):
+    steps = [step, {"from": "ACEScct", "to": "ACEScg"}]
+    argv = ["compile", "--chain", chain_file(tmp_path, steps)]
+    assert main([*argv, "--cuda", str(tmp_path / "k.cu")]) == CANNOT_RESOLVE
+    err = capsys.readouterr().err
+    assert "step 1" in err
+    assert complaint in err
+    assert "Traceback" not in err
