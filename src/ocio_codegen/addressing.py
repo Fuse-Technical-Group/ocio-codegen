@@ -464,7 +464,11 @@ class _GradingOp:
                 f"{self.op_name} style {self.style!r} is not one of "
                 f"{', '.join(GRADING_STYLES)}"
             )
-        self.value()
+        # OCIO checks a knob's range only where the value is set on the op.
+        try:
+            self.transform()
+        except OCIO_ERRORS as exc:
+            raise AddressError(str(exc)) from exc
 
     def __str__(self) -> str:
         return f"{self.op_name} {self.style}"

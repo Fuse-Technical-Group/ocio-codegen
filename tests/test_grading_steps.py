@@ -86,6 +86,17 @@ class TestSteps:
         with pytest.raises(AddressError, match="brightness"):
             Primary(brightness=(0.1, 0.0, 0.0))
 
+    @pytest.mark.parametrize(
+        "make",
+        [
+            lambda: Tone(midtones=(5.0, 1.0, 1.0, 1.0, 0.4, 0.6)),
+            lambda: Primary(clamp_black=1.0, clamp_white=0.0),
+        ],
+    )
+    def test_a_knob_outside_ocios_range_is_refused_when_built(self, make):
+        with pytest.raises(AddressError):
+            make()
+
     def test_a_knob_left_out_is_ocios_default_for_the_style(self):
         for style, constant in GRADING_STYLES.items():
             assert str(Tone(style).value()) == str(OCIO.GradingTone(constant))
