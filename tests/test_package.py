@@ -38,8 +38,17 @@ def imported_modules(name: str) -> set[str]:
     return found
 
 
-def test_package_is_installed():
-    assert ocio_codegen.__version__
+def test_the_version_is_the_installed_distributions():
+    """pyproject.toml states the version once, and the package reads it back
+    from the installed metadata."""
+    assert ocio_codegen.__version__ == importlib.metadata.version("ocio-codegen")
+
+
+def test_the_version_module_imports_nothing_of_the_package():
+    """``transpiler`` and the package root both read the version from it, so
+    neither has to import before the other."""
+    assert imported_modules("_version") == set()
+    assert "_version" in imported_modules("transpiler")
 
 
 def test_runtime_dependencies_import():

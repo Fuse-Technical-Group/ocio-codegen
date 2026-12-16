@@ -72,8 +72,6 @@ reads off their source. No baseline of known violations exists.
 
 - OCIO is called from several modules, so no test runs the transpiler or
   the breakpoint readings without OCIO.
-- `__version__` is set in the package root before its imports because
-  `transpiler` reads it, so reordering those imports breaks startup.
 - The grade style is a string defined in two modules, so the two
   definitions can drift.
 - When a log decode overflows float32, OCIO answers 0 because its 4x4

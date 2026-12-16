@@ -30,7 +30,7 @@ from typing import Any
 import numpy as np
 import PyOpenColorIO as OCIO
 
-from ocio_codegen import __version__
+from ocio_codegen._version import __version__
 from ocio_codegen.addressing import (
     CONFIG_PROPERTIES,
     GRADE_STYLES,

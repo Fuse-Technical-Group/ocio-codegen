@@ -18,12 +18,9 @@ not here.
 
 from __future__ import annotations
 
-# Assigned before the imports below because ``transpiler`` reads it back off
-# this module to stamp an artifact's provenance.
-__version__ = "0.1.0"
-
 from collections.abc import Iterable
 
+from ocio_codegen._version import __version__
 from ocio_codegen.addressing import (
     CDL,
     DEFAULT_CONFIG,
