@@ -9,11 +9,14 @@ the processor changes.
 import os
 
 import numpy as np
+import PyOpenColorIO as OCIO
 import pytest
 
 from ocio_codegen.addressing import (
     DEFAULT_CONFIG,
     OPTIMIZATION_FLAGS,
+    Chain,
+    Conversion,
     Resolved,
     enumerate_transforms,
     load_config,
@@ -42,6 +45,39 @@ def config(config_uri):
     return load_config(config_uri)
 
 
+def resolve_built(built, source="bare", target=None, *, optimize=True, uri=""):
+    """Resolves a transform or processor a test built rather than a config
+    supplied, as a one-step conversion.
+
+    A raw config carries ``source`` as a reference space and ``target`` as
+    the space ``built`` reaches from it, so the chain names two spaces the
+    config defines and the transpiler cuts it as it cuts any other. The
+    resolved processor is ``built`` itself, optimized at ``OPTIMIZATION_FLAGS``
+    unless ``optimize`` is false, so a test reaches an op the optimizer would
+    rewrite.
+    """
+    processor = built if isinstance(built, OCIO.Processor) else None
+    transform = built if processor is None else processor.createGroupTransform()
+    target = target if target not in (None, source) else f"{source} (built)"
+    config = OCIO.Config.CreateRaw()
+    config.setName("bare")
+    for name, defined in ((source, None), (target, transform)):
+        space = OCIO.ColorSpace(OCIO.REFERENCE_SPACE_SCENE)
+        space.setName(name)
+        if defined is not None:
+            space.setTransform(defined, OCIO.COLORSPACE_DIR_FROM_REFERENCE)
+        config.addColorSpace(space)
+    resolved = Resolved(Chain((Conversion(source, target),)), config, uri)
+    unoptimized = config.getProcessor(transform)
+    # Fills the cached property, so `processor` is the one the test built.
+    resolved.__dict__["processor"] = (
+        unoptimized.getOptimizedProcessor(OPTIMIZATION_FLAGS)
+        if optimize
+        else unoptimized
+    )
+    return resolved
+
+
 @pytest.fixture(scope="session")
 def compile_bare(config_uri):
     """Compile a processor a test discovered rather than resolved.
@@ -54,17 +90,21 @@ def compile_bare(config_uri):
     """
 
     def compile(processor, label="bare"):
-        return compile_processor(
-            Resolved(
-                processor=processor.getOptimizedProcessor(OPTIMIZATION_FLAGS),
-                config_name="bare",
-                config_uri=config_uri,
-                source=label,
-                target=label,
-            )
-        )
+        return compile_processor(resolve_built(processor, label, uri=config_uri))
 
     return compile
+
+
+@pytest.fixture(scope="session")
+def built(config_uri):
+    """`resolve_built`, against the pinned config's URI."""
+
+    def built_(transform, source="bare", target=None, *, optimize=True):
+        return resolve_built(
+            transform, source, target, optimize=optimize, uri=config_uri
+        )
+
+    return built_
 
 
 @pytest.fixture(scope="session")

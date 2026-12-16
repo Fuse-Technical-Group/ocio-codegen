@@ -14,7 +14,6 @@ import pytest
 from ocio_codegen import emitters
 from ocio_codegen.addressing import (
     METADATA_PREFIX,
-    Resolved,
     enumerate_transforms,
     resolve_colorspaces,
 )
@@ -192,7 +191,7 @@ def test_a_swapped_row_fails_verification_diagnosably(config, config_uri):
     assert "want" in report and "got" in report
 
 
-def test_an_unimplemented_op_is_refused_by_name(config, config_uri):
+def test_an_unimplemented_op_is_refused_by_name(built):
     """A ``Matrix`` beside an op the compiler has no emitter for does not make
     the transform emittable.
 
@@ -205,13 +204,7 @@ def test_an_unimplemented_op_is_refused_by_name(config, config_uri):
     group.appendTransform(
         OCIO.FixedFunctionTransform(OCIO.FIXED_FUNCTION_ACES_RED_MOD_03)
     )
-    resolved = Resolved(
-        processor=config.getProcessor(group),
-        config_name=config.getName(),
-        config_uri=config_uri,
-        source="matrix",
-        target="an unemittable op",
-    )
+    resolved = built(group, "matrix", "an unemittable op", optimize=False)
     assert op_names(resolved.processor)[0] == "Matrix"
     with pytest.raises(UnsupportedOpError, match=r"FixedFunction\[ACES_RED_MOD_03\]"):
         compile_processor(resolved)

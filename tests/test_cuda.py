@@ -20,8 +20,6 @@ import pytest
 from ocio_codegen import cuda, transpiler
 from ocio_codegen.addressing import (
     DEFAULT_CONFIG,
-    OPTIMIZATION_FLAGS,
-    Resolved,
     enumerate_requests,
     reference_space,
     resolve_colorspaces,
@@ -192,19 +190,6 @@ def source(kernel):
     return kernel.code
 
 
-def bare(config, config_uri, transform, label="bare"):
-    """A hand-built transform resolved the way ``compile_bare`` does."""
-    return Resolved(
-        processor=config.getProcessor(transform).getOptimizedProcessor(
-            OPTIMIZATION_FLAGS
-        ),
-        config_name="bare",
-        config_uri=config_uri,
-        source=label,
-        target=label,
-    )
-
-
 class TestSource:
     def test_self_contained(self, source):
         """No include, no sampler, no GL call survives: a consumer compiles
@@ -232,7 +217,8 @@ class TestSource:
         """The artifact says what produced it."""
         assert f"// ocio_codegen.config.uri: {config_uri}\n" in source
         assert f"// ocio_codegen.target: {DISPLAY}\n" in source
-        assert f"// ocio_codegen.view: {ACES2_VIEW}\n" in source
+        steps = f"ACEScg -> {DISPLAY} / {ACES2_VIEW}"
+        assert f"// ocio_codegen.steps: {steps}\n" in source
 
     def test_float_literals_are_float(self, source):
         """An unsuffixed literal is a double, and one double in a chain drops
@@ -252,22 +238,22 @@ class TestSource:
 
 
 class TestRefusal:
-    def test_dynamic_property_refused(self, config, config_uri):
+    def test_dynamic_property_refused(self, built):
         """A dynamic property is a uniform, and the kernel bakes everything;
         the refusal names the mechanism rather than emitting a stale value."""
         transform = OCIO.ExposureContrastTransform()
         transform.makeExposureDynamic()
         with pytest.raises(transpiler.UnsupportedShaderError, match="uniform"):
-            transpiler.transpile(bare(config, config_uri, transform))
+            transpiler.transpile(built(transform))
 
-    def test_three_dimensional_texture_refused(self, config, config_uri):
+    def test_three_dimensional_texture_refused(self, built):
         """A 3D LUT has no sampler here, and the graph emits none either; the
         refusal names the texture. The lattice is non-identity because an
         identity ``Lut3D`` optimizes away before any texture is published."""
         with pytest.raises(
             transpiler.UnsupportedShaderError, match="three-dimensional"
         ):
-            transpiler.transpile(bare(config, config_uri, curved_lut3d()))
+            transpiler.transpile(built(curved_lut3d()))
 
 
 def curved_lut1d(length=8):
@@ -294,8 +280,8 @@ class TestTables:
     """Every texture shape the pinned config publishes reaches the kernel as
     a global array behind a sampler with GL's arithmetic (§spec:cuda-kernel)."""
 
-    def test_linear_1d_texture_transpiles(self, config, config_uri):
-        source = transpiler.transpile(bare(config, config_uri, curved_lut1d())).code
+    def test_linear_1d_texture_transpiles(self, built):
+        source = transpiler.transpile(built(curved_lut1d())).code
         assert "texture(" not in source
         assert "ocio_lut1d_0_data[8]" in source
 
@@ -384,10 +370,10 @@ class TestKernel:
         result = verify_kernel(red_log_camera)
         assert result.ok, str(result)
 
-    def test_linear_1d_table_agrees(self, config, config_uri):
+    def test_linear_1d_table_agrees(self, built):
         """Bilinear weights at float32, texel centres at half-integers: a
         short table interpolates between its entries as the CPU does."""
-        result = verify_kernel(bare(config, config_uri, curved_lut1d()))
+        result = verify_kernel(built(curved_lut1d()))
         assert result.ok, str(result)
 
     def test_half_domain_table_agrees(self, config, config_uri):

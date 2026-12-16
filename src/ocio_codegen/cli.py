@@ -15,7 +15,6 @@ parsing text.
 from __future__ import annotations
 
 import argparse
-import dataclasses
 import sys
 from collections.abc import Sequence
 
@@ -25,7 +24,6 @@ import PyOpenColorIO as OCIO
 from ocio_codegen import __version__, census, transpiler
 from ocio_codegen.addressing import (
     DEFAULT_CONFIG,
-    GRADE_STYLES,
     AddressError,
     Resolved,
     enumerate_requests,
@@ -45,11 +43,6 @@ FAILED = 1
 USAGE = 2  # argparse's own, restated so the tests can name it
 CANNOT_RESOLVE = 3
 WILL_NOT_EMIT = 4
-
-#: The stops an exposed graph is held at when the command verifies it: the
-#: identity, then a gain and a cut either side of it, so "verified" covers the
-#: knob rather than its default (§spec:exposed-render).
-EXPOSURE_CHECKS = (0.0, 2.5, -2.5)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -90,13 +83,6 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_config(emit)
     _add_form(emit, required=True)
-    emit.add_argument(
-        "--grade",
-        choices=sorted(GRADE_STYLES),
-        help="lead the --display render with a live ASC CDL in this style, "
-        "its four parameters taken as inputs (§spec:graded-render)",
-    )
-    _add_exposure(emit)
     emit.add_argument("--onnx", metavar="PATH", help="write the ONNX graph here")
     emit.add_argument(
         "--cuda", metavar="PATH", help="write the fused CUDA kernel source here"
@@ -119,7 +105,6 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     _add_config(sweep)
-    _add_exposure(sweep)
     sweep.set_defaults(run=_verify)
 
     report = subcommands.add_parser(
@@ -151,7 +136,7 @@ def build_parser() -> argparse.ArgumentParser:
     measure.add_argument(
         "-o", "--output", metavar="PATH", help="also write the report here"
     )
-    measure.set_defaults(run=_bench, grade=None, exposure=False)
+    measure.set_defaults(run=_bench)
 
     return parser
 
@@ -199,15 +184,6 @@ def _add_config(parser: argparse.ArgumentParser) -> None:
     )
 
 
-def _add_exposure(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument(
-        "--exposure",
-        action="store_true",
-        help="lead the transform with a live linear exposure, taken as the "
-        "EXPOSURE input in stops (§spec:exposed-render)",
-    )
-
-
 def _refuse(exc: Exception, code: int) -> int:
     """A refusal is an answer: the message, no traceback."""
     print(str(exc), file=sys.stderr)
@@ -220,21 +196,11 @@ def _resolve(parser: argparse.ArgumentParser, args: argparse.Namespace) -> Resol
     if args.dst is not None:
         if args.src is None:
             parser.error("--to needs --from")
-        if args.grade is not None:
-            parser.error("--grade leads a --display render, not a --to conversion")
-        return resolve_colorspaces(
-            config, args.src, args.dst, uri=args.config, exposure=args.exposure
-        )
+        return resolve_colorspaces(config, args.src, args.dst, uri=args.config)
     if args.view is None:
         parser.error("--display needs --view")
     return resolve_display_view(
-        config,
-        args.display,
-        args.view,
-        src=args.src,
-        uri=args.config,
-        grade=args.grade,
-        exposure=args.exposure,
+        config, args.display, args.view, src=args.src, uri=args.config
     )
 
 
@@ -255,24 +221,27 @@ def _compile(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
     if args.verify:
         # The oracle executes a graph, which needs a runtime; compiling does
         # not, so the import stays inside the branch that uses it.
-        from ocio_codegen.oracle import verify, verify_kernel
+        from ocio_codegen.oracle import checked_settings, verify, verify_kernel
 
         if model is not None:
-            for result in _held(verify, resolved, model):
-                print(f"{'verified' if result.ok else 'FAILED'}: {result}")
-                if not result.ok:
-                    return FAILED
+            result = verify(resolved, model)
+            print(f"{'verified' if result.ok else 'FAILED'}: {result}")
+            if not result.ok:
+                return FAILED
 
         if kernel is not None:
-            # No device is not a quiet pass: a caller asking for a verified
-            # kernel on a machine that cannot execute one gets an answer.
-            try:
-                results = _held(verify_kernel, resolved, kernel)
-            except (ImportError, RuntimeError) as exc:
-                return _refuse(exc, FAILED)
-            for result in results:
+            # Held at the settings the chain authors and at settings off them,
+            # so "verified" covers each knob rather than its default
+            # (§spec:chain).
+            for settings in checked_settings(resolved.chain):
+                # No device is not a quiet pass: a caller asking for a verified
+                # kernel on a machine that cannot execute one gets an answer.
+                try:
+                    result = verify_kernel(resolved, kernel, settings=settings)
+                except (ImportError, RuntimeError) as exc:
+                    return _refuse(exc, FAILED)
                 verdict = "kernel verified" if result.ok else "kernel FAILED"
-                print(f"{verdict}: {result}")
+                print(f"{verdict}{_at(kernel, settings)}: {result}")
                 if not result.ok:
                     return FAILED
 
@@ -288,17 +257,21 @@ def _compile(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
     return OK
 
 
-#: How the sweep's census names a transform refused an exposure because it
-#: carries its own (§spec:exposed-render).
-DOUBLED_EXPOSURE = "ExposureContrast (a second exposure requested)"
-
-
-def _held(verify, resolved: Resolved, artifact=None) -> list:
-    """Returns ``resolved`` held against the oracle: once, or at each of
-    `EXPOSURE_CHECKS` when it leads with a live exposure. ``verify`` is passed
-    in because the oracle loads lazily."""
-    checks = EXPOSURE_CHECKS if resolved.exposure else (None,)
-    return [verify(resolved, artifact, exposure=stops) for stops in checks]
+def _at(kernel: transpiler.Kernel, settings) -> str:
+    """Says which live settings a kernel was held at: nothing for a kernel
+    with none, the authored settings, or each argument's value."""
+    if not kernel.arguments:
+        return ""
+    if settings is None:
+        return " at the chain's own settings"
+    values = (
+        transpiler.argument_values(argument, setting)
+        for argument, setting in zip(kernel.arguments, settings, strict=True)
+    )
+    return " at " + ", ".join(
+        f"{argument.name}={' '.join(f'{v:g}' for v in value)}"
+        for argument, value in zip(kernel.arguments, values, strict=True)
+    )
 
 
 def _report_parameters(model: onnx.ModelProto) -> None:
@@ -345,25 +318,17 @@ def _verify(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
             continue
 
         try:
-            resolved = dataclasses.replace(request, exposure=args.exposure)
-            # One compile serves every setting it is held at.
-            results = _held(verify, resolved, compile_processor(resolved))
-        except AddressError:
-            # The request refused an exposure ahead of the transform's own,
-            # counted under one key so the census groups every such transform.
-            refusals.append((label, [DOUBLED_EXPOSURE]))
-            continue
+            result = verify(request, compile_processor(request))
         except UnsupportedOpError as exc:
             # An emitter refused a parameter rather than an op type, which the
             # check above cannot see. Still a refusal, not a failure.
             refusals.append((label, [str(exc)]))
             continue
 
-        worst_abs = max(worst_abs, *(result.max_abs for result in results))
-        worst_rel = max(worst_rel, *(result.max_rel for result in results))
-        failed = [result for result in results if not result.ok]
-        if failed:
-            failures.append(f"{label}: {failed[0]}")
+        worst_abs = max(worst_abs, result.max_abs)
+        worst_rel = max(worst_rel, result.max_rel)
+        if not result.ok:
+            failures.append(f"{label}: {result}")
         else:
             verified.append(label)
 

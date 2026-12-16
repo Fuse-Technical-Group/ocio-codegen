@@ -1,7 +1,7 @@
 """The package's public surface (§spec:cuda-kernel).
 
-Two entry points, each loading a config, resolving a request against it, and
-transpiling the processor OCIO returns into the kernel record. They hold no
+Three entry points, each loading a config, resolving a chain against it, and
+transpiling it into the kernel record. They hold no
 logic of their own, so what is worth testing is that the record carries what
 a consumer needs to place the kernel, and that its source compiles.
 """
@@ -14,13 +14,19 @@ import pytest
 
 import ocio_codegen
 from ocio_codegen import (
+    CDL,
     AddressError,
+    DisplayView,
+    Exposure,
     Kernel,
+    compile_chain,
     compile_colorspaces,
     compile_display_view,
 )
 from ocio_codegen.addressing import (
     DEFAULT_CONFIG,
+    Conversion,
+    load_config,
     reference_space,
     resolve_colorspaces,
 )
@@ -73,10 +79,16 @@ def red_render():
 def test_the_package_exports_what_it_says_it_does():
     assert set(ocio_codegen.__all__) == {
         "AddressError",
+        "CDL",
+        "Conversion",
         "DEFAULT_CONFIG",
+        "DisplayView",
+        "Exposure",
+        "Grade",
         "Kernel",
         "UnsupportedOpError",
         "__version__",
+        "compile_chain",
         "compile_colorspaces",
         "compile_display_view",
         "parameters",
@@ -99,7 +111,7 @@ def test_a_display_view_returns_the_record_with_separate_endpoints(red_render):
     assert isinstance(red_render, Kernel)
     assert red_render.source == RED
     assert red_render.target == "sRGB - Display"
-    assert red_render.view == RED_TO_DISPLAY[1]
+    assert red_render.steps == (DisplayView(RED, *RED_TO_DISPLAY),)
 
 
 def test_a_plain_kernel_names_its_two_entry_points(red_render):
@@ -135,7 +147,7 @@ def test_the_header_carries_the_records_facts_under_the_package_name(red_render)
     assert all(key.startswith("ocio_codegen.") for key in keyed)
     assert keyed["ocio_codegen.source"] == RED
     assert keyed["ocio_codegen.target"] == "sRGB - Display"
-    assert keyed["ocio_codegen.view"] == RED_TO_DISPLAY[1]
+    assert keyed["ocio_codegen.steps"] == f"{RED} -> {' / '.join(RED_TO_DISPLAY)}"
     assert keyed["ocio_codegen.config.uri"] == DEFAULT_CONFIG
     assert keyed["ocio_codegen.ocio.version"] == OCIO.GetVersion()
     assert keyed["ocio_codegen.target.encoding"] == "sdr-video"
@@ -161,10 +173,11 @@ extern "C" __global__ void consumer(float* rgb, int n) {{
     compiles(red_render.code + consumer)
 
 
-def test_a_conversion_returns_the_record_with_no_view():
+def test_a_conversion_returns_the_record_of_a_one_step_chain():
     kernel = compile_colorspaces(*PAIR)
-    assert (kernel.source, kernel.target, kernel.view) == (*PAIR, None)
-    assert "ocio_codegen.view" not in header(kernel)
+    assert (kernel.source, kernel.target) == PAIR
+    assert kernel.steps == (Conversion(*PAIR),)
+    assert header(kernel)["ocio_codegen.steps"] == f"{PAIR[0]} -> {PAIR[1]}"
 
 
 def test_a_display_view_defaults_its_source_to_the_reference(config):
@@ -176,7 +189,8 @@ def test_live_arguments_are_listed_in_launch_order():
     """Each live argument names its step, its name and its default, in the
     order the entry point takes them after the pixel count
     (§spec:dynamic-properties)."""
-    kernel = compile_display_view(*DISPLAY_VIEW, grade="ASC", exposure=True)
+    source = reference_space(load_config(DEFAULT_CONFIG))
+    kernel = compile_chain([Exposure(), CDL(), DisplayView(source, *DISPLAY_VIEW)])
     (f32,) = [entry for entry in kernel.entry_points if entry.precision == "f32"]
     assert f32.name == "apply_exp_cdl_f32"
     exposure, grade = f32.arguments
@@ -249,7 +263,7 @@ def test_a_newline_in_a_name_stays_inside_the_header_comment(config, config_uri)
     so a line break in one would end the comment and compile what follows."""
     resolved = dataclasses.replace(
         resolve_colorspaces(config, "ACEScg", "ACES2065-1", uri=config_uri),
-        config_name="studio\n__device__ int injected = 1;\r",
+        config_uri="studio\n__device__ int injected = 1;\r",
     )
     lines = transpile(resolved).code.splitlines()
     assert any("injected" in line for line in lines)

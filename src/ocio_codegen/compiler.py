@@ -52,7 +52,17 @@ def unsupported_ops(processor) -> list[str]:
 
 
 def compile_processor(resolved: Resolved) -> onnx.ModelProto:
-    """Compile a resolved request to a graph, or refuse naming the ops."""
+    """Compile a resolved request to a graph, or refuse naming what blocks it.
+
+    The graph carries no live step: a chain needing one is refused naming its
+    live steps, rather than baked at their settings (§spec:execution-model).
+    """
+    if resolved.chain.live:
+        live = ", ".join(str(step) for step in resolved.chain.live)
+        raise UnsupportedOpError(
+            f"the ONNX graph carries no live step, so {resolved.endpoints!r} with "
+            f"{live} is refused; compile its kernel with --cuda instead"
+        )
     refused = unsupported_ops(resolved.processor)
     if refused:
         verb = "is" if len(refused) == 1 else "are"
@@ -63,10 +73,6 @@ def compile_processor(resolved: Resolved) -> onnx.ModelProto:
 
     builder = GraphBuilder()
     tensor = INPUT
-    # The live ops lead at their identity (§spec:exposed-render,
-    # §spec:graded-render).
-    for transform in resolved.leading():
-        tensor = emitters.emit_leading(builder, transform, tensor)
     for transform in resolved.processor.createGroupTransform():
         # Every op has an emitter: the refusal above is what established it,
         # through this same key.
