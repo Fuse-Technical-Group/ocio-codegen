@@ -87,10 +87,6 @@ _UNSUFFIXED_FLOAT = re.compile(
 
 _UNIFORM_SAMPLER = re.compile(r"^uniform sampler\dD \w+Sampler;\n", re.M)
 
-#: A scalar, three-component or flag uniform's declaration, which becomes a
-#: parameter of the segment's function.
-_UNIFORM_VALUE = re.compile(r"^uniform (?:float|vec3|bool) \w+;\n", re.M)
-
 #: ``const float name[N] = float[N](...);`` — GLSL's array constructor,
 #: rewritten to an aggregate initializer in global memory.
 _CONST_ARRAY = re.compile(r"const float (\w+)\[(\d+)\] = float\[\d+\]\((.*?)\);", re.S)
@@ -445,6 +441,13 @@ class Argument:
         dynamic, rather than a live step's."""
         return self.step in CONFIG_PROPERTIES
 
+    @property
+    def dtype(self) -> type:
+        """Returns the type a launch packs each of the argument's values as:
+        a flag's one byte, and float32 for every other."""
+        layout = _ARGUMENT_TYPES.get(self.type)
+        return np.float32 if layout is None else layout.dtype
+
     def __str__(self) -> str:
         """Returns the argument as a header line lists it."""
         default = " ".join(f"{value:g}" for value in self.default)
@@ -638,13 +641,15 @@ def argument_values(argument: Argument, value: Any) -> tuple[float, ...]:
     if not argument.from_config:
         return _STEPS[argument.step].values(value)
     values = tuple(float(v) for v in np.ravel(np.asarray(value, dtype=np.float64)))
-    width = _WIDTHS[argument.type]
+    width = _ARGUMENT_TYPES[argument.type].width
     if len(values) != width:
         raise ValueError(
             f"{argument.name} takes {width} value{'s' if width > 1 else ''}, "
             f"given {len(values)}"
         )
-    return tuple(float(v != 0.0) for v in values) if argument.type == "bool" else values
+    return (
+        tuple(float(v != 0.0) for v in values) if argument.dtype == np.bool_ else values
+    )
 
 
 def _float32(value: float) -> float:
@@ -655,16 +660,38 @@ def _float32(value: float) -> float:
         return float(np.float32(value))
 
 
-#: The uniform types the kernel takes as arguments: each one's C++ type and
-#: how OCIO's value is laid out as the argument is. A flag is 0 or 1.
-_UNIFORM_TYPES: dict[Any, tuple[str, Callable[[Any], tuple[float, ...]]]] = {
-    OCIO.UNIFORM_DOUBLE: ("float", lambda u: (_float32(u.getDouble()),)),
-    OCIO.UNIFORM_FLOAT3: ("vec3", lambda u: tuple(map(_float32, u.getFloat3()))),
-    OCIO.UNIFORM_BOOL: ("bool", lambda u: (float(u.getBool()),)),
+@dataclasses.dataclass(frozen=True)
+class _UniformType:
+    """How one type of uniform reaches the kernel as an argument: its C++
+    type, how many values it holds, the type a launch packs each value as,
+    and how OCIO's value is laid out as the argument is."""
+
+    type: str
+    width: int
+    dtype: type
+    read: Callable[[Any], tuple[float, ...]]
+
+
+#: The uniform types the kernel takes as arguments, by OCIO's uniform type. A
+#: flag is 0 or 1 laid out, and one byte packed, as a C++ ``bool`` is.
+_UNIFORM_TYPES = {
+    OCIO.UNIFORM_DOUBLE: _UniformType(
+        "float", 1, np.float32, lambda u: (_float32(u.getDouble()),)
+    ),
+    OCIO.UNIFORM_FLOAT3: _UniformType(
+        "vec3", 3, np.float32, lambda u: tuple(map(_float32, u.getFloat3()))
+    ),
+    OCIO.UNIFORM_BOOL: _UniformType(
+        "bool", 1, np.bool_, lambda u: (float(u.getBool()),)
+    ),
 }
 
-#: How many values each property argument's type holds.
-_WIDTHS = {"float": 1, "vec3": 3, "bool": 1}
+#: `_UNIFORM_TYPES` by C++ type, as an `Argument` names it.
+_ARGUMENT_TYPES = {uniform.type: uniform for uniform in _UNIFORM_TYPES.values()}
+
+#: A uniform's declaration of a type in `_UNIFORM_TYPES`, which becomes a
+#: parameter of the segment's function.
+_UNIFORM_VALUE = re.compile(rf"^uniform (?:{'|'.join(_ARGUMENT_TYPES)}) \w+;\n", re.M)
 
 
 def _property_of(name: str) -> tuple[str, str] | None:
@@ -684,8 +711,10 @@ def _property_arguments(desc, position: int) -> list[Argument]:
     arguments = []
     for name, uniform in desc.getUniforms():
         kind, _ = _property_of(name)
-        type_, values = _UNIFORM_TYPES[uniform.type]
-        arguments.append(Argument(kind, name, type_, values(uniform), "", position))
+        layout = _UNIFORM_TYPES[uniform.type]
+        arguments.append(
+            Argument(kind, name, layout.type, layout.read(uniform), "", position)
+        )
     return arguments
 
 
@@ -725,7 +754,7 @@ def launch_settings(
     for name, uniform in desc.getUniforms():
         claimed = _property_of(name)
         if claimed is not None and uniform.type in _UNIFORM_TYPES:
-            held[claimed[1]] = _UNIFORM_TYPES[uniform.type][1](uniform)
+            held[claimed[1]] = _UNIFORM_TYPES[uniform.type].read(uniform)
     return [
         held[_property_of(a.name)[1]]
         if a.from_config

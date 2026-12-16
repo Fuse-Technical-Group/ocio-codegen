@@ -207,9 +207,8 @@ def launch(
         np.array([int(d_out)], dtype=np.uint64),
         np.array([count], dtype=np.int32),
     ]
-    # A flag is a one-byte bool in the source; every other argument is floats.
     packed += [
-        np.array(value, dtype=np.bool_ if argument.type == "bool" else np.float32)
+        np.array(value, dtype=argument.dtype)
         for value, argument in zip(values, arguments, strict=True)
     ]
     pointers = np.array([a.ctypes.data for a in packed], dtype=np.uint64)
