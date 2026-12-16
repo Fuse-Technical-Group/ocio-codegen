@@ -13,7 +13,7 @@ kernel verifies only once the finite kind has occurred (§spec:evidence-floor).
 from __future__ import annotations
 
 import dataclasses
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from typing import Any
 
 import numpy as np
@@ -43,7 +43,7 @@ __all__ = [
     "checks",
     "compare",
     "lattice",
-    "verify_kernel",
+    "verify",
 ]
 
 #: A dense sweep across and beyond the unit interval.
@@ -448,7 +448,7 @@ def _cycled(values: Sequence, k: int):
 
 
 def checks(resolved: Resolved, kernel: transpiler.Kernel) -> list[tuple | None]:
-    """Returns the settings a kernel is held at, as `verify_kernel` takes
+    """Returns the settings a kernel is held at, as `verify` takes
     them. The first, ``None``, holds the live steps and the properties where
     the chain and the config author them. Each after it holds one setting per
     argument of ``kernel``, moving every live step, as `checked_settings`
@@ -486,37 +486,26 @@ def checks(resolved: Resolved, kernel: transpiler.Kernel) -> list[tuple | None]:
     ]
 
 
-def verify_kernel(
+def verify(
     resolved: Resolved,
     kernel: transpiler.Kernel | None = None,
     *,
     settings: Sequence | None = None,
-    properties: Mapping[str, Any] | None = None,
 ) -> Comparison:
-    """Hold a kernel against the oracle at `TOLERANCE`, on device zero
-    (§spec:verification). The package exports it as ``verify``. A caller
-    holding the kernel it is about to write hands it over, so what is verified
-    is the artifact; without one, ``resolved`` is transpiled here.
+    """Holds a kernel against the oracle at `TOLERANCE`, on device zero
+    (§spec:verification). A caller holding the kernel it is about to write
+    hands it over, so what is verified is the artifact; without one,
+    ``resolved`` is transpiled here.
 
     ``settings`` holds one setting per argument of ``kernel``, as `checks`
     gives them: a live step's (§spec:chain), or a property's value, either
-    ``None`` where the chain or the config authors it. ``properties`` sets
-    each property it names by kind, over ``settings``. The reference is
+    ``None`` where the chain or the config authors it. The reference is
     OCIO's processor for the whole chain at those settings, and the kernel
     runs at the same ones, each property argument at the value OCIO's shader
-    for the reference passes. ``None`` and no ``properties`` hold every
-    argument where the chain and the config author it.
+    for the reference passes. ``None`` holds every argument where the chain
+    and the config author it.
     """
     kernel = transpiler.transpile(resolved) if kernel is None else kernel
-    if properties:
-        settings = [
-            properties.get(a.step, setting) if a.from_config else setting
-            for a, setting in zip(
-                kernel.arguments,
-                [None] * len(kernel.arguments) if settings is None else settings,
-                strict=True,
-            )
-        ]
     if settings is None:
         reference = resolved.processor
         arguments = None

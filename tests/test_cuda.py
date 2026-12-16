@@ -25,7 +25,7 @@ from ocio_codegen.addressing import (
     resolve_colorspaces,
     resolve_display_view,
 )
-from ocio_codegen.oracle import verify_kernel
+from ocio_codegen.oracle import verify
 
 #: The transform the kernel exists for: the heaviest display render in the
 #: pinned config, and the one §spec:cuda-kernel names.
@@ -401,29 +401,29 @@ def test_the_verified_kernel_is_native_code(untonemapped):
 @pytest.mark.usefixtures("cuda_runtime")
 class TestKernel:
     def test_kernel_agrees_with_oracle(self, aces2_sdr):
-        result = verify_kernel(aces2_sdr)
+        result = verify(aces2_sdr)
         assert result.ok, str(result)
 
     def test_closed_form_kernel_agrees(self, untonemapped):
-        result = verify_kernel(untonemapped)
+        result = verify(untonemapped)
         assert result.ok, str(result)
 
     def test_camera_log_source_compiles_and_agrees(self, red_log_camera):
         """A camera log curve's shader compares vec3s; the kernel compiles and
         agrees with the oracle from that source too."""
-        result = verify_kernel(red_log_camera)
+        result = verify(red_log_camera)
         assert result.ok, str(result)
 
     def test_linear_1d_table_agrees(self, built):
         """Bilinear weights at float32, texel centres at half-integers: a
         short table interpolates between its entries as the CPU does."""
-        result = verify_kernel(built(curved_lut1d()))
+        result = verify(built(curved_lut1d()))
         assert result.ok, str(result)
 
     def test_half_domain_table_agrees(self, config, config_uri):
         """OCIO's float16 decomposition addresses the wrapped rows, both
         signs, denormals and the top of the half range included."""
-        result = verify_kernel(
+        result = verify(
             resolve_display_view(config, *HALF_DOMAIN, src="ACES2065-1", uri=config_uri)
         )
         assert result.ok, str(result)
@@ -436,7 +436,7 @@ class TestKernel:
             if direction == "decode"
             else (reference, UNIFORM_DOMAIN)
         )
-        result = verify_kernel(resolve_colorspaces(config, src, dst, uri=config_uri))
+        result = verify(resolve_colorspaces(config, src, dst, uri=config_uri))
         assert result.ok, str(result)
 
     @pytest.mark.parametrize("direction", ["decode", "encode"])
@@ -446,13 +446,13 @@ class TestKernel:
         direction takes vector ``log`` and scalar-first ``max``."""
         reference = reference_space(config)
         src, dst = (space, reference) if direction == "decode" else (reference, space)
-        result = verify_kernel(resolve_colorspaces(config, src, dst, uri=config_uri))
+        result = verify(resolve_colorspaces(config, src, dst, uri=config_uri))
         assert result.ok, str(result)
 
     def test_a_non_finite_coefficient_agrees(self, built):
         """Each non-finite coefficient reaches the device as the value OCIO
         computes with, so every sample lands on the reference's class."""
-        result = verify_kernel(built(non_finite_matrix()))
+        result = verify(built(non_finite_matrix()))
         assert result.ok, str(result)
         assert result.matched
 

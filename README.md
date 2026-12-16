@@ -181,10 +181,12 @@ function per pixel instead of launching an entry point. The source's header
 comment carries the same facts under keys prefixed `ocio_codegen.`, so a
 stored file still says what it was compiled from.
 
-`verify(resolved, kernel)` holds a kernel against OCIO's CPU processor on
-the CUDA device, as `compile --verify` does, and returns the comparison.
-Its `ok` says whether the kernel agrees, and printing it names the worst
-sample:
+`verify(resolved, kernel, *, settings=None)` holds a kernel against OCIO's
+CPU processor on the CUDA device, as `compile --verify` does, and returns the
+comparison. `settings` holds one value per kernel argument, in launch order,
+and `None` in a slot keeps the value the chain or the config authors. Without
+a kernel, `verify` compiles `resolved` itself. The comparison's `ok` says
+whether the kernel agrees, and printing it names the worst sample:
 
 ```python
 from ocio_codegen import DEFAULT_CONFIG, compile_colorspaces, verify

@@ -25,7 +25,7 @@ from ocio_codegen.addressing import (
     dynamic_transform,
     load_config,
 )
-from ocio_codegen.oracle import checks, lattice, verify_kernel
+from ocio_codegen.oracle import checks, lattice, verify
 
 #: The criterion's setting off the config's value, in stops.
 BRIGHTER = 2.0
@@ -188,7 +188,7 @@ class TestKernel:
         resolved = resolve_colorspaces(
             load_config(config_path), "linear", "exposed", uri=config_path
         )
-        result = verify_kernel(resolved, exposed)
+        result = verify(resolved, exposed)
         assert result.ok, str(result)
 
     def test_the_kernel_agrees_at_plus_two_stops(self, config_path, exposed):
@@ -199,7 +199,7 @@ class TestKernel:
         resolved = resolve_colorspaces(
             load_config(config_path), "linear", "exposed", uri=config_path
         )
-        result = verify_kernel(resolved, exposed, properties={"EXPOSURE": BRIGHTER})
+        result = verify(resolved, exposed, settings=(BRIGHTER,))
         assert result.ok, str(result)
         assert result.compared > 0
 
@@ -218,7 +218,7 @@ class TestKernel:
         resolved = built(transform())
         kernel = transpiler.transpile(resolved)
         for settings in checks(resolved, kernel):
-            result = verify_kernel(resolved, kernel, settings=settings)
+            result = verify(resolved, kernel, settings=settings)
             assert result.ok, f"{settings}: {result}"
 
 

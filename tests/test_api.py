@@ -31,7 +31,7 @@ from ocio_codegen.addressing import (
     resolve_colorspaces,
     resolve_display_view,
 )
-from ocio_codegen.oracle import verify_kernel
+from ocio_codegen.oracle import verify
 from ocio_codegen.transpiler import transpile
 
 #: The pair §spec:verification names: a camera log encoding back to the
@@ -100,7 +100,7 @@ def test_the_package_exports_what_it_says_it_does():
 
 def test_the_re_exports_are_the_originals():
     assert ocio_codegen.DEFAULT_CONFIG == DEFAULT_CONFIG
-    assert ocio_codegen.verify is verify_kernel
+    assert ocio_codegen.verify is verify
     assert issubclass(ocio_codegen.AddressError, ValueError)
     assert issubclass(ocio_codegen.UnsupportedOpError, NotImplementedError)
 

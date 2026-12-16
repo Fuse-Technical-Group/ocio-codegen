@@ -391,10 +391,10 @@ def _held(resolved: Resolved, kernel: transpiler.Kernel) -> Iterator[tuple]:
     off them, so "verified" covers each knob rather than its default
     (§spec:chain, §spec:dynamic-properties).
     """
-    from ocio_codegen.oracle import checks, verify_kernel
+    from ocio_codegen.oracle import checks, verify
 
     for settings in checks(resolved, kernel):
-        yield settings, verify_kernel(resolved, kernel, settings=settings)
+        yield settings, verify(resolved, kernel, settings=settings)
 
 
 def _at(kernel: transpiler.Kernel, settings) -> str:

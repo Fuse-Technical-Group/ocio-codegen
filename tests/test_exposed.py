@@ -21,7 +21,7 @@ from ocio_codegen.addressing import (
     Exposure,
     resolve_chain,
 )
-from ocio_codegen.oracle import cpu_reference, lattice, verify_kernel
+from ocio_codegen.oracle import cpu_reference, lattice, verify
 
 #: Scene-linear into the ACES 2.0 SDR render: the transform an exposed picture
 #: is put on a monitor with.
@@ -104,7 +104,7 @@ class TestKernelSource:
 class TestKernel:
     @pytest.mark.parametrize("stops", SETTINGS)
     def test_the_kernel_tracks_ocio_across_the_exposure(self, exposed, stops):
-        result = verify_kernel(exposed, settings=(stops,))
+        result = verify(exposed, settings=(stops,))
         assert result.ok, str(result)
 
     def test_an_exposure_moves_the_picture(self, exposed_pair):

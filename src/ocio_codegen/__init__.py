@@ -39,7 +39,7 @@ from ocio_codegen.addressing import (
     resolve_colorspaces,
     resolve_display_view,
 )
-from ocio_codegen.oracle import verify_kernel as verify
+from ocio_codegen.oracle import verify
 from ocio_codegen.transpiler import Kernel, UnsupportedOpError, transpile
 
 __all__ = [

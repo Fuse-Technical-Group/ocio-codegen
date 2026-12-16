@@ -17,7 +17,7 @@ OCIO's own shader, so it inherits the artifact and agrees.
 import pytest
 
 from ocio_codegen.addressing import resolve_display_view
-from ocio_codegen.oracle import verify_kernel
+from ocio_codegen.oracle import verify
 
 VIEW = ("sRGB - Display", "ACES 2.0 - SDR 100 nits (Rec.709)")
 
@@ -57,5 +57,5 @@ def test_the_list_is_every_log_space_in_the_config(config):
 @pytest.mark.parametrize("space", LOG_SPACES)
 def test_the_kernel_agrees(space, config, config_uri):
     resolved = resolve_display_view(config, *VIEW, src=space, uri=config_uri)
-    result = verify_kernel(resolved)
+    result = verify(resolved)
     assert result.ok, str(result)

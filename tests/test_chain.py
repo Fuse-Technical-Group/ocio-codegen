@@ -25,7 +25,7 @@ from ocio_codegen.addressing import (
     resolve_chain,
 )
 from ocio_codegen.ops import op_names
-from ocio_codegen.oracle import checked_settings, verify_kernel
+from ocio_codegen.oracle import checked_settings, verify
 
 CAMERA = "Log3G10 REDWideGamutRGB"
 WORKING = "ACEScg"
@@ -220,7 +220,7 @@ class TestKernel:
         [None, (GRADE, 1.5), (Grade(slope=(0.8, 0.9, 1.2), saturation=0.7), -2.0)],
     )
     def test_the_kernel_tracks_the_whole_chain(self, resolved, kernel, settings):
-        result = verify_kernel(resolved, kernel, settings=settings)
+        result = verify(resolved, kernel, settings=settings)
         assert result.ok, str(result)
 
     def test_a_kernel_takes_one_setting_per_argument(self, kernel):
