@@ -1,3 +1,20 @@
+# [0.11.0](https://github.com/Fuse-Technical-Group/ocio-codegen/compare/v0.10.0...v0.11.0) (2026-12-16)
+
+
+### Bug Fixes
+
+* **cli:** refuse a chain file that is not UTF-8 text ([53ef930](https://github.com/Fuse-Technical-Group/ocio-codegen/commit/53ef9303e2d13ae25c2db67792c563bb97bfe5e3))
+* **cli:** refuse a non-finite number in a chain file ([8d7aaed](https://github.com/Fuse-Technical-Group/ocio-codegen/commit/8d7aaed7684a3b301dc35934135935bfc17e2072))
+* **transpiler:** launch a property left unset at its default ([c6b70e2](https://github.com/Fuse-Technical-Group/ocio-codegen/commit/c6b70e21ccfb2373dbb472ad904d883c99c542c2))
+* **transpiler:** name a uniform the reference's shader lacks ([fbf91ac](https://github.com/Fuse-Technical-Group/ocio-codegen/commit/fbf91acfeda18a7439831794e51ba5d560e1b8c1))
+
+
+### Features
+
+* **api:** compile a chain of steps into one kernel ([4be7073](https://github.com/Fuse-Technical-Group/ocio-codegen/commit/4be7073c078e64cfe687a1a55a6e4ff221cb2b7e))
+* **cli:** compile a chain file with --chain ([0b7abb6](https://github.com/Fuse-Technical-Group/ocio-codegen/commit/0b7abb699a616288c0fced9ffe08e3700a037d58))
+* **transpiler:** take a config's dynamic properties as kernel arguments ([e063a98](https://github.com/Fuse-Technical-Group/ocio-codegen/commit/e063a98d8099c9de73e3c397d7fca6ecd45bd763))
+
 # [0.10.0](https://github.com/Fuse-Technical-Group/ocio-codegen/compare/v0.9.0...v0.10.0) (2026-12-16)
 
 
