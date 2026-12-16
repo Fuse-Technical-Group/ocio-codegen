@@ -15,14 +15,14 @@ import PyOpenColorIO as OCIO
 import pytest
 
 from ocio_codegen import emitters
-from ocio_codegen.addressing import enumerate_transforms
+from ocio_codegen.addressing import enumerate_requests
 from ocio_codegen.compiler import unsupported_ops
 from ocio_codegen.emitters import (
     REC2100_LUMA,
     REC2100_MIN_LUM,
     supported_ops,
 )
-from ocio_codegen.ops import op_label, op_names
+from ocio_codegen.ops import op_names
 from ocio_codegen.oracle import lattice, run_graph
 
 #: The two styles that share the ``FixedFunction`` class, as a refusal and the
@@ -94,9 +94,9 @@ def apply(config, compile_bare):
 def carrying_the_surround(config):
     """Every transform in the pinned config that carries the op, by endpoint."""
     return {
-        label: processor
-        for label, processor in enumerate_transforms(config)
-        if SURROUND in {op_label(op) for op in processor.createGroupTransform()}
+        label: resolved.processor
+        for label, resolved in enumerate_requests(config)
+        if SURROUND in op_names(resolved.processor)
     }
 
 

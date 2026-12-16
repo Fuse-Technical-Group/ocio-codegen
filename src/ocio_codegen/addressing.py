@@ -770,15 +770,6 @@ def enumerate_requests(
             )
 
 
-def enumerate_transforms(
-    config: OCIO.Config, reference: str | None = None, *, uri: str = ""
-) -> Iterator[tuple[str, OCIO.Processor]]:
-    """Yields the processor of each of `enumerate_requests`' transforms, under
-    the same label."""
-    for label, resolved in enumerate_requests(config, reference, uri=uri):
-        yield label, resolved.processor
-
-
 def _processor(
     config: OCIO.Config,
     transforms: Sequence[OCIO.Transform],

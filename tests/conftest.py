@@ -16,7 +16,7 @@ from ocio_codegen.addressing import (
     Chain,
     Conversion,
     Resolved,
-    enumerate_transforms,
+    enumerate_requests,
     load_config,
 )
 from ocio_codegen.compiler import compile_processor
@@ -235,8 +235,8 @@ def config_ops(config):
         if label not in found:
             found[label] = [
                 transform
-                for _, processor in enumerate_transforms(config)
-                for transform in processor.createGroupTransform()
+                for _, resolved in enumerate_requests(config)
+                for transform in resolved.processor.createGroupTransform()
                 if op_label(transform) == label
             ]
         return found[label]

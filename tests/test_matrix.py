@@ -14,7 +14,7 @@ import pytest
 from ocio_codegen import emitters
 from ocio_codegen.addressing import (
     METADATA_PREFIX,
-    enumerate_transforms,
+    enumerate_requests,
     resolve_colorspaces,
 )
 from ocio_codegen.builder import (
@@ -40,9 +40,9 @@ MATRIX_ONLY = 34
 def matrix_only(config):
     """Every transform in the pinned config built from ``Matrix`` alone."""
     return [
-        (label, processor)
-        for label, processor in enumerate_transforms(config)
-        if op_names(processor) == ["Matrix"]
+        (label, resolved.processor)
+        for label, resolved in enumerate_requests(config)
+        if op_names(resolved.processor) == ["Matrix"]
     ]
 
 

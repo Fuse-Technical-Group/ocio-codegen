@@ -12,7 +12,6 @@ from ocio_codegen.addressing import (
     DEFAULT_CONFIG,
     AddressError,
     enumerate_requests,
-    enumerate_transforms,
     load_config,
     reference_space,
     resolve_colorspaces,
@@ -160,8 +159,8 @@ def test_metadata_leaves_precision_to_a_later_workstream(config, config_uri):
     assert not any("precision" in key for key in resolved.metadata)
 
 
-def test_enumerate_transforms_yields_the_measured_census(config):
-    labels = [label for label, _ in enumerate_transforms(config)]
+def test_enumerate_requests_yields_the_measured_census(config):
+    labels = [label for label, _ in enumerate_requests(config)]
     assert len(labels) == 159
     assert len(set(labels)) == 159
 
@@ -185,13 +184,10 @@ def test_a_display_view_resolves_to_separate_endpoints(config, config_uri):
     assert resolved.endpoints == f"ACEScg -> {DISPLAY} / {VIEW}"
 
 
-def test_enumerate_requests_resolves_what_enumerate_transforms_walks(config):
+def test_enumerate_requests_resolves_each_transform_as_a_caller_names_it(config):
     """The sweep's requests carry their endpoints and their target's encoding,
     the way a request a caller names does, under the sweep's labels."""
     requests = list(enumerate_requests(config, uri=DEFAULT_CONFIG))
-    assert [label for label, _ in requests] == [
-        label for label, _ in enumerate_transforms(config)
-    ]
     reference = reference_space(config)
     label, first = requests[0]
     assert label == f"{first.source} -> ref"

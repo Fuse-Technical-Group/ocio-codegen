@@ -16,10 +16,10 @@ import PyOpenColorIO as OCIO
 import pytest
 
 from ocio_codegen import aces2, emitters
-from ocio_codegen.addressing import enumerate_transforms
+from ocio_codegen.addressing import enumerate_requests
 from ocio_codegen.compiler import unsupported_ops
 from ocio_codegen.emitters import supported_ops
-from ocio_codegen.ops import op_label
+from ocio_codegen.ops import op_names
 from ocio_codegen.oracle import lattice, run_graph
 
 #: How the registry, the census, and a refusal all spell this op.
@@ -57,9 +57,9 @@ def pixel(*channels):
 def carrying_the_op(config):
     """Every transform in the pinned config that carries the op, by endpoint."""
     return {
-        label: processor
-        for label, processor in enumerate_transforms(config)
-        if ACES in {op_label(op) for op in processor.createGroupTransform()}
+        label: resolved.processor
+        for label, resolved in enumerate_requests(config)
+        if ACES in op_names(resolved.processor)
     }
 
 
