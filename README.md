@@ -64,8 +64,8 @@ runtime is an optional extra:
 
 | Extra | Adds | Needed for |
 | --- | --- | --- |
-| `verify` | ONNX Runtime | Holding a graph against OCIO, with `--verify` or `verify` |
-| `cuda` | CUDA Python bindings and NVRTC | Compiling and running a kernel, with `--verify` |
+| `verify` | ONNX Runtime | Holding a graph against OCIO, with `--onnx` and `--verify` |
+| `cuda` | CUDA Python bindings and NVRTC | Compiling and running a kernel, with `--verify` or `verify` |
 | `bench` | `onnxruntime-gpu`, and `cuda` | Timing both artifacts under TensorRT or the CUDA provider |
 | `bench-rtx` | The TensorRT RTX provider, and `cuda` | Timing both artifacts under TensorRT RTX, on Linux |
 
@@ -491,12 +491,13 @@ transcendental functions aren't the CPU's math library. Both bounds are
 needed. These transforms cross zero, where a relative measure is
 meaningless, and they also reach 1e8, where an absolute one is.
 
-Coverage is asserted rather than sampled. Every transform in a config
-either verifies or is refused with a named op, and none is skipped. No
-sample is skipped either. Where a transform overflows float32, the graph
-has to return the same kind of answer the reference did, so `+inf` matches
-`+inf` and not `-inf`. A graph with no finite sample to compare doesn't
-verify at all.
+Coverage is asserted rather than sampled. `verify` transpiles every
+transform in a config and runs its kernel against OCIO on the GPU, so each
+transform either verifies or is refused naming what blocks it, and none is
+skipped. No sample is skipped either. Where a transform overflows float32,
+the kernel has to return the same kind of answer the reference did, so
+`+inf` matches `+inf` and not `-inf`. A kernel with no finite sample to
+compare doesn't verify at all.
 
 ```sh
 ocio-codegen verify [--config URI]
@@ -505,17 +506,10 @@ ocio-codegen verify [--config URI]
 Against the pinned ACES studio config, the result is **159 verified, 0
 refused, 0 failed, 0 skipped, 159 total**.
 
-On a machine with a GPU, the test suite runs every kernel on the device. It
-also runs every graph under the GPU execution provider the environment
-carries, and holds it to the kernel's tolerance. That provider is TensorRT
-RTX with the `bench-rtx` extra, and TensorRT or CUDA with the `bench`
-extra. Every node runs on the GPU, and the CUDA provider computes in full
-float32. Under TensorRT RTX and TensorRT, all 159 graphs agree. The CUDA
-provider has no kernel for `Atan`, the hue angle in each ACES 2.0 view. So
-it refuses those 24 graphs, and the other 135 agree. The `gpu` workflow
-runs these tests, and the kernel's, on a self-hosted GPU runner. It runs
-for every pull request from a branch of this repository, and for every push
-to `main`.
+On a machine with a GPU, the test suite runs every kernel on the device.
+The `gpu` workflow runs it on a self-hosted GPU runner, for every pull
+request from a branch of this repository and for every push to `main`.
+Without a device, the suite still compiles all 159 kernels with NVRTC.
 
 The suite also renders one ACES 2.0 view from each of the config's 18 log
 encodings. The kernel agrees from all 18. The graph disagrees from 11 of

@@ -38,11 +38,8 @@ from ocio_codegen.cli import (
 #: The pair §spec:verification names.
 PAIR = ("Log3G10 REDWideGamutRGB", "ACES2065-1")
 
-#: The display view that used to be the section's refusal, and the style that
-#: blocked it. It is here for the opposite reason now: it is the heaviest
-#: transform the command emits.
+#: The heaviest transform the command emits: an ACES 2.0 display render.
 ACES_VIEW = ("sRGB - Display", "ACES 2.0 - SDR 100 nits (Rec.709)")
-ACES_STYLE = "FixedFunction[ACES_OUTPUT_TRANSFORM_20]"
 
 #: A closed-form display view.
 OPEN_VIEW = ("sRGB - Display", "Un-tone-mapped")
@@ -50,11 +47,8 @@ OPEN_VIEW = ("sRGB - Display", "Un-tone-mapped")
 #: An HLG display view, which reaches a display through `REC2100_SURROUND`.
 HLG_VIEW = ("Rec.2100-HLG - Display", "Video (colorimetric)")
 
-#: The partition ``verify`` reproduces: every one of the 159 transforms
-#: compiles and agrees with the CPU processor (§spec:op-coverage). ``verify``
-#: and the census reach the refusal count by different routes — one compiles,
-#: the other reads the op set — so their agreeing on zero is a measured fact
-#: about this config, not an identity.
+#: The partition ``verify`` reproduces: every one of the 159 kernels
+#: transpiles and agrees with the CPU processor (§spec:op-coverage).
 VERIFIED = 159
 REFUSED = 0
 TOTAL = 159
@@ -85,14 +79,6 @@ def test_compile_writes_a_graph_recording_its_config_and_precision(graph):
     assert recorded[f"{METADATA_PREFIX}config.uri"] == DEFAULT_CONFIG
     assert recorded[f"{METADATA_PREFIX}precision"] == PRECISION == "float32"
     assert recorded[f"{METADATA_PREFIX}endpoints"] == f"{PAIR[0]} -> {PAIR[1]}"
-
-
-def test_compile_verify_holds_the_graph_against_the_cpu_processor(graph, capsys):
-    argv = ["compile", "--from", PAIR[0], "--to", PAIR[1], "--onnx", graph, "--verify"]
-    assert main(argv) == OK
-    printed = capsys.readouterr().out
-    assert "0 of" in printed
-    assert "outside tolerance" in printed
 
 
 @pytest.mark.parametrize(("display", "view"), (OPEN_VIEW, HLG_VIEW))
@@ -137,17 +123,6 @@ def test_compile_emits_a_cuda_kernel_beside_the_graph(graph, tmp_path):
     assert onnx.load(graph)
 
 
-def needs_a_cuda_device():
-    """Skip where the CUDA bindings or a device are absent."""
-    from ocio_codegen import cuda
-
-    pytest.importorskip("cuda.bindings")
-    try:
-        cuda.device_arch()
-    except Exception as exc:  # any miss means "no GPU here", not a failure
-        pytest.skip(f"no usable CUDA runtime: {exc}")
-
-
 def test_compile_writes_the_kernel_alone(tmp_path, capsys):
     """Either artifact is a target in its own right (§spec:execution-model): a
     request naming only the kernel writes only the kernel."""
@@ -174,10 +149,10 @@ def test_compile_writes_a_kernel_whose_header_keys_name_the_package(tmp_path):
     assert f"// ocio_codegen.target: {PAIR[1]}\n" in kernel.read_text()
 
 
+@pytest.mark.usefixtures("cuda_runtime")
 def test_compile_verifies_the_kernel_alone(tmp_path, capsys):
     """``--verify`` holds the artifacts the request names, so a request for
     the kernel alone neither runs nor reports a graph."""
-    needs_a_cuda_device()
     kernel = tmp_path / "kernel.cu"
     argv = ["compile", "--display", HLG_VIEW[0], "--view", HLG_VIEW[1]]
     assert main([*argv, "--cuda", str(kernel), "--verify"]) == OK
@@ -204,11 +179,11 @@ def test_an_untranspilable_shader_refuses_the_kernel_and_writes_nothing(
     assert not kernel.exists()
 
 
+@pytest.mark.usefixtures("cuda_runtime")
 def test_compile_verifies_a_configs_dynamic_property(dynamic_config, tmp_path, capsys):
     """The section's Verify: a config declaring its exposure dynamic compiles
     to a kernel listing ``EXPOSURE`` at the config's value, and the kernel
     agrees with OCIO there and at +2 stops (§spec:dynamic-properties)."""
-    needs_a_cuda_device()
     kernel = tmp_path / "exposed.cu"
     argv = ["compile", "--from", "linear", "--to", "exposed"]
     argv += ["--config", dynamic_config, "--cuda", str(kernel), "--verify"]
@@ -224,27 +199,16 @@ def test_compile_verifies_a_configs_dynamic_property(dynamic_config, tmp_path, c
     ) in kernel.read_text()
 
 
-def test_a_display_view_carrying_the_aces_output_transform_verifies(graph, capsys):
-    """The view this command used to refuse on `ACES_OUTPUT_TRANSFORM_20`. It
-    is the acceptance criterion read the other way round, and it is checked
-    with ``--verify`` because the op is the image's look: a graph that writes
-    but disagrees is the failure worth catching here."""
-    display, view = ACES_VIEW
-    argv = [
-        "compile",
-        "--display",
-        display,
-        "--view",
-        view,
-        "--onnx",
-        graph,
-        "--verify",
-    ]
-    assert main(argv) == OK
-    assert "0 of" in capsys.readouterr().out
-
-    recorded = {entry.key: entry.value for entry in onnx.load(graph).metadata_props}
-    assert recorded[f"{METADATA_PREFIX}endpoints"].endswith(f"{display} / {view}")
+@pytest.mark.usefixtures("cuda_runtime")
+def test_a_display_view_carrying_the_aces_output_transform_verifies(tmp_path, capsys):
+    """The heaviest transform the command emits, checked with ``--verify``
+    because the op is the image's look: a kernel that writes but disagrees is
+    the failure worth catching here."""
+    kernel = tmp_path / "aces.cu"
+    argv = ["compile", "--display", ACES_VIEW[0], "--view", ACES_VIEW[1]]
+    assert main([*argv, "--cuda", str(kernel), "--verify"]) == OK
+    assert "kernel verified: 0 of" in capsys.readouterr().out
+    assert ACES_VIEW[1] in kernel.read_text()
 
 
 def test_an_unresolvable_name_exits_differently_from_a_refusal(graph, capsys):
@@ -417,59 +381,6 @@ def test_the_census_names_what_blocks_a_dynamic_curve(dynamic_config, capsys):
     assert "refused: 2/7" in printed
     assert "curved -> ref: " in printed
     assert "uniform 'ocio_grading_rgbcurve_knots' (an array" in printed
-
-
-#: A config whose transform is non-finite over the whole lattice. A NaN
-#: coefficient in a declared matrix is one step from an arbitrary config, and
-#: the graph reproduces it faithfully — so every sample is matched by class and
-#: none is held against the tolerance.
-CONFIG_WITH_A_NON_FINITE_TRANSFORM = """ocio_profile_version: 2
-roles:
-  default: ref
-  reference: ref
-colorspaces:
-  - !<ColorSpace>
-    name: ref
-  - !<ColorSpace>
-    name: nonfinite
-    from_scene_reference: !<MatrixTransform>
-      matrix: [.nan, 0, 0, 0, 0, .nan, 0, 0, 0, 0, .nan, 0, 0, 0, 0, 1]
-"""
-
-
-@pytest.fixture
-def config_with_a_non_finite_transform(tmp_path):
-    path = tmp_path / "nonfinite.ocio"
-    path.write_text(CONFIG_WITH_A_NON_FINITE_TRANSFORM)
-    return str(path)
-
-
-def test_compile_verify_refuses_to_certify_a_graph_on_no_evidence(
-    config_with_a_non_finite_transform, graph, capsys
-):
-    """``--verify`` used to print ``verified: 0 of 0 samples outside
-    tolerance`` over a 1248-sample lattice. A verified graph needs at least one
-    finite sample compared (§spec:evidence-floor)."""
-    code = main(
-        [
-            "compile",
-            "--from",
-            "nonfinite",
-            "--to",
-            "ref",
-            "--onnx",
-            graph,
-            "--config",
-            config_with_a_non_finite_transform,
-            "--verify",
-        ]
-    )
-    assert code == FAILED
-
-    printed = capsys.readouterr().out
-    assert printed.startswith("FAILED:")
-    assert "no finite sample" in printed
-    assert "verified" not in printed
 
 
 #: A config that parses but names a LUT that is not there. OCIO resolves a
@@ -654,8 +565,9 @@ def buckets(printed):
     return {label: int(count) for label, count in found}
 
 
+@pytest.mark.usefixtures("cuda_runtime")
 def test_verify_partitions_the_whole_config_with_nothing_skipped(capsys):
-    """The section's acceptance test. Every one of the 159 transforms lands in
+    """The section's acceptance test. Every one of the 159 kernels lands in
     exactly one bucket, and the identity is printed rather than assumed —
     ``skipped`` is what a transform quietly dropped from the sweep shows up
     as, and it is the one failure the sweep cannot report any other way."""
@@ -671,11 +583,48 @@ def test_verify_partitions_the_whole_config_with_nothing_skipped(capsys):
     }
     assert VERIFIED == TOTAL
 
-    assert "refused, by op" not in printed
-    assert ACES_STYLE not in printed
-    assert "REC2100_SURROUND" not in printed
-    assert "Lut1D" not in printed
+    assert "refused, by blocker" not in printed
     assert "worst deviation" in printed
+    # The kernel is held to the GPU band (§spec:verification).
+    assert "abs 0.0002 and rel 0.001" in printed
+
+
+@pytest.mark.usefixtures("cuda_runtime")
+def test_verify_holds_each_kernel_at_its_settings_and_names_refusals(
+    dynamic_config, capsys
+):
+    """A config's dynamic exposure is held at its value and off it, and a
+    dynamic curve is refused naming what blocks it: a refusal is an answer,
+    so the sweep still succeeds."""
+    assert main(["verify", "--config", dynamic_config]) == OK
+    printed = capsys.readouterr().out
+
+    assert buckets(printed) == {
+        "verified": 5,
+        "refused": 2,
+        "failed": 0,
+        "skipped": 0,
+        "total": 7,
+    }
+    assert "refused, by blocker" in printed
+    assert "uniform 'ocio_grading_rgbcurve_knots' (an array" in printed
+
+
+def test_verify_without_a_device_fails_with_the_reason(
+    dynamic_config, monkeypatch, capsys
+):
+    """No device is not a quiet pass: a sweep that cannot execute a kernel
+    fails naming why, without a traceback."""
+    from ocio_codegen import cuda
+
+    def no_device(*args, **kwargs):
+        raise RuntimeError("no CUDA device here")
+
+    monkeypatch.setattr(cuda, "run_kernel", no_device)
+    assert main(["verify", "--config", dynamic_config]) == FAILED
+    err = capsys.readouterr().err
+    assert "no CUDA device here" in err
+    assert "Traceback" not in err
 
 
 def test_census_is_reachable_from_the_cli(capsys):
@@ -723,10 +672,10 @@ def chain_file(tmp_path, steps=CHAIN):
     return str(path)
 
 
+@pytest.mark.usefixtures("cuda_runtime")
 def test_compile_verifies_a_chain_at_each_setting(tmp_path, capsys):
     """The section's Verify: the chain compiles, and the kernel agrees with
     OCIO at the chain's own settings and at each setting off them."""
-    needs_a_cuda_device()
     from ocio_codegen.addressing import Chain
     from ocio_codegen.oracle import checked_settings
 

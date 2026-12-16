@@ -44,7 +44,7 @@ from ocio_codegen.addressing import (
     resolve_display_view,
 )
 from ocio_codegen.builder import parameters
-from ocio_codegen.compiler import compile_processor, unsupported_ops
+from ocio_codegen.compiler import compile_processor
 from ocio_codegen.transpiler import UnsupportedOpError
 
 #: Exit codes. The two refusals are distinct because they call for different
@@ -110,10 +110,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     sweep = subcommands.add_parser(
         "verify",
-        help="hold every transform in a config against OCIO's CPU processor",
+        help="hold every transform's kernel against OCIO's CPU processor",
         description=(
-            "Compile every transform in a config and hold it against OCIO's "
-            "CPU processor, or report it refused by name. Nothing is skipped."
+            "Transpile every transform in a config and run its kernel against "
+            "OCIO's CPU processor, or report it refused by name. Nothing is "
+            "skipped. Needs a CUDA device."
         ),
     )
     _add_config(sweep)
@@ -447,45 +448,50 @@ def _report_parameters(model: onnx.ModelProto) -> None:
 
 
 def _verify(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
-    """Compile and verify a whole config, partitioning every transform.
+    """Transpile every transform in a config and hold each kernel against the
+    oracle, partitioning every transform.
 
-    Every transform lands in exactly one bucket. The summary prints the count
-    that landed in none rather than trusting that none did: a transform
-    quietly dropped from the sweep is the one failure the sweep cannot report
-    any other way (§spec:verification).
+    Each kernel is held at the settings `oracle.checks` lists, so a config's
+    dynamic property is verified across its range rather than at its value
+    (§spec:dynamic-properties). Every transform lands in exactly one bucket.
+    The summary prints the count that landed in none rather than trusting
+    that none did: a transform quietly dropped from the sweep is the one
+    failure the sweep cannot report any other way (§spec:verification).
     """
-    from ocio_codegen.oracle import TOLERANCE, verify
+    from ocio_codegen.oracle import GPU_TOLERANCE, checks, verify_kernel
 
     config = load_config(args.config)
     reference = reference_space(config)
 
     verified: list[str] = []
-    refusals: list[tuple[str, list[str]]] = []
+    refusals: list[tuple[str, tuple[str, ...]]] = []
     failures: list[str] = []
     worst_abs = worst_rel = 0.0
     total = 0
 
     for label, request in enumerate_requests(config, reference, uri=args.config):
         total += 1
-        refused = unsupported_ops(request.processor)
-        if refused:
-            refusals.append((label, refused))
-            continue
-
+        failure = None
         try:
-            result = verify(request, compile_processor(request))
-        except UnsupportedOpError as exc:
-            # An emitter refused a parameter rather than an op type, which the
-            # check above cannot see. Still a refusal, not a failure.
-            refusals.append((label, [str(exc)]))
+            kernel = transpiler.transpile(request)
+            for settings in checks(request, kernel):
+                result = verify_kernel(request, kernel, settings=settings)
+                worst_abs = max(worst_abs, result.max_abs)
+                worst_rel = max(worst_rel, result.max_rel)
+                if not result.ok:
+                    failure = f"{label}{_at(kernel, settings)}: {result}"
+                    break
+        except UnsupportedOpError as refusal:
+            refusals.append((label, refusal.blockers))
             continue
-
-        worst_abs = max(worst_abs, result.max_abs)
-        worst_rel = max(worst_rel, result.max_rel)
-        if not result.ok:
-            failures.append(f"{label}: {result}")
-        else:
+        except (ImportError, RuntimeError) as exc:
+            # No device is not a quiet pass: a sweep that cannot execute a
+            # kernel reports why rather than a partition it never measured.
+            return _refuse(exc, FAILED)
+        if failure is None:
             verified.append(label)
+        else:
+            failures.append(failure)
 
     for failure in failures:
         print(failure, file=sys.stderr)
@@ -505,18 +511,18 @@ def _verify(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
         print(f"{label + ':':10}{count:>3d}")
 
     if refusals:
-        print("\nrefused, by op (a transform may carry more than one):")
-        for op, count in census.group_by_blocker(refusals):
-            print(f"  {count:5d}  {op}")
+        print("\nrefused, by blocker (a transform may carry more than one):")
+        for blocker, count in census.group_by_blocker(refusals):
+            print(f"  {count:5d}  {blocker}")
 
     print(
-        f"\nworst deviation over the {compiled} compiled transforms: "
+        f"\nworst deviation over the {compiled} compiled kernels: "
         f"abs {worst_abs:.3g}, rel {worst_rel:.3g}"
     )
     print(
-        f"  every sample held the looser of abs {TOLERANCE.absolute:g} and rel "
-        f"{TOLERANCE.relative:g},\n  which is why neither figure above is a "
-        "bound on its own (§spec:verification)"
+        f"  every sample held the looser of abs {GPU_TOLERANCE.absolute:g} and "
+        f"rel {GPU_TOLERANCE.relative:g},\n  which is why neither figure above "
+        "is a bound on its own (§spec:verification)"
     )
 
     return FAILED if failures or skipped else OK
