@@ -1,3 +1,24 @@
+# [0.12.0](https://github.com/Fuse-Technical-Group/ocio-codegen/compare/v0.11.0...v0.12.0) (2026-12-16)
+
+
+### Bug Fixes
+
+* **bench:** time the kernel on the device with CUDA events ([0a87069](https://github.com/Fuse-Technical-Group/ocio-codegen/commit/0a87069fbec7c80770d8568e52fd4d93f81ce74f))
+* **breakpoints:** read a suffixed limit literal off the shader ([bf13c72](https://github.com/Fuse-Technical-Group/ocio-codegen/commit/bf13c7291631066fc31b54a2a5a21ca9ac44ed03))
+* **breakpoints:** read the gamut compressor's limit off OCIO's shader ([58b6c08](https://github.com/Fuse-Technical-Group/ocio-codegen/commit/58b6c0832450a56e281e33233111c162bd93f7dd))
+* **census:** refuse a transform OCIO fails on, and count its textures once ([9eedc35](https://github.com/Fuse-Technical-Group/ocio-codegen/commit/9eedc35f512c037dc5f86cded394e32878215357))
+* **cli:** fail one kernel's error without ending the sweep ([b2d74a8](https://github.com/Fuse-Technical-Group/ocio-codegen/commit/b2d74a83c14215f386c9d05df89e552175e6d7f2))
+* **transpiler:** refuse a static grading curve by name ([c7ea3f9](https://github.com/Fuse-Technical-Group/ocio-codegen/commit/c7ea3f9b219de2a95ca2b864b4c9b0dcedd4d604))
+* **transpiler:** write non-finite coefficients as CUDA expressions ([785d2b9](https://github.com/Fuse-Technical-Group/ocio-codegen/commit/785d2b91daad1a0c9cdcdd6b067c93d79e9ce8b7))
+
+
+### Features
+
+* **bench:** time the kernel alone and name the driver and NVRTC ([e39d449](https://github.com/Fuse-Technical-Group/ocio-codegen/commit/e39d449c71090c9cf18e32631143caef8174bad6))
+* **census:** report the transpiler's verdict per transform ([4b32dfb](https://github.com/Fuse-Technical-Group/ocio-codegen/commit/4b32dfbc366558c9ddf4a81720c2d1beb7ed09b6))
+* **cli:** verify sweeps each kernel against the oracle ([e19f0bb](https://github.com/Fuse-Technical-Group/ocio-codegen/commit/e19f0bbc13b2daf32875afa361e73cb9f3da5a70))
+* **oracle:** report a comparison's margin against the tolerance ([138463e](https://github.com/Fuse-Technical-Group/ocio-codegen/commit/138463eb594a9400bc41f31054bc4202a907c49a))
+
 # [0.11.0](https://github.com/Fuse-Technical-Group/ocio-codegen/compare/v0.10.0...v0.11.0) (2026-12-16)
 
 
