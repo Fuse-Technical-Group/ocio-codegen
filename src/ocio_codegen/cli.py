@@ -382,13 +382,11 @@ def _at(kernel: transpiler.Kernel, settings) -> str:
         return ""
     if settings is None:
         return " at the chain's own settings"
-    values = (
-        transpiler.argument_values(argument, setting)
-        for argument, setting in zip(kernel.arguments, settings, strict=True)
-    )
     return " at " + ", ".join(
         f"{argument.name}={' '.join(f'{v:g}' for v in value)}"
-        for argument, value in zip(kernel.arguments, values, strict=True)
+        for argument, value in zip(
+            kernel.arguments, kernel.values(settings), strict=True
+        )
     )
 
 

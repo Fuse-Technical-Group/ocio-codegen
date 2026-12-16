@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import dataclasses
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Any
 
 import numpy as np
@@ -484,6 +484,24 @@ class Kernel:
             if entry.precision == precision:
                 return entry.name
         raise ValueError(f"no {precision!r} entry point; name one of {PRECISIONS}")
+
+    def values(self, settings: Sequence[Any] | None = None) -> list[tuple[float, ...]]:
+        """Returns each live argument's value, in launch order: its entry of
+        ``settings`` laid out as the argument is, or its default when
+        ``settings`` is ``None``. Raises ``ValueError`` when ``settings``
+        holds a different count."""
+        if settings is None:
+            return [argument.default for argument in self.arguments]
+        if len(settings) != len(self.arguments):
+            names = ", ".join(argument.name for argument in self.arguments) or "none"
+            raise ValueError(
+                f"this kernel takes {len(self.arguments)} live settings, one per "
+                f"argument ({names}), given {len(settings)}"
+            )
+        return [
+            argument_values(argument, setting)
+            for argument, setting in zip(self.arguments, settings, strict=True)
+        ]
 
 
 def _entry_name(precision: str, arguments: tuple[Argument, ...]) -> str:

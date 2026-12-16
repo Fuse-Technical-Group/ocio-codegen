@@ -16,7 +16,7 @@ from typing import Any
 
 import numpy as np
 
-from ocio_codegen.transpiler import CHANNELS, Kernel, argument_values
+from ocio_codegen.transpiler import CHANNELS, Kernel
 
 __all__ = [
     "compile_cubin",
@@ -140,19 +140,7 @@ def run_kernel(
     for an exposure — and each argument runs at its default when it is
     ``None``. Raises ``ValueError`` when ``settings`` holds a different count.
     """
-    if settings is None:
-        values = [argument.default for argument in kernel.arguments]
-    elif len(settings) != len(kernel.arguments):
-        names = ", ".join(argument.name for argument in kernel.arguments) or "none"
-        raise ValueError(
-            f"this kernel takes {len(kernel.arguments)} live settings, one per "
-            f"argument ({names}), given {len(settings)}"
-        )
-    else:
-        values = [
-            argument_values(argument, setting)
-            for argument, setting in zip(kernel.arguments, settings, strict=True)
-        ]
+    values = kernel.values(settings)
     from cuda.bindings import driver as cu
 
     shape = np.shape(samples)
