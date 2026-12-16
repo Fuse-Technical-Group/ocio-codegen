@@ -588,26 +588,32 @@ class Resolved:
         run of definitions between them, and the live steps themselves, in
         chain order (§spec:chain). OCIO optimizes within a segment and never
         across a live step."""
-        return self._segments
+        return tuple(segment for _, segment in self._segments)
+
+    def segment_starts(self) -> tuple[int, ...]:
+        """Returns the index in the chain's steps of each segment's first
+        step, in `segments`' order."""
+        return tuple(start for start, _ in self._segments)
 
     @functools.cached_property
-    def _segments(self) -> tuple[OCIO.Processor | LiveStep, ...]:
-        """Returns `segments`' answer, built once per chain."""
+    def _segments(self) -> tuple[tuple[int, OCIO.Processor | LiveStep], ...]:
+        """Returns `segments`' answer, each beside its first step's index,
+        built once per chain."""
         if not self.chain.live:
             # One run covering the whole chain is the processor already built.
-            return (self.processor,)
-        segments: list[OCIO.Processor | LiveStep] = []
+            return ((0, self.processor),)
+        segments: list[tuple[int, OCIO.Processor | LiveStep]] = []
         run: list[OCIO.Transform] = []
-        for step in self.chain.steps:
+        for position, step in enumerate(self.chain.steps):
             if isinstance(step, LIVE_STEPS):
                 if run:
-                    segments.append(self._run(run))
+                    segments.append((position - len(run), self._run(run)))
                     run = []
-                segments.append(step)
+                segments.append((position, step))
             else:
                 run.append(step.transform())
         if run:
-            segments.append(self._run(run))
+            segments.append((len(self.chain.steps) - len(run), self._run(run)))
         return tuple(segments)
 
 

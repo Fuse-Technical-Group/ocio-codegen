@@ -881,10 +881,9 @@ def transpile(resolved: Resolved) -> Kernel:
     steps = resolved.chain.steps
     # Each segment's properties belong to the first step of its run.
     starts = [
-        i
-        for i, step in enumerate(steps)
-        if not isinstance(step, LIVE_STEPS)
-        and (i == 0 or isinstance(steps[i - 1], LIVE_STEPS))
+        start
+        for start, segment in zip(resolved.segment_starts(), segments, strict=True)
+        if isinstance(segment, OCIO.Processor)
     ]
     properties = [_property_arguments(d, i) for d, i in zip(descs, starts, strict=True)]
     step_arguments = _arguments(steps)
