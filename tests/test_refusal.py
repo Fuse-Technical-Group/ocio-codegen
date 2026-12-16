@@ -58,12 +58,13 @@ CROWDED_OPS = ["GradingPrimary", "GradingTone"]
 def bare(config):
     """Resolve a transform a test built rather than a config supplied."""
 
-    def bare(transform, endpoints="bare"):
+    def bare(transform, source="bare", target="bare"):
         return Resolved(
             processor=config.getProcessor(transform),
             config_name=config.getName(),
             config_uri=DEFAULT_CONFIG,
-            endpoints=endpoints,
+            source=source,
+            target=target,
         )
 
     return bare

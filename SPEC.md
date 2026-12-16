@@ -47,10 +47,10 @@ world.
 | Policy apart from mechanism | the CUDA bindings load lazily, inside the functions that compile or execute a kernel; the CLI alone writes artifacts | review |
 | Dependencies point inward | core modules never import the CLI | review |
 | Replaceable boundaries | one lazy import site per execution API | review |
-| Isolated side effects | transpiling works on the shader text and tables OCIO hands over, as plain values | review |
+| Isolated side effects | transpiling works on the shader text and tables OCIO hands over, as plain values, in a module apart from compiling and launching | `test_package.py` |
 | Explicit domain | frozen dataclasses: `Resolved`, `Grade`, `Tolerance`, `Comparison`, `Census`, the chain and its steps (§spec:chain), and the kernel record (§spec:cuda-kernel) | review |
 | One source of truth | the transpiler's refusal alone decides what compiles (§spec:op-coverage) | review |
-| Grouped by reason to change | a module per concern: addressing, oracle, CUDA, census, bench | review |
+| Grouped by reason to change | a module per concern: addressing, transpiler, CUDA, oracle, census, bench; the transpiler and `cuda` import neither the oracle nor the graph's modules | `test_package.py` |
 | Explicit wiring | the CLI and the public API resolve a request and pass it down | review |
 
 **Entry points**: the `ocio-codegen` command (`compile`, `verify`, `census`,
@@ -64,8 +64,9 @@ through the CLI.
 **Checkers**: the `python` job in `quality.yml` runs `tools/ci.sh`, which
 runs `ruff check`, `ruff format --check` and pytest. The `gpu` workflow
 runs the same suite on a self-hosted GPU runner (§spec:verification). No
-type checker or import contract runs, so every principle above rests on
-review, and no baseline of known violations exists.
+type checker or import-linter contract runs, so every principle above
+rests on review, except the kernel modules' imports, which `test_package.py`
+reads off their source. No baseline of known violations exists.
 
 **Recorded gaps**:
 
@@ -76,16 +77,11 @@ review, and no baseline of known violations exists.
   a live parameter at its stored default (issue #46) — retire with it.
 - OCIO is called from several modules, so no test runs the transpiler or
   the ACES 2.0 table reader without OCIO.
-- `cuda` imports the oracle, so kernel generation depends on the
-  verification harness, and one module holds transpiling, compiling and
-  launching, so a change to one risks the others.
 - `__version__` is set in the package root before its imports because
-  `addressing` reads it, so reordering those imports breaks startup.
-- `Resolved.endpoints` is formatted text, and the grade style is a string
-  defined in two modules, so callers re-parse text and the two definitions
-  can drift.
-- `verify` in the CLI builds its request by hand and drops the target's
-  encoding, so its artifacts carry different metadata from `compile`'s.
+  `addressing` and `transpiler` read it, so reordering those imports breaks
+  startup.
+- The grade style is a string defined in two modules, so the two
+  definitions can drift.
 - `census` prints from the library, so its report is unavailable without
   standard output.
 - When a log decode overflows float32, OCIO answers 0 because its 4x4

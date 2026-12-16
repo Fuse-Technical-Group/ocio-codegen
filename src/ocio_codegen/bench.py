@@ -22,12 +22,12 @@ from collections.abc import Callable, Iterable
 import numpy as np
 import onnx
 
-from ocio_codegen import cuda
+from ocio_codegen import cuda, transpiler
 from ocio_codegen.addressing import Resolved
-from ocio_codegen.builder import CHANNELS, IMAGE_SHAPE
+from ocio_codegen.builder import IMAGE_SHAPE
 from ocio_codegen.compiler import compile_processor
-from ocio_codegen.emitters import UnsupportedOpError
 from ocio_codegen.gpu_runtime import GpuRuntime
+from ocio_codegen.transpiler import CHANNELS, UnsupportedOpError
 
 #: The frame a consumer's real-time pipeline most often carries: UHD.
 DEFAULT_SIZE = (3840, 2160)
@@ -144,16 +144,18 @@ class KernelTimer:
     def __init__(self, image: np.ndarray) -> None:
         self._planes = np.ascontiguousarray(np.reshape(image, (CHANNELS, -1)))
 
-    def __call__(self, source: str) -> float:
-        """Returns the kernel's median frame time in milliseconds."""
+    def __call__(self, kernel: transpiler.Kernel) -> float:
+        """Returns the kernel's median frame time in milliseconds, with each
+        live argument at its default."""
         count = self._planes.shape[1]
+        values = [argument.default for argument in kernel.arguments]
         with (
-            cuda.loaded(source, cuda.entry_name("f32")) as kernel,
+            cuda.loaded(kernel.code, kernel.entry("f32")) as function,
             cuda.device_planes(self._planes) as (d_in, d_out),
         ):
 
             def run() -> None:
-                cuda.launch(kernel, d_in, d_out, count)
+                cuda.launch(function, d_in, d_out, count, values)
                 cuda.synchronize()
 
             return median_ms(run)
@@ -162,7 +164,7 @@ class KernelTimer:
 def measure(
     resolved: Resolved,
     graph: Callable[[onnx.ModelProto], float],
-    kernel: Callable[[str], float],
+    kernel: Callable[[transpiler.Kernel], float],
 ) -> Cost:
     """Returns both artifacts' frame times for ``resolved``, with a refusal in
     place of either the compiler will not emit."""
@@ -173,7 +175,7 @@ def measure(
     except UnsupportedOpError as exc:
         refusals["graph"] = str(exc)
     try:
-        times["kernel"] = kernel(cuda.kernel_source(resolved))
+        times["kernel"] = kernel(transpiler.transpile(resolved))
     except UnsupportedOpError as exc:
         refusals["kernel"] = str(exc)
     return Cost(

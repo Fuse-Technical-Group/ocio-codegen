@@ -17,9 +17,9 @@ from onnx import TensorProto, helper, numpy_helper
 
 from ocio_codegen.addressing import METADATA_PREFIX
 
-#: The emitted graph carries three channels; alpha bypasses it rather than
-#: flowing through identity arithmetic (§spec:emitted-graph).
-CHANNELS = 3
+# Re-exported: the graph carries the kernel's three channels, and alpha
+# bypasses both (§spec:execution-model).
+from ocio_codegen.transpiler import CHANNELS
 
 #: The graph's interface: channels-first, batch and spatial dimensions free,
 #: so one graph serves every resolution (§spec:emitted-graph).

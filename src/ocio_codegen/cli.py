@@ -15,19 +15,20 @@ parsing text.
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import sys
 from collections.abc import Sequence
 
 import onnx
 import PyOpenColorIO as OCIO
 
-from ocio_codegen import __version__, census
+from ocio_codegen import __version__, census, transpiler
 from ocio_codegen.addressing import (
     DEFAULT_CONFIG,
     GRADE_STYLES,
     AddressError,
     Resolved,
-    enumerate_transforms,
+    enumerate_requests,
     load_config,
     reference_space,
     resolve_colorspaces,
@@ -35,7 +36,7 @@ from ocio_codegen.addressing import (
 )
 from ocio_codegen.builder import parameters
 from ocio_codegen.compiler import compile_processor, unsupported_ops
-from ocio_codegen.emitters import UnsupportedOpError
+from ocio_codegen.transpiler import UnsupportedOpError
 
 #: Exit codes. The two refusals are distinct because they call for different
 #: responses: one is a typo, the other is a workstream.
@@ -243,22 +244,18 @@ def _compile(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
             "name an artifact to write: --onnx for the graph, --cuda for the kernel"
         )
     resolved = _resolve(parser, args)
-    # Each artifact is compiled only when requested (§spec:emitted-graph), so
+    # Each artifact is compiled only when requested (§spec:execution-model), so
     # a request for the kernel alone never depends on the graph's emitters.
     model = compile_processor(resolved) if args.onnx else None
 
     # Generated before anything verifies or writes, so a shader the
     # transpiler refuses leaves both paths unwritten (§spec:cuda-kernel).
-    source = None
-    if args.cuda:
-        from ocio_codegen import cuda
-
-        source = cuda.kernel_source(resolved)
+    kernel = transpiler.transpile(resolved) if args.cuda else None
 
     if args.verify:
         # The oracle executes a graph, which needs a runtime; compiling does
         # not, so the import stays inside the branch that uses it.
-        from ocio_codegen.oracle import verify
+        from ocio_codegen.oracle import verify, verify_kernel
 
         if model is not None:
             for result in _held(verify, resolved, model):
@@ -266,25 +263,25 @@ def _compile(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
                 if not result.ok:
                     return FAILED
 
-        if source is not None:
+        if kernel is not None:
             # No device is not a quiet pass: a caller asking for a verified
             # kernel on a machine that cannot execute one gets an answer.
             try:
-                kernels = _held(cuda.verify, resolved, source)
+                results = _held(verify_kernel, resolved, kernel)
             except (ImportError, RuntimeError) as exc:
                 return _refuse(exc, FAILED)
-            for kernel in kernels:
-                verdict = "kernel verified" if kernel.ok else "kernel FAILED"
-                print(f"{verdict}: {kernel}")
-                if not kernel.ok:
+            for result in results:
+                verdict = "kernel verified" if result.ok else "kernel FAILED"
+                print(f"{verdict}: {result}")
+                if not result.ok:
                     return FAILED
 
     if model is not None:
         onnx.save(model, args.onnx)
         print(f"wrote {args.onnx}")
-    if source is not None:
+    if kernel is not None:
         with open(args.cuda, "w") as artifact:
-            artifact.write(source)
+            artifact.write(kernel.code)
         print(f"wrote {args.cuda}")
     if model is not None:
         _report_parameters(model)
@@ -296,12 +293,12 @@ def _compile(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
 DOUBLED_EXPOSURE = "ExposureContrast (a second exposure requested)"
 
 
-def _held(verify, resolved: Resolved, model=None) -> list:
+def _held(verify, resolved: Resolved, artifact=None) -> list:
     """Returns ``resolved`` held against the oracle: once, or at each of
     `EXPOSURE_CHECKS` when it leads with a live exposure. ``verify`` is passed
     in because the oracle loads lazily."""
     checks = EXPOSURE_CHECKS if resolved.exposure else (None,)
-    return [verify(resolved, model, exposure=stops) for stops in checks]
+    return [verify(resolved, artifact, exposure=stops) for stops in checks]
 
 
 def _report_parameters(model: onnx.ModelProto) -> None:
@@ -340,21 +337,15 @@ def _verify(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
     worst_abs = worst_rel = 0.0
     total = 0
 
-    for label, processor in enumerate_transforms(config, reference, uri=args.config):
+    for label, request in enumerate_requests(config, reference, uri=args.config):
         total += 1
-        refused = unsupported_ops(processor)
+        refused = unsupported_ops(request.processor)
         if refused:
             refusals.append((label, refused))
             continue
 
         try:
-            resolved = Resolved(
-                processor=processor,
-                config_name=config.getName(),
-                config_uri=args.config,
-                endpoints=label,
-                exposure=args.exposure,
-            )
+            resolved = dataclasses.replace(request, exposure=args.exposure)
             # One compile serves every setting it is held at.
             results = _held(verify, resolved, compile_processor(resolved))
         except AddressError:
@@ -461,15 +452,7 @@ def _every_transform(uri: str) -> list[Resolved]:
     """Every transform the census and the sweep walk, resolved."""
     config = load_config(uri)
     reference = reference_space(config)
-    return [
-        Resolved(
-            processor=processor,
-            config_name=config.getName(),
-            config_uri=uri,
-            endpoints=label,
-        )
-        for label, processor in enumerate_transforms(config, reference, uri=uri)
-    ]
+    return [resolved for _, resolved in enumerate_requests(config, reference, uri=uri)]
 
 
 if __name__ == "__main__":  # pragma: no cover

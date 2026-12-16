@@ -18,8 +18,8 @@ import pytest
 
 from ocio_codegen import emitters
 from ocio_codegen.addressing import resolve_colorspaces
-from ocio_codegen.builder import CHANNELS
 from ocio_codegen.oracle import lattice, run_graph, verify
+from ocio_codegen.transpiler import CHANNELS
 
 #: A curve whose linear slope the config leaves unset, and one it declares.
 DERIVED = "Log3G10 REDWideGamutRGB"

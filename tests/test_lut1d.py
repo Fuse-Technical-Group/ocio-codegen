@@ -39,8 +39,8 @@ from onnx import numpy_helper
 
 from ocio_codegen import emitters
 from ocio_codegen.builder import INPUT, GraphBuilder
-from ocio_codegen.emitters import UnsupportedOpError
 from ocio_codegen.oracle import TOLERANCE, compare, cpu_reference, lattice, run_graph
+from ocio_codegen.transpiler import UnsupportedOpError
 
 LUT1D = "Lut1D"
 REFERENCE = "ACES2065-1"

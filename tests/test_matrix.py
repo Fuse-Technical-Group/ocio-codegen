@@ -209,7 +209,8 @@ def test_an_unimplemented_op_is_refused_by_name(config, config_uri):
         processor=config.getProcessor(group),
         config_name=config.getName(),
         config_uri=config_uri,
-        endpoints="matrix beside an unemittable op",
+        source="matrix",
+        target="an unemittable op",
     )
     assert op_names(resolved.processor)[0] == "Matrix"
     with pytest.raises(UnsupportedOpError, match=r"FixedFunction\[ACES_RED_MOD_03\]"):

@@ -1,0 +1,776 @@
+"""Transpile a processor's GPU shader to one fused CUDA kernel (§spec:cuda-kernel).
+
+OCIO's own GPU renderer already fuses: it emits the whole transform as one
+shader function with its tables published as textures. This module asks OCIO
+for that shader and rewrites it into a self-contained ``.cu`` file — tables
+embedded, no includes, a per-pixel device function and two planar RGB entry
+points — that a consumer compiles
+with NVRTC and launches on the stream its tensors already live on.
+
+The rewrite is textual and covers the dialect OCIO emits for closed-form
+transforms and for tables published as 1D or 2D textures, sampled with GL's
+arithmetic. What falls outside — dynamic properties, which arrive as
+uniforms, and 3D textures — is refused by name before anything is emitted
+(§spec:op-coverage).
+
+Transpiling works on the text and tables OCIO hands over, as plain values. It
+needs neither NVRTC nor a device, so compiling and launching live apart, in
+``cuda`` (§spec:architecture).
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import re
+from collections.abc import Callable
+from typing import Any
+
+import numpy as np
+import PyOpenColorIO as OCIO
+
+from ocio_codegen import __version__
+from ocio_codegen.addressing import (
+    EXPOSURE_STYLE,
+    GRADE_STYLES,
+    IDENTITY_GRADE,
+    OPTIMIZATION_FLAGS,
+    Grade,
+    Resolved,
+)
+
+__all__ = [
+    "CHANNELS",
+    "Argument",
+    "EntryPoint",
+    "Kernel",
+    "UnsupportedOpError",
+    "UnsupportedShaderError",
+    "argument_values",
+    "transpile",
+]
+
+#: The kernel's interface carries three channels. Alpha bypasses it rather
+#: than flowing through identity arithmetic (§spec:execution-model).
+CHANNELS = 3
+
+
+class UnsupportedOpError(NotImplementedError):
+    """A transform, or a part of one, the compiler does not emit.
+
+    One type for every refusal, whichever part of the compiler raised it, so
+    a caller catching "this compiler will not emit it" — the CLI's exit code,
+    a consumer's fallback — needs no handling per cause (§spec:op-coverage).
+    """
+
+
+class UnsupportedShaderError(UnsupportedOpError):
+    """A shader whose dialect this transpiler has no path for."""
+
+
+#: The shader language the transpiler reads. GLSL 4.0 is the dialect the
+#: rewrites below were written against; other languages name the same math
+#: with different types.
+LANGUAGE = OCIO.GPU_LANGUAGE_GLSL_4_0
+
+#: GLSL float literals are float32; the same spelling in C++ is a double,
+#: and one double in a chain drops the whole expression to double-precision
+#: arithmetic — a 64x throughput cliff on a consumer die, not a wrong answer.
+_UNSUFFIXED_FLOAT = re.compile(
+    r"(?<![\w.])((?:\d+\.\d*|\.\d+)(?:[eE][+-]?\d+)?|\d+[eE][+-]?\d+)(?![\w.])"
+)
+
+_UNIFORM_SAMPLER = re.compile(r"^uniform sampler\dD \w+Sampler;\n", re.M)
+
+#: ``const float name[N] = float[N](...);`` — GLSL's array constructor,
+#: rewritten to an aggregate initializer in global memory.
+_CONST_ARRAY = re.compile(r"const float (\w+)\[(\d+)\] = float\[\d+\]\((.*?)\);", re.S)
+
+#: A file-scope function definition, which device code must mark.
+_FUNCTION = re.compile(r"^((?:float|int|bool|void|vec[234]|mat[34]) \w+\()", re.M)
+
+#: GLSL's vector types over plain floats. Swizzle field reads and writes
+#: become the ``rgb()``/``set_rgb()`` calls the rewrites produce — ``x/y/z/w``
+#: and ``r/g/b/a`` stay plain members via the union.
+_TYPES = r"""
+struct vec2 {
+    union { struct { float x, y; }; struct { float r, g; }; };
+    __device__ vec2() { x = 0.f; y = 0.f; }
+    __device__ explicit vec2(float s) { x = s; y = s; }
+    __device__ vec2(float x_, float y_) { x = x_; y = y_; }
+};
+
+struct vec3 {
+    union { struct { float x, y, z; }; struct { float r, g, b; }; };
+    __device__ vec3() { x = 0.f; y = 0.f; z = 0.f; }
+    __device__ explicit vec3(float s) { x = s; y = s; z = s; }
+    __device__ vec3(float x_, float y_, float z_) { x = x_; y = y_; z = z_; }
+    __device__ vec3 rgb() const { return *this; }
+    __device__ void set_rgb(vec3 v) { x = v.x; y = v.y; z = v.z; }
+    __device__ vec2 rg() const { return vec2(x, y); }
+};
+
+struct vec4 {
+    union { struct { float x, y, z, w; }; struct { float r, g, b, a; }; };
+    __device__ vec4() { x = 0.f; y = 0.f; z = 0.f; w = 0.f; }
+    __device__ explicit vec4(float s) { x = s; y = s; z = s; w = s; }
+    __device__ vec4(float x_, float y_, float z_, float w_) {
+        x = x_; y = y_; z = z_; w = w_;
+    }
+    __device__ vec4(vec3 v, float w_) { x = v.x; y = v.y; z = v.z; w = w_; }
+    __device__ vec3 rgb() const { return vec3(x, y, z); }
+    __device__ void set_rgb(vec3 v) { x = v.x; y = v.y; z = v.z; }
+    __device__ vec2 rg() const { return vec2(x, y); }
+};
+"""
+
+#: GLSL's matrices, and the scalar builtins `_vector_code` does not generate.
+#: sign(0) is 0, which copysign is not.
+_MATRICES_AND_SCALARS = r"""
+// GLSL matrix constructors are column-major; storage keeps that order.
+struct mat3 {
+    float m[9];
+    __device__ mat3(float a0, float a1, float a2, float a3, float a4,
+                    float a5, float a6, float a7, float a8) {
+        m[0] = a0; m[1] = a1; m[2] = a2; m[3] = a3; m[4] = a4;
+        m[5] = a5; m[6] = a6; m[7] = a7; m[8] = a8;
+    }
+};
+__device__ vec3 operator*(mat3 a, vec3 v) {
+    return vec3(a.m[0] * v.x + a.m[3] * v.y + a.m[6] * v.z,
+                a.m[1] * v.x + a.m[4] * v.y + a.m[7] * v.z,
+                a.m[2] * v.x + a.m[5] * v.y + a.m[8] * v.z);
+}
+struct mat4 {
+    float m[16];
+    __device__ mat4(float a0, float a1, float a2, float a3, float a4,
+                    float a5, float a6, float a7, float a8, float a9,
+                    float a10, float a11, float a12, float a13, float a14,
+                    float a15) {
+        m[0] = a0; m[1] = a1; m[2] = a2; m[3] = a3;
+        m[4] = a4; m[5] = a5; m[6] = a6; m[7] = a7;
+        m[8] = a8; m[9] = a9; m[10] = a10; m[11] = a11;
+        m[12] = a12; m[13] = a13; m[14] = a14; m[15] = a15;
+    }
+};
+__device__ vec4 operator*(mat4 a, vec4 v) {
+    return vec4(a.m[0] * v.x + a.m[4] * v.y + a.m[8] * v.z + a.m[12] * v.w,
+                a.m[1] * v.x + a.m[5] * v.y + a.m[9] * v.z + a.m[13] * v.w,
+                a.m[2] * v.x + a.m[6] * v.y + a.m[10] * v.z + a.m[14] * v.w,
+                a.m[3] * v.x + a.m[7] * v.y + a.m[11] * v.z + a.m[15] * v.w);
+}
+
+__device__ float sign(float x) { return (float)((x > 0.f) - (x < 0.f)); }
+__device__ float step(float edge, float x) { return x < edge ? 0.f : 1.f; }
+__device__ float clamp(float x, float lo, float hi) { return fminf(fmaxf(x, lo), hi); }
+__device__ float mix(float a, float b, float t) { return a + (b - a) * t; }
+__device__ float atan(float y, float x) { return atan2f(y, x); }
+__device__ float pow(float x, float y) { return powf(x, y); }
+__device__ float min(float a, float b) { return fminf(a, b); }
+__device__ float max(float a, float b) { return fmaxf(a, b); }
+// GL's clamp-to-edge on a texel index, for the table samplers.
+__device__ int edge(int i, int last) { return i < 0 ? 0 : (i > last ? last : i); }
+"""
+
+_HALF = r"""
+__device__ float half_to_float(unsigned short h) {
+    float f;
+    asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"(h));
+    return f;
+}
+__device__ unsigned short float_to_half(float f) {
+    unsigned short h;
+    asm("cvt.rn.f16.f32 %0, %1;" : "=h"(h) : "f"(f));
+    return h;
+}
+"""
+
+#: Each vector type and its components.
+_VECTORS = {"vec2": "xy", "vec3": "xyz", "vec4": "xyzw"}
+
+#: GLSL's componentwise builtins as OCIO's GPU emitters call them: the name,
+#: the float function each component reduces to, and the argument shapes —
+#: ``v`` a vector, ``s`` a float. The shapes are GLSL 4.0's genType forms,
+#: plus the scalar-first ``min``/``max`` OCIO spells ``max(0.01, v)``. A
+#: component function spelled as the builtin itself is defined above; each
+#: unary one reducing to a libm function also gets its scalar form here.
+_COMPONENTWISE = (
+    ("abs", "fabsf", ("v",)),
+    ("sign", "sign", ("v",)),
+    ("floor", "floorf", ("v",)),
+    ("ceil", "ceilf", ("v",)),
+    ("sqrt", "sqrtf", ("v",)),
+    ("exp", "expf", ("v",)),
+    ("exp2", "exp2f", ("v",)),
+    ("log", "logf", ("v",)),
+    ("log2", "log2f", ("v",)),
+    ("sin", "sinf", ("v",)),
+    ("cos", "cosf", ("v",)),
+    ("atan", "atanf", ("v",)),
+    ("atan", "atan2f", ("vv",)),
+    ("pow", "powf", ("vv",)),
+    ("min", "fminf", ("vv", "vs", "sv")),
+    ("max", "fmaxf", ("vv", "vs", "sv")),
+    ("step", "step", ("vv", "sv")),
+    ("clamp", "clamp", ("vvv", "vss")),
+    ("mix", "mix", ("vvv", "vvs")),
+)
+
+#: GLSL's vector comparisons return a bool vector that OCIO's shaders only
+#: ever convert to a float one; returning the float vector directly is the
+#: same value.
+_COMPARISONS = {
+    "greaterThan": ">",
+    "lessThan": "<",
+    "greaterThanEqual": ">=",
+    "lessThanEqual": "<=",
+}
+
+_ARGUMENTS = "abc"
+
+
+def _vector_code() -> str:
+    """The arithmetic and builtins over every vector width, generated.
+
+    One table rather than a hand-written overload per width and shape: the
+    shader text decides which forms a transform reaches, and a form missing
+    here is an NVRTC error in whichever transform first reaches it.
+    """
+    lines = [
+        f"__device__ float {name}(float a) {{ return {function}(a); }}"
+        for name, function, shapes in _COMPONENTWISE
+        if shapes == ("v",) and function != name
+    ]
+    for vector, fields in _VECTORS.items():
+
+        def build(expression: str, fields: str = fields, vector: str = vector) -> str:
+            return f"{vector}({', '.join(expression.format(f=f) for f in fields)})"
+
+        for op in "+-*/":
+            for left, right in (("v", "v"), ("v", "s"), ("s", "v")):
+                a = "a.{f}" if left == "v" else "a"
+                b = "b.{f}" if right == "v" else "b"
+                lines.append(
+                    f"__device__ {vector} operator{op}("
+                    f"{vector if left == 'v' else 'float'} a, "
+                    f"{vector if right == 'v' else 'float'} b) "
+                    f"{{ return {build(f'{a} {op} {b}')}; }}"
+                )
+            for right in (vector, "float"):
+                lines.append(
+                    f"__device__ {vector}& operator{op}=({vector}& a, {right} b) "
+                    f"{{ a = a {op} b; return a; }}"
+                )
+        lines.append(
+            f"__device__ {vector} operator-({vector} a) {{ return {build('-a.{f}')}; }}"
+        )
+        for name, function, shapes in _COMPONENTWISE:
+            for shape in shapes:
+                parameters = ", ".join(
+                    f"{vector if kind == 'v' else 'float'} {argument}"
+                    for kind, argument in zip(shape, _ARGUMENTS, strict=False)
+                )
+                call = ", ".join(
+                    argument + (".{f}" if kind == "v" else "")
+                    for kind, argument in zip(shape, _ARGUMENTS, strict=False)
+                )
+                lines.append(
+                    f"__device__ {vector} {name}({parameters}) "
+                    f"{{ return {build(f'{function}({call})')}; }}"
+                )
+        for name, op in _COMPARISONS.items():
+            lines.append(
+                f"__device__ {vector} {name}({vector} a, {vector} b) "
+                f"{{ return {build(f'(float)(a.{{f}} {op} b.{{f}})')}; }}"
+            )
+        dot = " + ".join(f"a.{f} * b.{f}" for f in fields)
+        anything = " || ".join(f"a.{f} != 0.f" for f in fields)
+        lines.append(
+            f"__device__ float dot({vector} a, {vector} b) {{ return {dot}; }}"
+        )
+        lines.append(f"__device__ bool any({vector} a) {{ return {anything}; }}")
+    return "\n".join(lines) + "\n"
+
+
+#: The support code every generated kernel carries: GLSL's vector and matrix
+#: types over CUDA's, the builtins the emitted dialect calls, and half
+#: conversion by PTX so the file needs no header. Tables are global memory
+#: deliberately: divergent indices (the cusp search) serialize the constant
+#: cache 32-way, measured at 5x the whole kernel's cost.
+_PRELUDE = _TYPES + _MATRICES_AND_SCALARS + _vector_code() + _HALF
+
+#: A graded render's argument and its arithmetic (§spec:graded-render). The
+#: grade arrives by value — ten floats, slope, offset, and power per channel
+#: then saturation — so a consumer changes it between launches with nothing to
+#: upload. ``@CLAMPS@`` selects the style and ``@LUMA_*@`` the saturation
+#: weights, both read off OCIO's own CDL transform.
+_GRADE = r"""
+struct Grade {
+    float slope[3];
+    float offset[3];
+    float power[3];
+    float saturation;
+};
+
+__device__ vec4 grade_cdl(vec4 c, const Grade& g) {
+    const bool clamps = @CLAMPS@;
+    float v[3] = {c.x, c.y, c.z};
+    for (int k = 0; k < 3; ++k) {
+        float y = v[k] * g.slope[k] + g.offset[k];
+        if (clamps) {
+            y = powf(fminf(fmaxf(y, 0.f), 1.f), g.power[k]);
+        } else if (y >= 0.f) {
+            y = powf(y, g.power[k]);
+        }
+        v[k] = y;
+    }
+    float luma = @LUMA_R@ * v[0] + @LUMA_G@ * v[1] + @LUMA_B@ * v[2];
+    for (int k = 0; k < 3; ++k) {
+        float y = luma + g.saturation * (v[k] - luma);
+        v[k] = clamps ? fminf(fmaxf(y, 0.f), 1.f) : y;
+    }
+    return vec4(v[0], v[1], v[2], c.w);
+}
+"""
+
+#: A live exposure's arithmetic (§spec:exposed-render): OCIO's linear
+#: ``ExposureContrast`` at contrast and gamma 1 scales each channel by
+#: ``2 ** stops``. The stops arrive by value, as the grade does, so a consumer
+#: changes them between launches with nothing to upload.
+_EXPOSE = r"""
+__device__ vec4 expose(vec4 c, float stops) {
+    const float gain = exp2f(stops);
+    return vec4(c.x * gain, c.y * gain, c.z * gain, c.w);
+}
+"""
+
+#: The per-pixel device function every kernel defines. The entry points call
+#: it, and a consumer compiling the source into a kernel of its own calls it
+#: in place of a launch (§spec:cuda-kernel). It takes and returns RGB, because
+#: alpha bypasses the kernel (§spec:execution-model); the fourth channel
+#: exists only inside the call, at zero. ``@ARGS@`` and ``@CALL@`` are filled
+#: per request; ``@CALL@`` renders the pixel ``p``.
+_PIXEL = r"""
+__device__ vec3 @NAME@(vec3 rgb@ARGS@) {
+    vec4 p = vec4(rgb, 0.f);
+    vec4 c = @CALL@;
+    return vec3(c.x, c.y, c.z);
+}
+"""
+
+#: An entry point's shape, by precision: planar RGB in and out, one thread per
+#: pixel, each pixel through the device function. ``@NAME@``, ``@ARGS@`` and
+#: ``@PASS@`` are filled per request.
+_ENTRY = {
+    "f32": r"""
+extern "C" __global__ void @NAME@(const float* __restrict__ in,
+                                  float* __restrict__ out, int n@ARGS@) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    vec3 c = @PIXEL@(vec3(in[i], in[i + n], in[i + 2 * n])@PASS@);
+    out[i] = c.x;
+    out[i + n] = c.y;
+    out[i + 2 * n] = c.z;
+}
+""",
+    "f16": r"""
+extern "C" __global__ void @NAME@(const unsigned short* __restrict__ in,
+                                  unsigned short* __restrict__ out, int n@ARGS@) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    vec3 c = @PIXEL@(vec3(half_to_float(in[i]), half_to_float(in[i + n]),
+                          half_to_float(in[i + 2 * n]))@PASS@);
+    out[i] = float_to_half(c.x);
+    out[i + n] = float_to_half(c.y);
+    out[i + 2 * n] = float_to_half(c.z);
+}
+""",
+}
+
+#: The precisions a kernel publishes an entry point for (§spec:precision).
+PRECISIONS = tuple(_ENTRY)
+
+#: The name of the device function `_PIXEL` defines.
+DEVICE_FUNCTION = "apply_pixel"
+
+#: Namespace for the keys of a kernel's header comment: the package's name, so
+#: a stored file's provenance names the tool that wrote it (§spec:cuda-kernel).
+HEADER_PREFIX = "ocio_codegen."
+
+
+@dataclasses.dataclass(frozen=True)
+class Argument:
+    """One live argument an entry point takes after the pixel count, by value
+    (§spec:dynamic-properties).
+
+    ``step`` names the live op it drives, ``type`` its C++ type in the source,
+    and ``default`` the values at which the op is its identity, laid out as
+    the argument is. ``style`` is the op's style, which decides its
+    arithmetic: a CDL's in `GRADE_STYLES` clamps or does not.
+    """
+
+    step: str
+    name: str
+    type: str
+    default: tuple[float, ...]
+    style: str
+
+    def __str__(self) -> str:
+        """Returns the argument as a header line lists it."""
+        default = " ".join(f"{value:g}" for value in self.default)
+        return f"{self.type} {self.name} = {default} ({self.step} {self.style})"
+
+
+@dataclasses.dataclass(frozen=True)
+class EntryPoint:
+    """One ``extern "C"`` kernel a consumer launches, and its live arguments
+    in launch order."""
+
+    precision: str
+    name: str
+    arguments: tuple[Argument, ...]
+
+
+@dataclasses.dataclass(frozen=True)
+class Kernel:
+    """The compiled transform: the ``.cu`` source, and what a consumer needs
+    to place it (§spec:cuda-kernel).
+
+    ``code`` is the source. ``source`` and ``target`` are the color spaces the
+    transform converts between, ``target`` a display when ``view`` names the
+    view rendered on it. ``encoding`` is the target's OCIO encoding, ``""``
+    when the config declares none.
+    """
+
+    code: str
+    source: str
+    target: str
+    view: str | None
+    config_name: str
+    config_uri: str
+    encoding: str
+    ocio_version: str
+    #: The live arguments every entry point takes, in launch order.
+    arguments: tuple[Argument, ...]
+
+    @property
+    def device_function(self) -> str:
+        """Returns the per-pixel device function's name."""
+        return DEVICE_FUNCTION
+
+    @property
+    def entry_points(self) -> tuple[EntryPoint, ...]:
+        """Returns the entry points, one per precision."""
+        return tuple(
+            EntryPoint(
+                precision, _entry_name(precision, self.arguments), self.arguments
+            )
+            for precision in PRECISIONS
+        )
+
+    def entry(self, precision: str) -> str:
+        """Returns the name of the entry point for ``precision``."""
+        for entry in self.entry_points:
+            if entry.precision == precision:
+                return entry.name
+        raise ValueError(f"no {precision!r} entry point; name one of {PRECISIONS}")
+
+
+def _entry_name(precision: str, arguments: tuple[Argument, ...]) -> str:
+    """Returns ``apply``, a tag per live argument, then ``precision``. Each
+    live argument changes the name, so a consumer launching an entry with an
+    argument missing fails to find it."""
+    return "_".join(["apply", *(_STEPS[a.step].tag for a in arguments), precision])
+
+
+def _grade_values(grade: Grade) -> tuple[float, ...]:
+    """Returns ``grade`` as the kernel's ``Grade`` lays it out: slope, offset
+    and power per channel, then saturation."""
+    return (*grade.slope, *grade.offset, *grade.power, grade.saturation)
+
+
+def _arguments(resolved: Resolved) -> tuple[Argument, ...]:
+    """Returns the live arguments ``resolved`` carries, in the order they
+    lead the render (§spec:exposed-render, §spec:graded-render)."""
+    arguments = []
+    if resolved.exposure:
+        arguments.append(Argument("exposure", "stops", "float", (0.0,), EXPOSURE_STYLE))
+    if resolved.grade is not None:
+        identity = _grade_values(IDENTITY_GRADE)
+        arguments.append(Argument("cdl", "g", "Grade", identity, resolved.grade))
+    return tuple(arguments)
+
+
+def _grade_code(style: str) -> str:
+    """The grade's struct and arithmetic for ``style``, with the saturation
+    weights OCIO's own CDL carries rather than ones assumed here."""
+    luma = IDENTITY_GRADE.transform(style).getSatLumaCoefs()
+    code = _GRADE.replace(
+        "@CLAMPS@", "true" if GRADE_STYLES[style] == OCIO.CDL_ASC else "false"
+    )
+    for channel, weight in zip("RGB", luma, strict=True):
+        code = code.replace(f"@LUMA_{channel}@", f"{float(weight)!r}f")
+    return code
+
+
+@dataclasses.dataclass(frozen=True)
+class _Step:
+    """How one live step reaches the source: the tag it adds to the entry
+    points' names, how it applies to the pixel ``@P@``, and how a value a
+    caller gives it is laid out as its argument."""
+
+    tag: str
+    apply: str
+    values: Callable[[Any], tuple[float, ...]]
+
+
+#: Every live step the transpiler emits, keyed by `Argument.step`.
+_STEPS = {
+    "exposure": _Step("exp", "expose(@P@, stops)", lambda stops: (float(stops),)),
+    "cdl": _Step("cdl", "grade_cdl(@P@, g)", _grade_values),
+}
+
+
+def argument_values(argument: Argument, value: Any) -> tuple[float, ...]:
+    """Returns ``value`` laid out as ``argument`` is: stops for an exposure,
+    a `Grade` for a CDL."""
+    return _STEPS[argument.step].values(value)
+
+
+def _functions(function: str, arguments: tuple[Argument, ...]) -> str:
+    """Returns the device function and the entry points calling it, for OCIO's
+    shader ``function`` led by ``arguments``."""
+    declared = "".join(f", {a.type} {a.name}" for a in arguments)
+    passed = "".join(f", {a.name}" for a in arguments)
+    pixel = "p"
+    for argument in arguments:
+        pixel = _STEPS[argument.step].apply.replace("@P@", pixel)
+    code = (
+        _PIXEL.replace("@NAME@", DEVICE_FUNCTION)
+        .replace("@ARGS@", declared)
+        .replace("@CALL@", f"{function}({pixel})")
+    )
+    for precision, template in _ENTRY.items():
+        code += (
+            template.replace("@NAME@", _entry_name(precision, arguments))
+            .replace("@ARGS@", declared)
+            .replace("@PIXEL@", DEVICE_FUNCTION)
+            .replace("@PASS@", passed)
+        )
+    return code
+
+
+def _header(resolved: Resolved, arguments: tuple[Argument, ...]) -> str:
+    """Returns the comment that heads the source: how to compile it, then the
+    record's facts under `HEADER_PREFIX`, so a file stored long before it runs
+    still says what it was compiled from."""
+    facts = {
+        "version": __version__,
+        "ocio.version": OCIO.GetVersion(),
+        "config.name": resolved.config_name,
+        "config.uri": resolved.config_uri,
+        "source": resolved.source,
+        "target": resolved.target,
+        "view": resolved.view,
+        "target.encoding": resolved.target_encoding,
+        **{f"entry.{p}": _entry_name(p, arguments) for p in PRECISIONS},
+        "arguments": ", ".join(str(a) for a in arguments) or None,
+        "device_function": DEVICE_FUNCTION,
+    }
+    return "\n".join(
+        [
+            "// Fused CUDA kernel. Compile with NVRTC; --use_fast_math holds the",
+            "// tolerance this file was verified at (§spec:cuda-kernel).",
+            *(
+                f"// {HEADER_PREFIX}{key}: {_comment_safe(str(value))}"
+                for key, value in facts.items()
+                if value is not None
+            ),
+        ]
+    )
+
+
+def _comment_safe(value: str) -> str:
+    """Returns ``value`` with the characters that end or extend a ``//`` line
+    escaped. A config file names its spaces and itself, so a line break there
+    would otherwise end the comment and compile what follows."""
+    return value.replace("\\", "\\\\").replace("\n", "\\n").replace("\r", "\\r")
+
+
+def transpile(resolved: Resolved) -> Kernel:
+    """Returns the kernel record for a resolved transform, or refuses.
+
+    The shader is extracted at the same optimization level the oracle runs
+    (`addressing.OPTIMIZATION_FLAGS`), so the kernel and the reference
+    disagree only on arithmetic, never on which ops ran. A graded request
+    leads the shader with the grade, taken as an argument
+    (§spec:graded-render), and an exposed request leads it with the exposure,
+    taken the same way (§spec:exposed-render).
+
+    Raises `UnsupportedShaderError` naming every uniform and texture the
+    transpiler has no path for, before anything is emitted.
+    """
+    desc = OCIO.GpuShaderDesc.CreateShaderDesc(language=LANGUAGE)
+    resolved.processor.getOptimizedGPUProcessor(
+        OPTIMIZATION_FLAGS
+    ).extractGpuShaderInfo(desc)
+    _refuse_unsupported(desc)
+
+    arguments = _arguments(resolved)
+    leading = [_EXPOSE] if resolved.exposure else []
+    if resolved.grade is not None:
+        leading.append(_grade_code(resolved.grade))
+    code = "\n".join(
+        [
+            _header(resolved, arguments),
+            _PRELUDE,
+            "".join(_table(texture) for texture in desc.getTextures()),
+            _transpile(desc.getShaderText()),
+            *leading,
+            _functions(desc.getFunctionName(), arguments),
+        ]
+    )
+    return Kernel(
+        code=code,
+        source=resolved.source,
+        target=resolved.target,
+        view=resolved.view,
+        config_name=resolved.config_name,
+        config_uri=resolved.config_uri,
+        encoding=resolved.target_encoding,
+        ocio_version=OCIO.GetVersion(),
+        arguments=arguments,
+    )
+
+
+def _refuse_unsupported(desc) -> None:
+    """Name everything the transpiler has no path for, then refuse once.
+
+    Refusing before emission names them all, as the compiler does for ops
+    (§spec:op-coverage).
+    """
+    blocked: list[str] = []
+    for name, _ in desc.getUniforms():
+        blocked.append(f"uniform {name!r} (a dynamic property the graph takes)")
+    for texture in desc.getTextures():
+        if texture.interpolation not in _SAMPLED:
+            blocked.append(
+                f"texture {texture.textureName!r} ({texture.interpolation.name})"
+            )
+    for texture in desc.get3DTextures():
+        blocked.append(f"texture {texture.textureName!r} (three-dimensional)")
+    if blocked:
+        raise UnsupportedShaderError(
+            f"{', '.join(blocked)} {'is' if len(blocked) == 1 else 'are'} not "
+            "transpiled by this compiler"
+        )
+
+
+#: The filters `_table` reproduces. OCIO publishes a 1D or 2D texture with one
+#: of these two; any other is refused rather than sampled as if it were.
+_SAMPLED = (OCIO.INTERP_NEAREST, OCIO.INTERP_LINEAR)
+
+
+def _table(texture) -> str:
+    """Returns one texture as a global array and the sampler the rewrite calls.
+
+    The sampler is GL's arithmetic over that array, because OCIO's shader
+    addresses the texture itself (§spec:cuda-kernel): texel centres sit at
+    half-integer coordinates, coordinates clamp to the edge, and the weights
+    are nearest or bilinear as the texture declares. A 2D texture is OCIO's
+    wrapping of one long table into rows, stored row-major. The weights are
+    float32 where texture hardware keeps 8-bit fractions, which places the
+    kernel nearer the CPU reference than OCIO's own GPU path.
+    """
+    values = np.asarray(texture.getValues(), dtype=np.float32)
+    name = texture.textureName
+    width = texture.width
+    two_d = texture.dimensions == OCIO.GpuShaderDesc.TEXTURE_2D
+    height = texture.height if two_d else 1
+    if texture.channel == OCIO.GpuShaderDesc.TEXTURE_RED_CHANNEL:
+        fetch = f"return vec4({name}_data[k], 0.f, 0.f, 1.f);"
+    else:
+        fetch = (
+            f"return vec4({name}_data[3 * k], {name}_data[3 * k + 1], "
+            f"{name}_data[3 * k + 2], 1.f);"
+        )
+    entries = ", ".join(f"{value!r}f" for value in values.tolist())
+    parameter = "vec2 uv" if two_d else "float u"
+    if texture.interpolation == OCIO.INTERP_NEAREST:
+        body = _nearest(name, width, height, two_d)
+    else:
+        body = _bilinear(name, width, height, two_d)
+    return (
+        f"__device__ const float {name}_data[{len(values)}] = {{ {entries} }};\n"
+        f"__device__ vec4 {name}_at(int k) {{ {fetch} }}\n"
+        f"__device__ vec4 {name}_texel({parameter}) {{\n{body}}}\n"
+    )
+
+
+def _edge(index: str, size: int) -> str:
+    """GL's clamp-to-edge on an integer texel ``index`` along ``size``."""
+    return f"edge({index}, {size - 1})"
+
+
+def _nearest(name: str, width: int, height: int, two_d: bool) -> str:
+    """The texel whose cell holds the coordinate: ``floor(u * width)``."""
+    row = _edge(f"(int)floorf(uv.y * {height}.f)", height) if two_d else "0"
+    u = "uv.x" if two_d else "u"
+    return (
+        f"    int i = {_edge(f'(int)floorf({u} * {width}.f)', width)};\n"
+        f"    int j = {row};\n"
+        f"    return {name}_at(j * {width} + i);\n"
+    )
+
+
+def _bilinear(name: str, width: int, height: int, two_d: bool) -> str:
+    """The four texels around the coordinate, weighted by its distance from
+    their centres. A 1D texture is one row, so its second weight is zero."""
+    u = "uv.x" if two_d else "u"
+    lines = [
+        f"    float x = {u} * {width}.f - 0.5f;",
+        "    float fx = floorf(x);",
+        "    float a = x - fx;",
+        f"    int i0 = {_edge('(int)fx', width)};",
+        f"    int i1 = {_edge('(int)fx + 1', width)};",
+    ]
+    if two_d:
+        lines += [
+            f"    float y = uv.y * {height}.f - 0.5f;",
+            "    float fy = floorf(y);",
+            "    float b = y - fy;",
+            f"    int j0 = {_edge('(int)fy', height)} * {width};",
+            f"    int j1 = {_edge('(int)fy + 1', height)} * {width};",
+        ]
+    else:
+        lines += ["    float b = 0.f;", "    int j0 = 0;", "    int j1 = 0;"]
+    lines += [
+        f"    vec4 lo = mix({name}_at(j0 + i0), {name}_at(j0 + i1), a);",
+        f"    vec4 hi = mix({name}_at(j1 + i0), {name}_at(j1 + i1), a);",
+        "    return mix(lo, hi, b);",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def _transpile(glsl: str) -> str:
+    """GLSL to CUDA C++, textually.
+
+    The prelude carries the types, so most of the shader is already valid;
+    what remains is sampler plumbing, GLSL's array constructor, ``__device__``
+    marks, the two compound swizzles the dialect uses, and literal suffixes.
+    Order matters twice: swizzle writes before swizzle reads, so the
+    assignment's own target is not first rewritten into an rvalue, and
+    literals last, so no earlier pattern has to anticipate the suffix.
+    """
+    out = _UNIFORM_SAMPLER.sub("", glsl)
+    out = _CONST_ARRAY.sub(r"__device__ const float \1[\2] = {\3};", out)
+    out = re.sub(r"texture\((\w+)Sampler,\s*", r"\1_texel(", out)
+    out = _FUNCTION.sub(r"__device__ \1", out)
+    out = re.sub(
+        r"^(\s*)([A-Za-z_]\w*)\.rgb\s*=\s*(.*);",
+        r"\1\2.set_rgb(\3);",
+        out,
+        flags=re.M,
+    )
+    out = re.sub(r"\.rgb\b", ".rgb()", out)
+    out = re.sub(r"\.rg\b", ".rg()", out)
+    return _UNSUFFIXED_FLOAT.sub(r"\1f", out)
