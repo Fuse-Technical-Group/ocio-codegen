@@ -155,12 +155,12 @@ class TestChecks:
     def test_the_property_is_held_at_the_configs_value_and_off_it(self, built):
         resolved = built(dynamic_exposure())
         held = checks(resolved, transpiler.transpile(resolved))
-        assert held[0] == (None, {})
-        assert any(properties.get("EXPOSURE") == BRIGHTER for _, properties in held)
+        assert held[0] is None
+        assert any(settings == (BRIGHTER,) for settings in held)
 
     def test_a_kernel_with_no_property_is_held_once(self, built):
         resolved = built(OCIO.MatrixTransform(offset=[0.1, 0.0, 0.0, 0.0]))
-        assert checks(resolved, transpiler.transpile(resolved)) == [(None, {})]
+        assert checks(resolved, transpiler.transpile(resolved)) == [None]
 
     def test_a_live_step_beside_a_property_is_held_off_its_setting(
         self, config_path, exposed
@@ -170,10 +170,8 @@ class TestChecks:
         chain = Chain((Conversion("linear", "exposed"), Exposure(0.0)))
         resolved = resolve_chain(load_config(config_path), chain, uri=config_path)
         held = checks(resolved, transpiler.transpile(resolved))
-        assert held[0] == (None, {})
-        assert all(
-            settings is not None and properties for settings, properties in held[1:]
-        )
+        assert held[0] is None
+        assert all(None not in settings for settings in held[1:])
 
 
 @pytest.mark.parametrize(
@@ -223,8 +221,6 @@ class TestKernel:
     def test_a_grading_property_agrees(self, transform, built):
         resolved = built(transform())
         kernel = transpiler.transpile(resolved)
-        for settings, properties in checks(resolved, kernel):
-            result = verify_kernel(
-                resolved, kernel, settings=settings, properties=properties
-            )
-            assert result.ok, f"{properties}: {result}"
+        for settings in checks(resolved, kernel):
+            result = verify_kernel(resolved, kernel, settings=settings)
+            assert result.ok, f"{settings}: {result}"

@@ -372,17 +372,15 @@ def _compile(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
             # Held at the settings the chain and the config author and at
             # settings off them, so "verified" covers each knob rather than
             # its default (§spec:chain, §spec:dynamic-properties).
-            for settings, properties in checks(resolved, kernel):
+            for settings in checks(resolved, kernel):
                 # No device is not a quiet pass: a caller asking for a verified
                 # kernel on a machine that cannot execute one gets an answer.
                 try:
-                    result = verify_kernel(
-                        resolved, kernel, settings=settings, properties=properties
-                    )
+                    result = verify_kernel(resolved, kernel, settings=settings)
                 except (ImportError, RuntimeError) as exc:
                     return _refuse(exc, FAILED)
                 verdict = "kernel verified" if result.ok else "kernel FAILED"
-                print(f"{verdict}{_at(kernel, settings, properties)}: {result}")
+                print(f"{verdict}{_at(kernel, settings)}: {result}")
                 if not result.ok:
                     return FAILED
 
@@ -398,19 +396,23 @@ def _compile(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
     return OK
 
 
-def _at(kernel: transpiler.Kernel, settings, properties) -> str:
+def _at(kernel: transpiler.Kernel, settings) -> str:
     """Says which live settings a kernel was held at: nothing for a kernel
-    with none, the authored settings, or each live step's value and each
-    property's."""
+    with none, the authored settings, or each live step's value and then each
+    property's, once per kind, where ``settings`` moves it."""
     if not kernel.arguments:
         return ""
-    if settings is None and not properties:
+    if settings is None:
         return " at the authored settings"
-    steps = [a for a in kernel.arguments if not a.from_config]
+    pairs = list(zip(kernel.arguments, settings, strict=True))
     held = [
         f"{a.name}={_numbers(transpiler.argument_values(a, setting))}"
-        for a, setting in zip(steps, settings or (), strict=False)
+        for a, setting in pairs
+        if not a.from_config
     ]
+    properties = {
+        a.step: setting for a, setting in pairs if a.from_config and setting is not None
+    }
     # A grading property's setting is an OCIO object, which names itself.
     held += [
         f"{kind}={_numbers([value]) if isinstance(value, float) else value}"

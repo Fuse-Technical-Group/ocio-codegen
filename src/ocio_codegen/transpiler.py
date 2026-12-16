@@ -50,6 +50,7 @@ __all__ = [
     "UnsupportedShaderError",
     "argument_values",
     "launch_settings",
+    "split_settings",
     "transpile",
 ]
 
@@ -511,16 +512,21 @@ class Kernel:
         holds a different count."""
         if settings is None:
             return [argument.default for argument in self.arguments]
+        self._require_one_per_argument(settings)
+        return [
+            argument_values(argument, setting)
+            for argument, setting in zip(self.arguments, settings, strict=True)
+        ]
+
+    def _require_one_per_argument(self, settings: Sequence[Any]) -> None:
+        """Raises ``ValueError`` when ``settings`` holds other than one
+        setting per argument."""
         if len(settings) != len(self.arguments):
             names = ", ".join(argument.name for argument in self.arguments) or "none"
             raise ValueError(
                 f"this kernel takes {len(self.arguments)} live settings, one per "
                 f"argument ({names}), given {len(settings)}"
             )
-        return [
-            argument_values(argument, setting)
-            for argument, setting in zip(self.arguments, settings, strict=True)
-        ]
 
 
 def _entry_name(precision: str, arguments: tuple[Argument, ...]) -> str:
@@ -701,14 +707,33 @@ def _property_arguments(desc, position: int) -> list[Argument]:
     return arguments
 
 
+def split_settings(
+    kernel: Kernel, settings: Sequence[Any]
+) -> tuple[list[Any], dict[str, Any]]:
+    """Returns ``settings``, one per argument of ``kernel``, as OCIO's
+    processor takes them: each live step's, in chain order, and each
+    property's by kind. ``None`` holds a live step at the setting it authors,
+    and leaves a property out, at the config's value. Raises ``ValueError``
+    when ``settings`` holds a different count."""
+    kernel._require_one_per_argument(settings)
+    steps = []
+    properties = {}
+    for argument, setting in zip(kernel.arguments, settings, strict=True):
+        if not argument.from_config:
+            steps.append(setting)
+        elif setting is not None:
+            properties[argument.step] = setting
+    return steps, properties
+
+
 def launch_settings(
-    kernel: Kernel, settings: Sequence[Any] | None, processor: OCIO.Processor
+    kernel: Kernel, settings: Sequence[Any], processor: OCIO.Processor
 ) -> list[Any]:
-    """Returns one setting per argument of ``kernel``, in launch order: each
-    live step's entry of ``settings``, or its default when ``settings`` is
-    ``None``, and each property's value in ``processor``, read off the
-    uniform OCIO's shader for it carries. So a kernel launched with them runs
-    as ``processor`` does where a property is set off the config's value."""
+    """Returns ``settings``, one per argument of ``kernel``, as a launch takes
+    them: a live step's ``None`` at the setting it authors, and each
+    property's at its value in ``processor``, read off the uniform OCIO's
+    shader for it carries. So a kernel launched with them runs as
+    ``processor`` does where a property is set off the config's value."""
     held = {}
     desc = OCIO.GpuShaderDesc.CreateShaderDesc(language=LANGUAGE)
     if any(a.from_config for a in kernel.arguments):
@@ -719,18 +744,13 @@ def launch_settings(
         claimed = _property_of(name)
         if claimed is not None and uniform.type in _UNIFORM_TYPES:
             held[claimed[1]] = _UNIFORM_TYPES[uniform.type][1](uniform)
-    steps = iter(
-        [
-            kernel.steps[a.position].setting
-            for a in kernel.arguments
-            if not a.from_config
-        ]
-        if settings is None
-        else settings
-    )
     return [
-        held[_property_of(a.name)[1]] if a.from_config else next(steps)
-        for a in kernel.arguments
+        held[_property_of(a.name)[1]]
+        if a.from_config
+        else kernel.steps[a.position].setting
+        if setting is None
+        else setting
+        for a, setting in zip(kernel.arguments, settings, strict=True)
     ]
 
 
