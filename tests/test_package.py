@@ -2,9 +2,9 @@
 import boundaries (§spec:architecture)."""
 
 import ast
+import importlib.metadata
 import pathlib
 
-import onnx
 import PyOpenColorIO as OCIO
 import pytest
 
@@ -13,10 +13,10 @@ import ocio_codegen
 #: Where the package's modules live.
 PACKAGE = pathlib.Path(ocio_codegen.__file__).parent
 
-#: The modules that hold the ONNX graph or verify an artifact. Kernel
-#: generation and execution reach none of them, so a change to the graph or
-#: to the oracle cannot break the kernel (§spec:architecture).
-GRAPH_AND_ORACLE = {"oracle", "emitters", "builder", "compiler", "aces2", "gpu_runtime"}
+#: The modules that verify or measure a kernel. Kernel generation and
+#: execution reach neither, so a change to how a kernel is held against OCIO
+#: cannot break the kernel (§spec:architecture).
+VERIFYING = {"oracle", "breakpoints", "bench"}
 
 
 def imported_modules(name: str) -> set[str]:
@@ -44,12 +44,18 @@ def test_package_is_installed():
 
 def test_runtime_dependencies_import():
     assert OCIO.GetVersion()
-    assert onnx.__version__
+
+
+def test_no_dependency_reaches_onnx():
+    """The compiler emits the kernel alone (§spec:execution-model), so no
+    extra pulls in a graph format or its runtime."""
+    requirements = importlib.metadata.requires("ocio-codegen") or []
+    assert not [r for r in requirements if r.lower().startswith("onnx")]
 
 
 @pytest.mark.parametrize("module", ["transpiler", "cuda"])
-def test_kernel_modules_import_neither_the_graph_nor_the_oracle(module):
-    assert imported_modules(module) & GRAPH_AND_ORACLE == set()
+def test_kernel_modules_import_nothing_that_verifies(module):
+    assert imported_modules(module) & VERIFYING == set()
 
 
 def test_transpiling_stands_apart_from_compiling_and_launching():

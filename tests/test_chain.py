@@ -24,7 +24,6 @@ from ocio_codegen.addressing import (
     Grade,
     resolve_chain,
 )
-from ocio_codegen.compiler import compile_processor
 from ocio_codegen.ops import op_names
 from ocio_codegen.oracle import checked_settings, verify_kernel
 
@@ -201,15 +200,6 @@ class TestRecord:
 
     def test_the_public_entry_point_returns_the_record(self, kernel):
         assert compile_chain(STEPS) == kernel
-
-
-def test_the_graph_refuses_a_chain_with_a_live_step(resolved):
-    """The ONNX graph carries no live step, so a chain needing one is refused by
-    name rather than approximated (§spec:execution-model)."""
-    from ocio_codegen.transpiler import UnsupportedOpError
-
-    with pytest.raises(UnsupportedOpError, match="CDL ASC, exposure linear"):
-        compile_processor(resolved)
 
 
 def test_the_checked_settings_cover_each_knob(resolved):

@@ -116,7 +116,7 @@ def _compile(source: str, arch: str, *, cubin: bool) -> bytes:
     """NVRTC over ``source`` for ``arch``, returning the PTX or the cubin.
 
     ``--use_fast_math`` is not an option here but the contract: it selects
-    the hardware log2/exp2 paths GLSL's ``pow`` uses, `oracle.GPU_TOLERANCE` was
+    the hardware log2/exp2 paths GLSL's ``pow`` uses, `oracle.TOLERANCE` was
     measured under it, and the accurate paths cost 3x for a difference the
     tolerance cannot see.
     """

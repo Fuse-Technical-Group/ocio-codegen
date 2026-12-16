@@ -1,7 +1,7 @@
 """Name the ops an OCIO processor runs (§spec:op-coverage).
 
 One naming serves every module that names an op: the census counts ops
-under it, the graph keys its emitters on it, and the transpiler refuses by
+under it, the oracle keys its breakpoints on it, and the transpiler refuses by
 it. Kept apart from the modules that read it so none of them owns it.
 """
 
@@ -39,7 +39,7 @@ DISTINGUISHING: dict[str, Callable[[OCIO.Transform], str]] = {
 
 def op_label(transform: OCIO.Transform) -> str:
     """Returns how this compiler names one op, everywhere it names one: the
-    census's count and the graph's emitter key.
+    census's count and the oracle's breakpoint key.
 
     An op type with a ``DISTINGUISHING`` attribute names it; one without names
     the type alone.

@@ -3,12 +3,11 @@
 The failure mode this catches is not a wrong constant but a subtly wrong
 reading of the config — a direction inverted, a breakpoint on the wrong side
 of a comparison. Hand-checked values do not catch that; a lattice against the
-reference does. So the harness comes before the emitters: it is the failing
-test each one is written against.
+reference does.
 
 Every sample it draws is evidence: one the tolerance decides, or one where the
 two sides carry the same class of non-finite value. None is dropped, and a
-graph verifies only once the finite kind has occurred (§spec:evidence-floor).
+kernel verifies only once the finite kind has occurred (§spec:evidence-floor).
 """
 
 from __future__ import annotations
@@ -18,10 +17,9 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 import numpy as np
-import onnx
 import PyOpenColorIO as OCIO
 
-from ocio_codegen import cuda, emitters, transpiler
+from ocio_codegen import breakpoints, cuda, transpiler
 from ocio_codegen.addressing import (
     CDL,
     CONFIG_PROPERTIES,
@@ -32,22 +30,19 @@ from ocio_codegen.addressing import (
     Resolved,
     carrier,
 )
-from ocio_codegen.builder import INPUT
-from ocio_codegen.compiler import compile_processor
 from ocio_codegen.transpiler import CHANNELS
 
 #: Re-exported: the reference is OCIO's CPU processor at the same optimization
 #: level the compiler read its op list at, and reading them from one place is
 #: what makes that so (`addressing.OPTIMIZATION_FLAGS`).
 __all__ = [
-    "GPU_TOLERANCE",
     "OPTIMIZATION_FLAGS",
+    "TOLERANCE",
     "Comparison",
     "checked_settings",
     "checks",
     "compare",
     "lattice",
-    "verify",
     "verify_kernel",
 ]
 
@@ -69,7 +64,7 @@ ANCHORS = (0.0078125, 0.18, 1.0, 10.0)
 BREAKPOINT_REL = 1e-4
 BREAKPOINT_ABS = 1e-6
 
-#: Each channel carries the same values in a different order, so a graph that
+#: Each channel carries the same values in a different order, so a kernel that
 #: swaps or drops a channel cannot agree with the reference.
 CHANNEL_ROLLS = (0, 7, 13)
 
@@ -91,16 +86,13 @@ class Tolerance:
         return np.maximum(self.absolute, self.relative * np.abs(want))
 
 
-TOLERANCE = Tolerance(absolute=2e-5, relative=1e-4)
-
-#: What the kernel is held to (§spec:verification). Wider than the graph's
-#: `TOLERANCE` because GPU transcendentals are not libm: OCIO's own GPU
-#: renderer lands ~3e-5 from its CPU renderer on these transforms, and the
-#: kernel was measured at 5.8e-5 worst-case over two million stress samples
-#: (1.2e-6 across the verification lattice). The band still catches what
-#: verification exists to catch — a transposed matrix, an off-by-one table
-#: index — which miss by orders of magnitude.
-GPU_TOLERANCE = Tolerance(absolute=2e-4, relative=1e-3)
+#: What the kernel is held to (§spec:verification). GPU transcendentals are
+#: not libm: OCIO's own GPU renderer lands ~3e-5 from its CPU renderer on these
+#: transforms, and the kernel was measured at 5.8e-5 worst-case over two
+#: million stress samples (1.2e-6 across the verification lattice). The band
+#: still catches what verification exists to catch — a transposed matrix, an
+#: off-by-one table index — which miss by orders of magnitude.
+TOLERANCE = Tolerance(absolute=2e-4, relative=1e-3)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -118,7 +110,7 @@ class Worst:
 
 @dataclasses.dataclass(frozen=True)
 class Inverted:
-    """A sample where the graph answered a different kind of value.
+    """A sample where the kernel answered a different kind of value.
 
     There is no deviation to report — the point is which of the four answers
     each side gave, and at which input.
@@ -237,7 +229,7 @@ def lattice(processor: OCIO.Processor | None = None) -> np.ndarray:
     Covers the unit interval and beyond, the out-of-range extremes, both sides
     of zero, and the grey and white anchors. Given a processor, each op is
     asked where it switches branches and the lattice straddles every answer
-    (``emitters.breakpoints``), so an op added later widens the lattice by
+    (`breakpoints.breakpoints`), so an op added later widens the lattice by
     declaring its breakpoints rather than by editing this function.
     """
     points = [
@@ -246,7 +238,7 @@ def lattice(processor: OCIO.Processor | None = None) -> np.ndarray:
     ]
     if processor is not None:
         for transform in processor.createGroupTransform():
-            for value in emitters.breakpoints(transform):
+            for value in breakpoints.breakpoints(transform):
                 points.append(np.array(straddle(value), dtype=np.float64))
 
     values = np.unique(np.concatenate(points)).astype(np.float32)
@@ -271,7 +263,7 @@ def cpu_reference(
     The copy is unconditional. Transposing a lattice of more than one column
     yields a non-contiguous array, so ``ascontiguousarray`` alone happens to
     copy — but at one column it returns the caller's own buffer, and OCIO then
-    overwrites the samples a caller is about to hand to the graph.
+    overwrites the samples a caller is about to hand to the kernel.
     """
     shape = np.shape(samples)
     planes = np.reshape(samples, (shape[0], CHANNELS, -1))
@@ -325,51 +317,6 @@ def reference_band(
     return low, high
 
 
-def run_graph(
-    model: onnx.ModelProto,
-    samples: np.ndarray,
-    parameters: Mapping[str, Any] | None = None,
-) -> np.ndarray:
-    """Execute an emitted graph over ``samples``.
-
-    ``parameters`` binds live inputs (§spec:dynamic-properties). One left
-    unbound reads the default the graph carries, which is what makes a sweep a
-    statement about one artifact rather than about several.
-
-    It cannot bind the image. A caller that named it there would run the graph
-    on one array while `compare` held the answer against a reference computed
-    from another, and at a matching shape that reports agreement — a graph
-    certified on evidence it never produced, which is the one failure this
-    module exists to prevent (§spec:verification).
-    """
-    # Executing a graph is the one thing here that needs the runtime; a
-    # caller verifying a different executor (`verify_kernel`) compares against
-    # the same reference without it.
-    import onnxruntime as ort
-
-    inputs = graph_inputs(samples, parameters)
-    session = ort.InferenceSession(
-        model.SerializeToString(), providers=["CPUExecutionProvider"]
-    )
-    return session.run(None, inputs)[0]
-
-
-def graph_inputs(
-    samples: np.ndarray, parameters: Mapping[str, Any] | None = None
-) -> dict[str, np.ndarray]:
-    """Returns the inputs a run of an emitted graph is fed: the image, and
-    each live parameter ``parameters`` binds. Raises `ValueError` where
-    ``parameters`` names the image (see `run_graph`)."""
-    bound = dict(parameters or {})
-    if INPUT in bound:
-        raise ValueError(f"{INPUT!r} is the image, not a live parameter")
-    inputs = {
-        name: np.asarray(value, dtype=np.float32) for name, value in bound.items()
-    }
-    inputs[INPUT] = np.ascontiguousarray(samples, dtype=np.float32)
-    return inputs
-
-
 def compare(
     want: np.ndarray,
     got: np.ndarray,
@@ -378,7 +325,7 @@ def compare(
     tolerance: Tolerance = TOLERANCE,
     band: tuple[np.ndarray, np.ndarray] | None = None,
 ) -> Comparison:
-    """Hold the graph's output against the reference (§spec:verification).
+    """Hold the kernel's output against the reference (§spec:verification).
 
     ``band`` is `reference_band`'s answer for the same samples. Given, a
     finite answer is measured by its distance from that interval rather than
@@ -388,20 +335,17 @@ def compare(
 
     No sample is dropped (§spec:evidence-floor). Where both sides are finite
     the tolerance decides. Where either is not — some transforms overflow
-    float32 at 65504 — there is no magnitude to measure, so the graph shall
+    float32 at 65504 — there is no magnitude to measure, so the kernel shall
     return the class the reference returned: a reference falling to ``-inf``
-    where the graph climbs to ``+inf`` is a direction inverted, not agreement.
+    where the kernel climbs to ``+inf`` is a direction inverted, not agreement.
 
     Agreement also needs one finite comparison. A reference that is non-finite
-    across the whole lattice otherwise certifies a graph on no evidence.
-
-    ``tolerance`` defaults to the graph's bound; an executor whose arithmetic
-    is legitimately different hands over its own (`GPU_TOLERANCE`).
+    across the whole lattice otherwise certifies a kernel on no evidence.
     """
     want = np.asarray(want, dtype=np.float64)
     got = np.asarray(got, dtype=np.float64)
     if want.shape != got.shape:
-        raise ValueError(f"reference is {want.shape}, graph output is {got.shape}")
+        raise ValueError(f"reference is {want.shape}, kernel output is {got.shape}")
     if samples is not None and np.shape(samples) != want.shape:
         # Only the two report paths read it, so a mismatch would otherwise
         # surface as an IndexError on the way to explaining a failure.
@@ -462,23 +406,6 @@ def compare(
         worst=worst,
         inverted=inverted,
         margin=float(ratio.max()) if ratio.size else 0.0,
-    )
-
-
-def verify(resolved: Resolved, model: onnx.ModelProto | None = None) -> Comparison:
-    """Hold a graph against the oracle, compiling one if none is given.
-
-    A caller holding the model it is about to write hands it over, so what is
-    verified is the artifact rather than a second compilation of the request.
-    """
-    reference = resolved.processor
-    samples = lattice(reference)
-    cpu = cpu_processor(reference)
-    return compare(
-        cpu_reference(reference, samples, cpu=cpu),
-        run_graph(compile_processor(resolved) if model is None else model, samples),
-        samples,
-        band=reference_band(reference, samples, cpu=cpu),
     )
 
 
@@ -566,12 +493,10 @@ def verify_kernel(
     settings: Sequence | None = None,
     properties: Mapping[str, Any] | None = None,
 ) -> Comparison:
-    """Hold a kernel against the oracle at `GPU_TOLERANCE`, on device zero.
-
-    The same lattice and the same reference as the graph's verification
-    (§spec:verification); only the tolerance differs, for the reason it
-    documents. A caller holding the kernel it is about to write hands it
-    over, so what is verified is the artifact.
+    """Hold a kernel against the oracle at `TOLERANCE`, on device zero
+    (§spec:verification). The package exports it as ``verify``. A caller
+    holding the kernel it is about to write hands it over, so what is verified
+    is the artifact; without one, ``resolved`` is transpiled here.
 
     ``settings`` holds one setting per argument of ``kernel``, as `checks`
     gives them: a live step's (§spec:chain), or a property's value, either
@@ -599,13 +524,13 @@ def verify_kernel(
         reference = resolved.reference(*transpiler.split_settings(kernel, settings))
         arguments = transpiler.launch_settings(kernel, settings, reference)
     # Per setting, not per chain: a CDL's breakpoints move with its grade
-    # (`emitters.cdl_breakpoints`), so the lattice does too.
+    # (`breakpoints.BREAKPOINTS`), so the lattice does too.
     samples = lattice(reference)
     cpu = cpu_processor(reference)
     return compare(
         cpu_reference(reference, samples, cpu=cpu),
         cuda.run_kernel(kernel, samples, settings=arguments),
         samples,
-        tolerance=GPU_TOLERANCE,
+        tolerance=TOLERANCE,
         band=reference_band(reference, samples, cpu=cpu),
     )

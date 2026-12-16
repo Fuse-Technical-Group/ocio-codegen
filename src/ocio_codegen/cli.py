@@ -21,7 +21,6 @@ import sys
 from collections.abc import Callable, Iterator, Sequence
 from typing import Any
 
-import onnx
 import PyOpenColorIO as OCIO
 
 from ocio_codegen import __version__, census, transpiler
@@ -43,8 +42,6 @@ from ocio_codegen.addressing import (
     resolve_colorspaces,
     resolve_display_view,
 )
-from ocio_codegen.builder import parameters
-from ocio_codegen.compiler import compile_processor
 from ocio_codegen.transpiler import UnsupportedOpError
 
 #: Exit codes. The two refusals are distinct because they call for different
@@ -76,35 +73,32 @@ def build_parser() -> argparse.ArgumentParser:
     """The whole command surface."""
     parser = argparse.ArgumentParser(
         prog="ocio_codegen",
-        description=(
-            "Compile an OpenColorIO transform into an ONNX graph, a fused CUDA "
-            "kernel, or both."
-        ),
+        description="Compile an OpenColorIO transform into a fused CUDA kernel.",
     )
     parser.add_argument("--version", action="version", version=__version__)
     subcommands = parser.add_subparsers(dest="command", required=True)
 
     emit = subcommands.add_parser(
         "compile",
-        help="emit one transform as a CUDA kernel, an ONNX graph, or both",
+        help="emit one transform as a CUDA kernel",
         description=(
-            "Emit one transform as a fused CUDA kernel (--cuda), an ONNX graph "
-            "(--onnx), or both. Name a color space pair, a display view, or a "
-            "chain file."
+            "Emit one transform as a fused CUDA kernel. Name a color space "
+            "pair, a display view, or a chain file."
         ),
     )
     _add_config(emit)
     _add_form(emit, required=True)
-    emit.add_argument("--onnx", metavar="PATH", help="write the ONNX graph here")
     emit.add_argument(
-        "--cuda", metavar="PATH", help="write the fused CUDA kernel source here"
+        "--cuda",
+        metavar="PATH",
+        required=True,
+        help="write the fused CUDA kernel source here",
     )
     emit.add_argument(
         "--verify",
         action="store_true",
-        help="hold each artifact against OCIO's CPU processor before writing "
-        "anything; holding the kernel compiles and runs it, which needs a CUDA "
-        "device",
+        help="hold the kernel against OCIO's CPU processor before writing it; "
+        "needs a CUDA device",
     )
     emit.set_defaults(run=_compile)
 
@@ -347,53 +341,28 @@ _GRADE_KEYS: dict[str, Callable[[Any, str], Any]] = {
 
 
 def _compile(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
-    if args.onnx is None and args.cuda is None:
-        parser.error(
-            "name an artifact to write: --onnx for the graph, --cuda for the kernel"
-        )
     resolved = _resolve(parser, args)
-    # Each artifact is compiled only when requested (§spec:execution-model), so
-    # a request for the kernel alone never depends on the graph's emitters.
-    model = compile_processor(resolved) if args.onnx else None
-
-    # Generated before anything verifies or writes, so a shader the
-    # transpiler refuses leaves both paths unwritten (§spec:cuda-kernel).
-    kernel = transpiler.transpile(resolved) if args.cuda else None
+    # Transpiled before anything verifies or writes, so a shader the
+    # transpiler refuses leaves the path unwritten (§spec:cuda-kernel).
+    kernel = transpiler.transpile(resolved)
 
     if args.verify:
-        # The oracle executes a graph, which needs a runtime; compiling does
-        # not, so the import stays inside the branch that uses it.
-        from ocio_codegen.oracle import verify
+        if (absent := _without_device()) is not None:
+            return absent
+        try:
+            for settings, result in _held(resolved, kernel):
+                verdict = "kernel verified" if result.ok else "kernel FAILED"
+                print(f"{verdict}{_at(kernel, settings)}: {result}")
+                if not result.ok:
+                    return FAILED
+        except RuntimeError as exc:
+            # NVRTC rejecting the kernel, or OCIO failing on the reference,
+            # is this kernel's failure, named.
+            return _refuse(exc, FAILED)
 
-        if model is not None:
-            result = verify(resolved, model)
-            print(f"{'verified' if result.ok else 'FAILED'}: {result}")
-            if not result.ok:
-                return FAILED
-
-        if kernel is not None:
-            if (absent := _without_device()) is not None:
-                return absent
-            try:
-                for settings, result in _held(resolved, kernel):
-                    verdict = "kernel verified" if result.ok else "kernel FAILED"
-                    print(f"{verdict}{_at(kernel, settings)}: {result}")
-                    if not result.ok:
-                        return FAILED
-            except RuntimeError as exc:
-                # NVRTC rejecting the kernel, or OCIO failing on the
-                # reference, is this kernel's failure, named.
-                return _refuse(exc, FAILED)
-
-    if model is not None:
-        onnx.save(model, args.onnx)
-        print(f"wrote {args.onnx}")
-    if kernel is not None:
-        with open(args.cuda, "w") as artifact:
-            artifact.write(kernel.code)
-        print(f"wrote {args.cuda}")
-    if model is not None:
-        _report_parameters(model)
+    with open(args.cuda, "w") as artifact:
+        artifact.write(kernel.code)
+    print(f"wrote {args.cuda}")
     return OK
 
 
@@ -456,23 +425,6 @@ def _at(kernel: transpiler.Kernel, settings) -> str:
 def _numbers(values) -> str:
     """Returns ``values`` as a setting is printed: space-separated."""
     return " ".join(f"{v:g}" for v in values)
-
-
-def _report_parameters(model: onnx.ModelProto) -> None:
-    """Say what the graph takes beyond the image (§spec:dynamic-properties).
-
-    A live parameter is the capability that distinguishes an emitted graph from
-    a baked table, and it is invisible in the file a caller just wrote — an
-    input backed by a default looks like any other initializer until something
-    names it. Silent where the transform carries none.
-    """
-    live = parameters(model)
-    if not live:
-        return
-    width = max(len(name) for name in live)
-    print("\nlive parameters (bind to vary per frame; unbound reads the default):")
-    for name, default in live.items():
-        print(f"  {name:{width}}  {', '.join(f'{value:g}' for value in default)}")
 
 
 def _verify(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:

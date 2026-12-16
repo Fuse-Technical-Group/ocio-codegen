@@ -2,11 +2,11 @@
 
 The kernel is the compiler's artifact
 (§spec:execution-model): the whole transform as one fused pass, which is what
-the ACES 2.0 display renders need and graph executors cannot reach. It is
+the ACES 2.0 display renders need. It is
 transpiled from the shader OCIO's own GPU renderer emits, so
 the tests hold three claims: the source is self-contained, the transpiler
 refuses what it cannot carry, and the compiled kernel agrees with the same
-oracle — at the GPU tolerance, which is the band
+oracle — at a tolerance wide enough for the band
 OCIO's own GPU renderer occupies against its CPU renderer.
 """
 
@@ -271,9 +271,9 @@ class TestRefusal:
         assert blocker.startswith(f"{curve} (static")
 
     def test_three_dimensional_texture_refused(self, built):
-        """A 3D LUT has no sampler here, and the graph emits none either; the
-        refusal names the texture. The lattice is non-identity because an
-        identity ``Lut3D`` optimizes away before any texture is published."""
+        """A 3D LUT has no sampler here, so the refusal names the texture.
+        The lattice is non-identity because an identity ``Lut3D`` optimizes
+        away before any texture is published."""
         with pytest.raises(
             transpiler.UnsupportedShaderError, match="three-dimensional"
         ) as caught:
