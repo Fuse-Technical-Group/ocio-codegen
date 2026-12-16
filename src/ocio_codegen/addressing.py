@@ -430,6 +430,14 @@ class Resolved:
         run of definitions between them, and the live steps themselves, in
         chain order (§spec:chain). OCIO optimizes within a segment and never
         across a live step."""
+        return self._segments
+
+    @functools.cached_property
+    def _segments(self) -> tuple[OCIO.Processor | LiveStep, ...]:
+        """Returns `segments`' answer, built once per chain."""
+        if not self.chain.live:
+            # One run covering the whole chain is the processor already built.
+            return (self.processor,)
         segments: list[OCIO.Processor | LiveStep] = []
         run: list[OCIO.Transform] = []
         for step in self.chain.steps:
