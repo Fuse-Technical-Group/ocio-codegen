@@ -9,6 +9,7 @@ was checked against (§spec:cuda-kernel).
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 import functools
 from collections.abc import Iterable, Iterator, Mapping, Sequence
@@ -90,9 +91,9 @@ EXPOSURE_STYLES = {"linear": OCIO.EXPOSURE_CONTRAST_LINEAR}
 
 
 @dataclasses.dataclass(frozen=True)
-class ConfigProperty:
-    """A property a config may declare dynamic, which the kernel takes as
-    arguments (§spec:dynamic-properties).
+class DynamicProperty:
+    """A dynamic property OCIO passes its shader as uniforms, which the
+    kernel takes as arguments (§spec:dynamic-properties).
 
     ``transform`` carries it, ``dynamic`` names the method asking whether it
     is dynamic there, and ``setter`` the one setting it. ``tag`` is what it
@@ -115,24 +116,60 @@ class ConfigProperty:
     read_back: bool
 
 
-def _primary(style, *, contrast: float, gamma: float, saturation: float):
-    """Returns a `GradingPrimary` in ``style`` off its identity, with every
-    channel different."""
+#: How many of a log brightness's units make one unit of offset: OCIO counts
+#: brightness in 10-bit code values over a log encoding's 6.25 stops.
+_BRIGHTNESS_PER_OFFSET = 1023 / 6.25
+
+#: How many stops of a linear exposure make one unit of offset, so a check's
+#: exposure moves as visibly as its offset does.
+_STOPS_PER_OFFSET = 10.0
+
+
+def _added(amount: float) -> OCIO.GradingRGBM:
+    """Returns an additive knob raised on red, lowered on blue, and at its
+    identity on green and master, so a swapped channel shows."""
+    return OCIO.GradingRGBM(amount, 0.0, -amount, 0.0)
+
+
+def _scaled(factor: float) -> OCIO.GradingRGBM:
+    """Returns a multiplicative knob at ``factor`` on red, its inverse on
+    blue, and at its identity on green and master."""
+    return OCIO.GradingRGBM(factor, 1.0, 1.0 / factor, 1.0)
+
+
+def _primary(style, *, offset: float, scale: float, saturation: float):
+    """Returns a `GradingPrimary` in ``style`` with every knob any style reads
+    off its identity, each channel differently: the additive knobs by
+    ``offset``, contrast and gain by ``scale``, and gamma by its inverse."""
     value = OCIO.GradingPrimary(style)
-    value.contrast = OCIO.GradingRGBM(contrast, 1.0, 1.0 / contrast, 1.0)
-    value.gamma = OCIO.GradingRGBM(gamma, 1.0, 1.0 / gamma, 1.0)
+    value.brightness = _added(offset * _BRIGHTNESS_PER_OFFSET)
+    value.offset = _added(offset)
+    value.lift = _added(offset)
+    value.exposure = _added(offset * _STOPS_PER_OFFSET)
+    value.contrast = _scaled(scale)
+    value.gain = _scaled(scale)
+    value.gamma = _scaled(1.0 / scale)
     value.saturation = saturation
     return value
 
 
-def _tone(style, *, midtones: float, contrast: float):
-    """Returns a `GradingTone` in ``style`` with its midtones moved per
-    channel and its s-contrast off one."""
+#: The five tonal zones of a `GradingTone`, each a per-channel weight over a
+#: range of the encoding.
+_TONE_ZONES = ("blacks", "shadows", "midtones", "highlights", "whites")
+
+
+def _tone(style, *, weight: float, contrast: float):
+    """Returns a `GradingTone` in ``style`` with every zone weighted per
+    channel, red by ``weight`` and blue the other way, each over the range
+    OCIO places it at for the style, and its s-contrast at ``contrast``."""
     value = OCIO.GradingTone(style)
-    middle = value.midtones
-    value.midtones = OCIO.GradingRGBMSW(
-        midtones, 1.0, 2.0 - midtones, 1.0, middle.start, middle.width
-    )
+    for zone in _TONE_ZONES:
+        held = getattr(value, zone)
+        setattr(
+            value,
+            zone,
+            OCIO.GradingRGBMSW(weight, 1.0, 2.0 - weight, 1.0, held.start, held.width),
+        )
     value.scontrast = contrast
     return value
 
@@ -142,8 +179,8 @@ def _tone(style, *, midtones: float, contrast: float):
 #: the kernel refuses (§spec:op-coverage). Each is checked two stops either
 #: way, contrast and gamma either side of one, and a grade moving every knob
 #: a style reads.
-CONFIG_PROPERTIES = {
-    "EXPOSURE": ConfigProperty(
+DYNAMIC_PROPERTIES = {
+    "EXPOSURE": DynamicProperty(
         OCIO.ExposureContrastTransform,
         "isExposureDynamic",
         "setExposure",
@@ -152,7 +189,7 @@ CONFIG_PROPERTIES = {
         checks=(2.0, -2.0),
         read_back=False,
     ),
-    "CONTRAST": ConfigProperty(
+    "CONTRAST": DynamicProperty(
         OCIO.ExposureContrastTransform,
         "isContrastDynamic",
         "setContrast",
@@ -161,7 +198,7 @@ CONFIG_PROPERTIES = {
         checks=(1.25, 0.8),
         read_back=False,
     ),
-    "GAMMA": ConfigProperty(
+    "GAMMA": DynamicProperty(
         OCIO.ExposureContrastTransform,
         "isGammaDynamic",
         "setGamma",
@@ -170,27 +207,27 @@ CONFIG_PROPERTIES = {
         checks=(1.2, 0.85),
         read_back=False,
     ),
-    "GRADING_PRIMARY": ConfigProperty(
+    "GRADING_PRIMARY": DynamicProperty(
         OCIO.GradingPrimaryTransform,
         "isDynamic",
         "setValue",
         tag="primary",
         uniform="grading_primary_",
         checks=(
-            lambda style: _primary(style, contrast=1.1, gamma=0.9, saturation=1.2),
-            lambda style: _primary(style, contrast=0.9, gamma=1.15, saturation=0.8),
+            lambda style: _primary(style, offset=0.02, scale=1.1, saturation=1.2),
+            lambda style: _primary(style, offset=-0.02, scale=0.9, saturation=0.8),
         ),
         read_back=True,
     ),
-    "GRADING_TONE": ConfigProperty(
+    "GRADING_TONE": DynamicProperty(
         OCIO.GradingToneTransform,
         "isDynamic",
         "setValue",
         tag="tone",
         uniform="grading_tone_",
         checks=(
-            lambda style: _tone(style, midtones=1.2, contrast=1.1),
-            lambda style: _tone(style, midtones=0.85, contrast=0.9),
+            lambda style: _tone(style, weight=1.2, contrast=1.1),
+            lambda style: _tone(style, weight=0.85, contrast=0.9),
         ),
         read_back=True,
     ),
@@ -207,7 +244,7 @@ def dynamic_transform(processor: OCIO.Processor, kind: str) -> OCIO.Transform | 
 def carrier(transforms: Iterable[OCIO.Transform], kind: str) -> OCIO.Transform | None:
     """Returns the first of ``transforms`` carrying ``kind`` dynamic, such as
     the ops of one ``createGroupTransform`` asked for several kinds."""
-    recipe = CONFIG_PROPERTIES[kind]
+    recipe = DYNAMIC_PROPERTIES[kind]
     for transform in transforms:
         if (
             isinstance(transform, recipe.transform)
@@ -382,18 +419,177 @@ class Exposure:
         return transform
 
 
+#: The styles a grading op step may take, by the name a step spells and the
+#: OCIO style it selects. Each style's arithmetic assumes an encoding: ``log``
+#: a logarithmic one, ``linear`` scene-linear light, and ``video`` a display
+#: encoding.
+GRADING_STYLES = {
+    "log": OCIO.GRADING_LOG,
+    "linear": OCIO.GRADING_LIN,
+    "video": OCIO.GRADING_VIDEO,
+}
+
+#: How many numbers an OCIO grading knob of each type takes: red, green, blue
+#: and master, then a tonal zone's start and width.
+_KNOB_WIDTHS = {OCIO.GradingRGBM: 4, OCIO.GradingRGBMSW: 6}
+
+#: A per-channel knob: red, green, blue, and master.
+RGBM = tuple[float, float, float, float]
+
+#: A tonal zone's knob: red, green, blue, master, start and width.
+RGBMSW = tuple[float, float, float, float, float, float]
+
+
+@dataclasses.dataclass(frozen=True)
+class _GradingOp:
+    """A grading step that is one of OCIO's grading ops, made dynamic
+    (§spec:dynamic-properties): the kernel cuts it out as a segment of its
+    own, and takes each uniform OCIO's shader passes for it as an argument.
+
+    Each knob a step names is set on OCIO's value for the style, and every
+    knob left ``None`` keeps OCIO's default there, so the step states only
+    what it changes. A knob is validated where it is set, against the type
+    OCIO holds it as.
+    """
+
+    #: OCIO's transform for the op.
+    op: ClassVar[type]
+
+    style: str = "log"
+
+    def __post_init__(self) -> None:
+        """Refuses a style OCIO has no op for, and a knob OCIO cannot hold."""
+        if self.style not in GRADING_STYLES:
+            raise AddressError(
+                f"{self.op_name} style {self.style!r} is not one of "
+                f"{', '.join(GRADING_STYLES)}"
+            )
+        # OCIO checks a knob's range only where the value is set on the op.
+        try:
+            self.transform()
+        except OCIO_ERRORS as exc:
+            raise AddressError(str(exc)) from exc
+
+    def __str__(self) -> str:
+        return f"{self.op_name} {self.style}"
+
+    @property
+    def op_name(self) -> str:
+        """Returns the op's name as OCIO spells it."""
+        return self.op.__name__.removesuffix("Transform")
+
+    def value(self) -> Any:
+        """Returns OCIO's value for the op in the step's style, with each knob
+        the step names set. Raises ``AddressError`` naming a knob OCIO
+        cannot hold."""
+        value = self.op(GRADING_STYLES[self.style]).getValue()
+        for field in dataclasses.fields(self):
+            setting = getattr(self, field.name)
+            if field.name == "style" or setting is None:
+                continue
+            name = field.name.split("_")
+            attribute = name[0] + "".join(part.title() for part in name[1:])
+            held = getattr(value, attribute)
+            width = _KNOB_WIDTHS.get(type(held), 1)
+            try:
+                if width > 1 and len(setting) != width:
+                    raise TypeError(setting)
+                knob = type(held)(*setting) if width > 1 else float(setting)
+            except (TypeError, ValueError) as exc:
+                raise AddressError(
+                    f"{self.op_name} {field.name} takes {width} "
+                    f"number{'s' if width > 1 else ''}, found {setting!r}"
+                ) from exc
+            setattr(value, attribute, knob)
+        return value
+
+    def transform(self) -> OCIO.Transform:
+        """Returns OCIO's op at the step's value, made dynamic so OCIO's
+        optimizer keeps it at its identity and its shader passes the value as
+        uniforms."""
+        transform = self.op(GRADING_STYLES[self.style])
+        transform.setValue(self.value())
+        transform.makeDynamic()
+        return transform
+
+
+@dataclasses.dataclass(frozen=True)
+class Primary(_GradingOp):
+    """A live ``GradingPrimary`` step. Which knobs reach the picture depends
+    on the style: ``log`` reads brightness, contrast, gamma and the pivots,
+    ``linear`` offset, exposure, contrast and the pivot, ``video`` lift,
+    gamma, gain, offset and the pivots; every style reads saturation and the
+    clamps."""
+
+    op: ClassVar[type] = OCIO.GradingPrimaryTransform
+
+    brightness: RGBM | None = None
+    contrast: RGBM | None = None
+    gamma: RGBM | None = None
+    offset: RGBM | None = None
+    exposure: RGBM | None = None
+    lift: RGBM | None = None
+    gain: RGBM | None = None
+    saturation: float | None = None
+    pivot: float | None = None
+    pivot_black: float | None = None
+    pivot_white: float | None = None
+    clamp_black: float | None = None
+    clamp_white: float | None = None
+
+
+@dataclasses.dataclass(frozen=True)
+class Tone(_GradingOp):
+    """A live ``GradingTone`` step: a per-channel weight over each of five
+    tonal zones, and an s-contrast."""
+
+    op: ClassVar[type] = OCIO.GradingToneTransform
+
+    blacks: RGBMSW | None = None
+    shadows: RGBMSW | None = None
+    midtones: RGBMSW | None = None
+    highlights: RGBMSW | None = None
+    whites: RGBMSW | None = None
+    scontrast: float | None = None
+
+
+@dataclasses.dataclass(frozen=True)
+class RGBCurve(_GradingOp):
+    """A ``GradingRGBCurve`` step at its identity. OCIO passes a curve's
+    control points as arrays, so the transpiler refuses it naming them
+    (§spec:op-coverage)."""
+
+    op: ClassVar[type] = OCIO.GradingRGBCurveTransform
+
+
+@dataclasses.dataclass(frozen=True)
+class HueCurve(_GradingOp):
+    """A ``GradingHueCurve`` step at its identity, refused as `RGBCurve` is."""
+
+    op: ClassVar[type] = OCIO.GradingHueCurveTransform
+
+
 #: A step the config defines, which OCIO optimizes within its segment.
 Definition = Conversion | DisplayView
 
-#: A grading step, which the kernel holds apart from OCIO's optimizer and
-#: takes as a launch argument (§spec:dynamic-properties).
+#: A grading step whose arithmetic the transpiler writes, taking one launch
+#: argument (§spec:graded-render, §spec:exposed-render).
 LiveStep = CDL | Exposure
 
-#: Any step a chain carries.
-Step = Definition | LiveStep
+#: A grading step that is OCIO's own op, taking its uniforms as arguments.
+GradingOp = Primary | Tone | RGBCurve | HueCurve
 
-#: The step types a chain holds apart as live.
+#: Any step a chain carries.
+Step = Definition | LiveStep | GradingOp
+
+#: The step types that place a chain in a color space.
+DEFINITIONS: tuple[type[Definition], ...] = get_args(Definition)
+
+#: The step types whose arithmetic the transpiler writes.
 LIVE_STEPS: tuple[type[LiveStep], ...] = get_args(LiveStep)
+
+#: The step types that are OCIO's grading ops.
+GRADING_OPS: tuple[type[GradingOp], ...] = get_args(GradingOp)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -418,11 +614,12 @@ class Chain:
     @property
     def definitions(self) -> tuple[Definition, ...]:
         """Returns the conversions and views, in order."""
-        return tuple(s for s in self.steps if not isinstance(s, LIVE_STEPS))
+        return tuple(s for s in self.steps if isinstance(s, DEFINITIONS))
 
     @property
     def live(self) -> tuple[LiveStep, ...]:
-        """Returns the grading steps, in the order the kernel takes them."""
+        """Returns the grading steps whose arithmetic the transpiler writes,
+        in the order the kernel takes them."""
         return tuple(s for s in self.steps if isinstance(s, LIVE_STEPS))
 
     @property
@@ -508,7 +705,7 @@ class Resolved:
         setting it authors when ``settings`` is ``None`` (§spec:chain).
 
         ``properties`` sets each dynamic property it names, by
-        `CONFIG_PROPERTIES` kind, on the op carrying it; a kind no op carries
+        `DYNAMIC_PROPERTIES` kind, on the op carrying it; a kind no op carries
         dynamic changes nothing, and one left out stays at the config's value.
 
         The whole chain rather than its segments, so OCIO optimizes across
@@ -525,20 +722,17 @@ class Resolved:
         for kind, value in properties.items():
             transform = carrier(group, kind)
             if transform is not None:
-                getattr(transform, CONFIG_PROPERTIES[kind].setter)(value)
+                getattr(transform, DYNAMIC_PROPERTIES[kind].setter)(value)
         return _processor(
             self._uncached, [group], uri=self.config_uri, flags=self.optimization
         )
 
     @functools.cached_property
     def _uncached(self) -> OCIO.Config:
-        """Returns an empty config that caches no processor, which `reference`
-        builds a processor with a property set in. OCIO's processor cache
-        keys a dynamic op without its value, so a caching config would answer
-        with the processor at the config's value."""
-        uncached = OCIO.Config.CreateRaw()
-        uncached.setProcessorCacheFlags(OCIO.PROCESSOR_CACHE_OFF)
-        return uncached
+        """Returns an empty config caching no processor, which `reference`
+        builds a processor with a property set in: the group it builds holds
+        resolved ops, so no color space needs the config's names."""
+        return _cache_off(OCIO.Config.CreateRaw())
 
     def _at_settings(self, settings: Sequence[Any] | None) -> OCIO.Processor:
         """Returns `reference`'s processor before any property is set."""
@@ -557,21 +751,30 @@ class Resolved:
             else step.transform()
             for step in self.chain.steps
         ]
-        return _processor(
-            self.config, transforms, uri=self.config_uri, flags=self.optimization
-        )
+        return self._run(transforms)
 
     def _run(self, transforms: list[OCIO.Transform]) -> OCIO.Processor:
-        """Returns the processor for one run of definitions."""
+        """Returns the processor for a run of the chain's transforms, built in
+        `_building`."""
         return _processor(
-            self.config, transforms, uri=self.config_uri, flags=self.optimization
+            self._building, transforms, uri=self.config_uri, flags=self.optimization
         )
 
+    @functools.cached_property
+    def _building(self) -> OCIO.Config:
+        """Returns the config the chain's processors are built in: the config
+        itself, or a copy caching no processor where a step is a grading op,
+        whose value is dynamic. The copy keeps the config's color spaces,
+        which the chain's definitions name."""
+        if not any(isinstance(step, GRADING_OPS) for step in self.chain.steps):
+            return self.config
+        return _cache_off(copy.deepcopy(self.config))
+
     def segments(self) -> tuple[OCIO.Processor | LiveStep, ...]:
-        """Returns the chain cut at each live step: OCIO's processor for each
-        run of definitions between them, and the live steps themselves, in
-        chain order (§spec:chain). OCIO optimizes within a segment and never
-        across a live step."""
+        """Returns the chain cut at each grading step: OCIO's processor for
+        each run of definitions between them and for each grading op, and the
+        live steps themselves, in chain order (§spec:chain). OCIO optimizes
+        within a segment and never across a grading step."""
         return tuple(segment for _, segment in self._segments)
 
     def segment_starts(self) -> tuple[int, ...]:
@@ -583,19 +786,24 @@ class Resolved:
     def _segments(self) -> tuple[tuple[int, OCIO.Processor | LiveStep], ...]:
         """Returns `segments`' answer, each beside its first step's index,
         built once per chain."""
-        if not self.chain.live:
+        if all(isinstance(step, DEFINITIONS) for step in self.chain.steps):
             # One run covering the whole chain is the processor already built.
             return ((0, self.processor),)
         segments: list[tuple[int, OCIO.Processor | LiveStep]] = []
         run: list[OCIO.Transform] = []
         for position, step in enumerate(self.chain.steps):
-            if isinstance(step, LIVE_STEPS):
-                if run:
-                    segments.append((position - len(run), self._run(run)))
-                    run = []
-                segments.append((position, step))
-            else:
+            if isinstance(step, DEFINITIONS):
                 run.append(step.transform())
+                continue
+            if run:
+                segments.append((position - len(run), self._run(run)))
+                run = []
+            # A grading op is OCIO's shader of its own; a live step is the
+            # transpiler's arithmetic.
+            cut = (
+                self._run([step.transform()]) if isinstance(step, GRADING_OPS) else step
+            )
+            segments.append((position, cut))
         if run:
             segments.append((len(self.chain.steps) - len(run), self._run(run)))
         return tuple(segments)
@@ -640,7 +848,7 @@ def resolve_chain(config: OCIO.Config, chain: Chain, *, uri: str) -> Resolved:
     here: str | None = None
     written = ""
     for number, step in enumerate(chain.steps, start=1):
-        if isinstance(step, LIVE_STEPS):
+        if not isinstance(step, DEFINITIONS):
             continue
         where = f"step {number}'s " if len(chain.steps) > 1 else ""
         _require_colorspace(config, step.src, uri=uri, role=f"{where}source")
@@ -734,6 +942,15 @@ def enumerate_requests(
                 f"view {display}/{view}",
                 resolve_display_view(config, display, view, src=reference, uri=uri),
             )
+
+
+def _cache_off(config: OCIO.Config) -> OCIO.Config:
+    """Returns ``config`` with its processor cache off, for building a
+    processor that carries a dynamic value. OCIO's processor cache keys a
+    dynamic op without its value, so a caching config answers with the
+    processor it built for the same op at another value."""
+    config.setProcessorCacheFlags(OCIO.PROCESSOR_CACHE_OFF)
+    return config
 
 
 def _processor(
