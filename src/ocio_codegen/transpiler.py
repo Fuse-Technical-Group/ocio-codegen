@@ -581,13 +581,19 @@ def _header(resolved: Resolved, arguments: tuple[Argument, ...]) -> str:
             "// Fused CUDA kernel. Compile with NVRTC; --use_fast_math holds the",
             "// tolerance this file was verified at (§spec:cuda-kernel).",
             *(
-                f"// {HEADER_PREFIX}{key}: {value}"
+                f"// {HEADER_PREFIX}{key}: {_comment_safe(str(value))}"
                 for key, value in facts.items()
                 if value is not None
             ),
         ]
     )
 
+
+def _comment_safe(value: str) -> str:
+    """Returns ``value`` with the characters that end or extend a ``//`` line
+    escaped. A config file names its spaces and itself, so a line break there
+    would otherwise end the comment and compile what follows."""
+    return value.replace("\\", "\\\\").replace("\n", "\\n").replace("\r", "\\r")
 
 
 def transpile(resolved: Resolved) -> Kernel:

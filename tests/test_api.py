@@ -243,3 +243,14 @@ def test_a_conversion_records_the_targets_encoding(pair, encoding):
 def test_a_display_view_records_the_displays_encoding(display_view, encoding):
     assert compile_display_view(*display_view).encoding == encoding
 
+
+def test_a_newline_in_a_name_stays_inside_the_header_comment(config, config_uri):
+    """A config file names its spaces, and a name is copied into the header,
+    so a line break in one would end the comment and compile what follows."""
+    resolved = dataclasses.replace(
+        resolve_colorspaces(config, "ACEScg", "ACES2065-1", uri=config_uri),
+        config_name="studio\n__device__ int injected = 1;\r",
+    )
+    lines = transpile(resolved).code.splitlines()
+    assert any("injected" in line for line in lines)
+    assert all(line.startswith("//") for line in lines if "injected" in line)
