@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import dataclasses
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Any
 
 import numpy as np
@@ -30,12 +30,13 @@ import PyOpenColorIO as OCIO
 
 from ocio_codegen import __version__
 from ocio_codegen.addressing import (
-    EXPOSURE_STYLE,
     GRADE_STYLES,
     IDENTITY_GRADE,
+    LIVE_STEPS,
     OPTIMIZATION_FLAGS,
     Grade,
     Resolved,
+    Step,
 )
 
 __all__ = [
@@ -298,20 +299,23 @@ def _vector_code() -> str:
 #: cache 32-way, measured at 5x the whole kernel's cost.
 _PRELUDE = _TYPES + _MATRICES_AND_SCALARS + _vector_code() + _HALF
 
-#: A graded render's argument and its arithmetic (§spec:graded-render). The
-#: grade arrives by value — ten floats, slope, offset, and power per channel
-#: then saturation — so a consumer changes it between launches with nothing to
-#: upload. ``@CLAMPS@`` selects the style and ``@LUMA_*@`` the saturation
-#: weights, both read off OCIO's own CDL transform.
-_GRADE = r"""
+#: A CDL step's argument (§spec:graded-render). The grade arrives by value —
+#: ten floats, slope, offset, and power per channel then saturation — so a
+#: consumer changes it between launches with nothing to upload.
+_GRADE_STRUCT = r"""
 struct Grade {
     float slope[3];
     float offset[3];
     float power[3];
     float saturation;
 };
+"""
 
-__device__ vec4 grade_cdl(vec4 c, const Grade& g) {
+#: A CDL step's arithmetic in one style. ``@STYLE@`` names the function,
+#: ``@CLAMPS@`` selects the style and ``@LUMA_*@`` the saturation weights, all
+#: read off OCIO's own CDL transform.
+_GRADE = r"""
+__device__ vec4 grade_@STYLE@(vec4 c, const Grade& g) {
     const bool clamps = @CLAMPS@;
     float v[3] = {c.x, c.y, c.z};
     for (int k = 0; k < 3; ++k) {
@@ -332,7 +336,7 @@ __device__ vec4 grade_cdl(vec4 c, const Grade& g) {
 }
 """
 
-#: A live exposure's arithmetic (§spec:exposed-render): OCIO's linear
+#: An exposure step's arithmetic (§spec:exposed-render): OCIO's linear
 #: ``ExposureContrast`` at contrast and gamma 1 scales each channel by
 #: ``2 ** stops``. The stops arrive by value, as the grade does, so a consumer
 #: changes them between launches with nothing to upload.
@@ -348,7 +352,8 @@ __device__ vec4 expose(vec4 c, float stops) {
 #: in place of a launch (§spec:cuda-kernel). It takes and returns RGB, because
 #: alpha bypasses the kernel (§spec:execution-model); the fourth channel
 #: exists only inside the call, at zero. ``@ARGS@`` and ``@CALL@`` are filled
-#: per request; ``@CALL@`` renders the pixel ``p``.
+#: per chain; ``@CALL@`` runs the pixel ``p`` through every segment and live
+#: step in the chain's order (§spec:chain).
 _PIXEL = r"""
 __device__ vec3 @NAME@(vec3 rgb@ARGS@) {
     vec4 p = vec4(rgb, 0.f);
@@ -402,10 +407,11 @@ class Argument:
     """One live argument an entry point takes after the pixel count, by value
     (§spec:dynamic-properties).
 
-    ``step`` names the live op it drives, ``type`` its C++ type in the source,
-    and ``default`` the values at which the op is its identity, laid out as
-    the argument is. ``style`` is the op's style, which decides its
-    arithmetic: a CDL's in `GRADE_STYLES` clamps or does not.
+    ``step`` names the kind of live step it drives and ``position`` that
+    step's index in `Kernel.steps`. ``type`` is its C++ type in the source,
+    and ``default`` the setting the step authors, laid out as the argument
+    is. ``style`` is the step's style, which decides its arithmetic: a CDL's
+    in `GRADE_STYLES` clamps or does not.
     """
 
     step: str
@@ -413,6 +419,7 @@ class Argument:
     type: str
     default: tuple[float, ...]
     style: str
+    position: int
 
     def __str__(self) -> str:
         """Returns the argument as a header line lists it."""
@@ -435,16 +442,16 @@ class Kernel:
     """The compiled transform: the ``.cu`` source, and what a consumer needs
     to place it (§spec:cuda-kernel).
 
-    ``code`` is the source. ``source`` and ``target`` are the color spaces the
-    transform converts between, ``target`` a display when ``view`` names the
-    view rendered on it. ``encoding`` is the target's OCIO encoding, ``""``
-    when the config declares none.
+    ``code`` is the source. ``source`` and ``target`` are the chain's first
+    space and its last space or display, and ``steps`` the chain itself
+    (§spec:chain). ``encoding`` is the target's OCIO encoding, ``""`` when the
+    config declares none.
     """
 
     code: str
     source: str
     target: str
-    view: str | None
+    steps: tuple[Step, ...]
     config_name: str
     config_uri: str
     encoding: str
@@ -474,6 +481,24 @@ class Kernel:
                 return entry.name
         raise ValueError(f"no {precision!r} entry point; name one of {PRECISIONS}")
 
+    def values(self, settings: Sequence[Any] | None = None) -> list[tuple[float, ...]]:
+        """Returns each live argument's value, in launch order: its entry of
+        ``settings`` laid out as the argument is, or its default when
+        ``settings`` is ``None``. Raises ``ValueError`` when ``settings``
+        holds a different count."""
+        if settings is None:
+            return [argument.default for argument in self.arguments]
+        if len(settings) != len(self.arguments):
+            names = ", ".join(argument.name for argument in self.arguments) or "none"
+            raise ValueError(
+                f"this kernel takes {len(self.arguments)} live settings, one per "
+                f"argument ({names}), given {len(settings)}"
+            )
+        return [
+            argument_values(argument, setting)
+            for argument, setting in zip(self.arguments, settings, strict=True)
+        ]
+
 
 def _entry_name(precision: str, arguments: tuple[Argument, ...]) -> str:
     """Returns ``apply``, a tag per live argument, then ``precision``. Each
@@ -488,23 +513,37 @@ def _grade_values(grade: Grade) -> tuple[float, ...]:
     return (*grade.slope, *grade.offset, *grade.power, grade.saturation)
 
 
-def _arguments(resolved: Resolved) -> tuple[Argument, ...]:
-    """Returns the live arguments ``resolved`` carries, in the order they
-    lead the render (§spec:exposed-render, §spec:graded-render)."""
+def _arguments(steps: tuple[Step, ...]) -> tuple[Argument, ...]:
+    """Returns the live arguments of a chain's ``steps``, in chain order, each
+    at the setting its step authors. A kind repeated in the chain numbers its
+    later arguments from 2, so every argument has a name of its own."""
     arguments = []
-    if resolved.exposure:
-        arguments.append(Argument("exposure", "stops", "float", (0.0,), EXPOSURE_STYLE))
-    if resolved.grade is not None:
-        identity = _grade_values(IDENTITY_GRADE)
-        arguments.append(Argument("cdl", "g", "Grade", identity, resolved.grade))
+    seen: dict[str, int] = {}
+    for position, step in enumerate(steps):
+        if not isinstance(step, LIVE_STEPS):
+            continue
+        kind = step.kind
+        recipe = _STEPS[kind]
+        seen[kind] = seen.get(kind, 0) + 1
+        name = recipe.name + (str(seen[kind]) if seen[kind] > 1 else "")
+        arguments.append(
+            Argument(
+                kind,
+                name,
+                recipe.type,
+                recipe.values(step.setting),
+                step.style,
+                position,
+            )
+        )
     return tuple(arguments)
 
 
 def _grade_code(style: str) -> str:
-    """The grade's struct and arithmetic for ``style``, with the saturation
-    weights OCIO's own CDL carries rather than ones assumed here."""
+    """The grade's arithmetic for ``style``, with the saturation weights
+    OCIO's own CDL carries rather than ones assumed here."""
     luma = IDENTITY_GRADE.transform(style).getSatLumaCoefs()
-    code = _GRADE.replace(
+    code = _GRADE.replace("@STYLE@", style.lower()).replace(
         "@CLAMPS@", "true" if GRADE_STYLES[style] == OCIO.CDL_ASC else "false"
     )
     for channel, weight in zip("RGB", luma, strict=True):
@@ -514,40 +553,58 @@ def _grade_code(style: str) -> str:
 
 @dataclasses.dataclass(frozen=True)
 class _Step:
-    """How one live step reaches the source: the tag it adds to the entry
-    points' names, how it applies to the pixel ``@P@``, and how a value a
-    caller gives it is laid out as its argument."""
+    """How one kind of live step reaches the source: the tag it adds to the
+    entry points' names, its argument's base name and C++ type, how it
+    applies to the pixel ``@P@`` with its argument ``@A@`` in style
+    ``@STYLE@``, how a setting is laid out as its argument, and the support
+    code a kernel carries for the styles of the kind its chain holds."""
 
     tag: str
+    name: str
+    type: str
     apply: str
     values: Callable[[Any], tuple[float, ...]]
+    support: Callable[[list[str]], list[str]]
 
 
-#: Every live step the transpiler emits, keyed by `Argument.step`.
+#: Every kind of live step the transpiler emits, keyed by `Argument.step`,
+#: which is the step's ``kind``. The order is the order their support code
+#: appears in the source.
 _STEPS = {
-    "exposure": _Step("exp", "expose(@P@, stops)", lambda stops: (float(stops),)),
-    "cdl": _Step("cdl", "grade_cdl(@P@, g)", _grade_values),
+    "exposure": _Step(
+        "exp",
+        "stops",
+        "float",
+        "expose(@P@, @A@)",
+        lambda stops: (float(stops),),
+        lambda styles: [_EXPOSE],
+    ),
+    "cdl": _Step(
+        "cdl",
+        "g",
+        "Grade",
+        "grade_@STYLE@(@P@, @A@)",
+        _grade_values,
+        lambda styles: [_GRADE_STRUCT, *map(_grade_code, styles)],
+    ),
 }
 
 
 def argument_values(argument: Argument, value: Any) -> tuple[float, ...]:
-    """Returns ``value`` laid out as ``argument`` is: stops for an exposure,
-    a `Grade` for a CDL."""
+    """Returns the setting ``value`` laid out as ``argument`` is: stops for an
+    exposure, a `Grade` for a CDL."""
     return _STEPS[argument.step].values(value)
 
 
-def _functions(function: str, arguments: tuple[Argument, ...]) -> str:
-    """Returns the device function and the entry points calling it, for OCIO's
-    shader ``function`` led by ``arguments``."""
+def _functions(call: str, arguments: tuple[Argument, ...]) -> str:
+    """Returns the device function and the entry points calling it, the
+    device function rendering the pixel ``p`` as ``call``."""
     declared = "".join(f", {a.type} {a.name}" for a in arguments)
     passed = "".join(f", {a.name}" for a in arguments)
-    pixel = "p"
-    for argument in arguments:
-        pixel = _STEPS[argument.step].apply.replace("@P@", pixel)
     code = (
         _PIXEL.replace("@NAME@", DEVICE_FUNCTION)
         .replace("@ARGS@", declared)
-        .replace("@CALL@", f"{function}({pixel})")
+        .replace("@CALL@", call)
     )
     for precision, template in _ENTRY.items():
         code += (
@@ -570,7 +627,7 @@ def _header(resolved: Resolved, arguments: tuple[Argument, ...]) -> str:
         "config.uri": resolved.config_uri,
         "source": resolved.source,
         "target": resolved.target,
-        "view": resolved.view,
+        "steps": "; ".join(str(step) for step in resolved.chain.steps),
         "target.encoding": resolved.target_encoding,
         **{f"entry.{p}": _entry_name(p, arguments) for p in PRECISIONS},
         "arguments": ", ".join(str(a) for a in arguments) or None,
@@ -596,44 +653,88 @@ def _comment_safe(value: str) -> str:
     return value.replace("\\", "\\\\").replace("\n", "\\n").replace("\r", "\\r")
 
 
-def transpile(resolved: Resolved) -> Kernel:
-    """Returns the kernel record for a resolved transform, or refuses.
+#: The name a lone segment's shader takes: OCIO's own defaults, so a one-step
+#: chain's source reads as OCIO's shader does.
+_LONE_SEGMENT = ("OCIOMain", "ocio")
 
-    The shader is extracted at the same optimization level the oracle runs
-    (`addressing.OPTIMIZATION_FLAGS`), so the kernel and the reference
-    disagree only on arithmetic, never on which ops ran. A graded request
-    leads the shader with the grade, taken as an argument
-    (§spec:graded-render), and an exposed request leads it with the exposure,
-    taken the same way (§spec:exposed-render).
+
+def _segment_names(index: int, count: int) -> tuple[str, str]:
+    """Returns the function name and resource prefix of segment ``index`` of
+    ``count``. Every segment's shader defines its own helpers and tables, so
+    each of several takes a prefix of its own and none collides."""
+    if count == 1:
+        return _LONE_SEGMENT
+    name = f"ocio_segment{index}"
+    return name, name
+
+
+def transpile(resolved: Resolved) -> Kernel:
+    """Returns the kernel record for a resolved chain, or refuses.
+
+    The chain is cut at each live step (§spec:chain): each run of definitions
+    is OCIO's shader for it, extracted at the same optimization level the
+    oracle runs (`addressing.OPTIMIZATION_FLAGS`), and each live step is
+    arithmetic of the transpiler's taking a launch argument
+    (§spec:graded-render, §spec:exposed-render). The device function calls
+    them in the chain's order.
 
     Raises `UnsupportedShaderError` naming every uniform and texture the
-    transpiler has no path for, before anything is emitted.
+    transpiler has no path for, across every segment, before anything is
+    emitted.
     """
-    desc = OCIO.GpuShaderDesc.CreateShaderDesc(language=LANGUAGE)
-    resolved.processor.getOptimizedGPUProcessor(
-        OPTIMIZATION_FLAGS
-    ).extractGpuShaderInfo(desc)
-    _refuse_unsupported(desc)
+    segments = resolved.segments()
+    processors = [s for s in segments if isinstance(s, OCIO.Processor)]
+    descs = []
+    for index, processor in enumerate(processors):
+        function, prefix = _segment_names(index, len(processors))
+        desc = OCIO.GpuShaderDesc.CreateShaderDesc(
+            language=LANGUAGE, functionName=function, resourcePrefix=prefix
+        )
+        processor.getOptimizedGPUProcessor(OPTIMIZATION_FLAGS).extractGpuShaderInfo(
+            desc
+        )
+        descs.append(desc)
+    _refuse_unsupported(descs)
 
-    arguments = _arguments(resolved)
-    leading = [_EXPOSE] if resolved.exposure else []
-    if resolved.grade is not None:
-        leading.append(_grade_code(resolved.grade))
+    arguments = _arguments(resolved.chain.steps)
+    # The live segments come in chain order, as the arguments do.
+    shaders = iter(descs)
+    live_arguments = iter(arguments)
+    pixel = "p"
+    for segment in segments:
+        if isinstance(segment, OCIO.Processor):
+            pixel = f"{next(shaders).getFunctionName()}({pixel})"
+            continue
+        argument = next(live_arguments)
+        pixel = (
+            _STEPS[argument.step]
+            .apply.replace("@P@", pixel)
+            .replace("@A@", argument.name)
+            .replace("@STYLE@", argument.style.lower())
+        )
+
+    live = resolved.chain.live
+    support = [
+        code
+        for kind, recipe in _STEPS.items()
+        if (styles := sorted({s.style for s in live if s.kind == kind}))
+        for code in recipe.support(styles)
+    ]
     code = "\n".join(
         [
             _header(resolved, arguments),
             _PRELUDE,
-            "".join(_table(texture) for texture in desc.getTextures()),
-            _transpile(desc.getShaderText()),
-            *leading,
-            _functions(desc.getFunctionName(), arguments),
+            *("".join(_table(texture) for texture in d.getTextures()) for d in descs),
+            *(_transpile(d.getShaderText()) for d in descs),
+            *support,
+            _functions(pixel, arguments),
         ]
     )
     return Kernel(
         code=code,
         source=resolved.source,
         target=resolved.target,
-        view=resolved.view,
+        steps=resolved.chain.steps,
         config_name=resolved.config_name,
         config_uri=resolved.config_uri,
         encoding=resolved.target_encoding,
@@ -642,22 +743,24 @@ def transpile(resolved: Resolved) -> Kernel:
     )
 
 
-def _refuse_unsupported(desc) -> None:
-    """Name everything the transpiler has no path for, then refuse once.
+def _refuse_unsupported(descs) -> None:
+    """Name everything the transpiler has no path for, across every
+    segment's shader, then refuse once.
 
     Refusing before emission names them all, as the compiler does for ops
     (§spec:op-coverage).
     """
     blocked: list[str] = []
-    for name, _ in desc.getUniforms():
-        blocked.append(f"uniform {name!r} (a dynamic property the graph takes)")
-    for texture in desc.getTextures():
-        if texture.interpolation not in _SAMPLED:
-            blocked.append(
-                f"texture {texture.textureName!r} ({texture.interpolation.name})"
-            )
-    for texture in desc.get3DTextures():
-        blocked.append(f"texture {texture.textureName!r} (three-dimensional)")
+    for desc in descs:
+        for name, _ in desc.getUniforms():
+            blocked.append(f"uniform {name!r} (a dynamic property the graph takes)")
+        for texture in desc.getTextures():
+            if texture.interpolation not in _SAMPLED:
+                blocked.append(
+                    f"texture {texture.textureName!r} ({texture.interpolation.name})"
+                )
+        for texture in desc.get3DTextures():
+            blocked.append(f"texture {texture.textureName!r} (three-dimensional)")
     if blocked:
         raise UnsupportedShaderError(
             f"{', '.join(blocked)} {'is' if len(blocked) == 1 else 'are'} not "

@@ -4,34 +4,6 @@ Derived from SPEC.md. Every item traces to a spec gap. Sections are
 in build-dependency order. Completed work is removed; presence here
 means the work is not done.
 
-## Chain §road:chain
-
-A request is an ordered chain of conversions, views and grading steps,
-compiled into one kernel cut at each live step (§spec:chain).
-
-### Compile a chain §road:compile-chain
-
-Add the chain and its steps to `addressing.py`, cut the kernel at each CDL
-and exposure step in `cuda.py`, take the reference as OCIO's group
-transform of the whole chain in `oracle.py`, and expose `compile_chain`
-from `__init__.py`; the one-step entry points become chains
-(§spec:chain, §spec:graded-render, §spec:exposed-render).
-
-### Name a chain on the command line §road:chain-cli
-
-`compile` reads a chain file beside the one-step short forms, and the
-`--grade` and `--exposure` flags retire from `compile`, `verify` and
-`bench` in `cli.py`, with the README's usage and live-parameter sections
-rewritten for the chain (§spec:chain). Depends on §road:compile-chain.
-
-**Verify:** A chain file naming a CDL, `Log3G10 REDWideGamutRGB -> ACEScg`,
-an exposure, and `ACEScg -> sRGB - Display / ACES 2.0 - SDR 100 nits
-(Rec.709)` compiles with `compile --cuda chain.cu --verify`, and every
-setting it verifies at agrees. The record lists the CDL's ten floats and
-the exposure's stops as live arguments, in launch order. A chain whose
-steps meet in different spaces is refused, naming both. `--grade` and
-`--exposure` are gone from `--help`.
-
 ## Live arguments from OCIO's uniforms §road:live-uniforms
 
 Every property OCIO passes as a scalar uniform reaches the kernel as a
@@ -42,8 +14,7 @@ launch argument (§spec:dynamic-properties).
 Turn each scalar, three-component and flag uniform in OCIO's shader into a
 by-value argument at the config's value, listed in the record and named
 apart in the entry point, in `cuda.py`, and retire the refusal of every
-uniform but arrays (§spec:dynamic-properties, §spec:op-coverage). Depends
-on §road:compile-chain.
+uniform but arrays (§spec:dynamic-properties, §spec:op-coverage).
 
 ### Grade with GradingPrimary and GradingTone steps §road:grading-steps
 
@@ -79,7 +50,7 @@ hold a graph on the CPU or on a GPU provider move to the kernel, including
 `tests/` (§spec:verification, §spec:op-coverage). Depends on
 §road:prepare-verify-census. Blocked — consumers still take the graph's
 metadata and its fallback for a config's dynamic properties. Unblocked when
-a release carrying §road:chain-cli and §road:config-dynamic-arguments has
+a release carrying the chain and §road:config-dynamic-arguments has
 replaced the graph for them.
 
 ### Bench the kernel alone §road:kernel-bench
@@ -107,8 +78,7 @@ job, and the CPU-only `quality` job compiles all 159 kernels.
 
 The `NO_CLAMP` style for a CDL step (§spec:graded-render): hold the kernel
 against OCIO where OCIO removes an unclamped CDL at its identity, and offer
-the style once the two agree, in `addressing.py` and `cuda.py`. Depends on
-§road:compile-chain.
+the style once the two agree, in `addressing.py` and `cuda.py`.
 
 **Verify:** A chain whose CDL step names `NO_CLAMP` compiles and verifies
 at its identity and at settings off it, including a saturation step that

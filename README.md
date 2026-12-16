@@ -26,8 +26,8 @@ compiler writes two artifacts:
 
 - **A fused CUDA kernel** is the primary artifact. It runs the whole
   transform as one pass over the frame on an NVIDIA device, on the stream
-  the pipeline already uses, and it takes a live exposure and grade as
-  arguments.
+  the pipeline already uses, and it takes each live exposure and grade in
+  the chain as an argument.
 - **An ONNX graph** is the artifact for an inference executor. It runs
   under ONNX Runtime, TensorRT, or anything else that reads ONNX, and it
   merges into a model's own graph, so the executor runs color and the
@@ -125,10 +125,11 @@ ocio-codegen census [--config URI]
 
 ## Usage
 
-Compile a color space pair or a display view. `--cuda` writes the kernel
-and `--onnx` writes the graph; name either or both. `--verify` holds every
-artifact against OCIO's CPU processor before writing anything. Verifying a
-kernel compiles and runs it, which needs a CUDA device and the `cuda` extra:
+Compile a color space pair, a display view, or a chain of steps. `--cuda`
+writes the kernel and `--onnx` writes the graph; name either or both.
+`--verify` holds every artifact against OCIO's CPU processor before writing
+anything. Verifying a kernel compiles and runs it, which needs a CUDA device
+and the `cuda` extra:
 
 ```sh
 ocio-codegen compile --display "sRGB - Display" --view "ACES 2.0 - SDR 100 nits (Rec.709)" \
@@ -153,25 +154,84 @@ emit, naming the op, the transform and its endpoints:
 GradingPrimary is not emitted by this compiler, so 'ACES2065-1 -> a graded space' is refused rather than approximated
 ```
 
-From Python, two entry points compile the kernel and return its record:
+### Chains
+
+A pipeline's color is rarely one conversion. A camera's look is graded in
+the camera's log encoding, an operator trims exposure in scene-linear light,
+and a display view renders the result. A chain names those steps in order,
+and the compiler turns the whole chain into one kernel, one pass over the
+frame. A pair and a view are each a chain of one step, which is what
+`--from`/`--to` and `--display`/`--view` name.
+
+A chain file is a JSON list of steps, in the order they run:
+
+```json
+[
+  {"cdl": "ASC"},
+  {"from": "Log3G10 REDWideGamutRGB", "to": "ACEScg"},
+  {"exposure": 0},
+  {"from": "ACEScg", "display": "sRGB - Display", "view": "ACES 2.0 - SDR 100 nits (Rec.709)"}
+]
+```
+
+Each step takes one of four shapes:
+
+| Step | Keys | Runs |
+| --- | --- | --- |
+| Conversion | `from`, `to` | the config's conversion between two color spaces |
+| View | `from`, `display`, `view` | the config's display view, from a color space |
+| CDL | `cdl` (the style, `ASC`), and optionally `slope`, `offset` and `power` as three numbers each and `saturation` | a live ASC CDL |
+| Exposure | `exposure`, in stops | a live linear exposure |
+
+Each conversion and view starts in the color space the step before it ends
+in, compared by the config's canonical names so an alias or a role meets
+the space it names. A view ends in the color space it renders into. A
+chain whose steps meet in different spaces is refused, naming both. A CDL
+or an exposure runs in whatever space the chain is in where it stands, and
+the settings a step names are its arguments' defaults. A misspelt key is
+refused rather than read as a default.
+
+```sh
+ocio-codegen compile --chain chain.json --cuda chain.cu --verify
+```
+
+`--verify` holds a chain's kernel at the settings the chain names and at
+settings off them, so the verdict covers each knob across its range. The
+graph refuses a chain with a CDL or an exposure, because it carries no live
+step; compile that chain's kernel instead.
+
+### Python
+
+From Python, three entry points compile the kernel and return its record:
 
 ```python
-from ocio_codegen import compile_colorspaces, compile_display_view
+from ocio_codegen import CDL, Conversion, DisplayView, Exposure, compile_chain
 
-kernel = compile_display_view(
-    "sRGB - Display", "ACES 2.0 - SDR 100 nits (Rec.709)", src="Log3G10 REDWideGamutRGB"
+kernel = compile_chain(
+    [
+        CDL(),
+        Conversion("Log3G10 REDWideGamutRGB", "ACEScg"),
+        Exposure(),
+        DisplayView("ACEScg", "sRGB - Display", "ACES 2.0 - SDR 100 nits (Rec.709)"),
+    ]
 )
-kernel.source, kernel.target, kernel.view  # what it converts between
-[entry.name for entry in kernel.entry_points]  # ["apply_f32", "apply_f16"]
-with open("aces.cu", "w") as artifact:
+kernel.source, kernel.target  # what it converts between
+kernel.steps  # the chain, as compiled
+[
+    entry.name for entry in kernel.entry_points
+]  # ["apply_cdl_exp_f32", "apply_cdl_exp_f16"]
+with open("chain.cu", "w") as artifact:
     artifact.write(kernel.code)
 ```
 
-Both take `config=` — a built-in URI or a file path — and raise
-`AddressError` for a name the config does not carry, `UnsupportedOpError`
-for a transform the compiler refuses. The record also carries the config's
-name and URI, the target's encoding, the OCIO version, each entry point's
-live arguments in launch order, and `device_function`: the per-pixel
+`compile_colorspaces(src, dst)` and `compile_display_view(display, view,
+src=...)` compile a chain of one step. All three take `config=` — a
+built-in URI or a file path — and raise `AddressError` for a name the
+config does not carry or steps that meet in different spaces, and
+`UnsupportedOpError` for a transform the compiler refuses. The record also
+carries the config's name and URI, the target's encoding, the OCIO version,
+each entry point's live arguments in launch order, and `device_function`:
+the per-pixel
 `__device__ vec3 apply_pixel(vec3 rgb, ...)` that both entry points call.
 A pipeline compiling the source into a kernel of its own calls it per pixel
 in place of a launch. The source's header comment carries the same facts
@@ -186,33 +246,37 @@ free, and records the config that produced it in its `metadata_props`.
 A live parameter varies per frame without recompiling, which a baked LUT
 cannot do. Both artifacts take one, in different ways.
 
-The kernel takes a live exposure and a live grade, which lead the transform.
-`--exposure` puts OCIO's linear `ExposureContrast` ahead of the transform,
-in stops, so the kernel multiplies scene-linear light by `2 ** stops`,
-unclamped. `--grade ASC` leads a display render, and only a display
-render, with an ASC CDL. Each one changes the entry point's name and adds an
-argument after `n`, in the order they lead the render:
+The kernel takes each CDL and exposure step in its chain as an argument
+after `n`, in chain order. OCIO folds an op at its identity into nothing and
+bakes any other setting into the op, so the compiler cuts the kernel at each
+live step: the definitions between two live steps run as OCIO's shader for
+them, and the live step runs between the two as an argument. The cut costs a
+few arithmetic operations per pixel that OCIO would otherwise have merged
+across the step.
 
-| Request | Entry points | Arguments after `n` |
+An exposure step is OCIO's linear `ExposureContrast` in stops, so the kernel
+multiplies light by `2 ** stops`, unclamped. A CDL step is an ASC CDL, which
+clamps the graded picture to the unit interval. Each live step adds a tag
+to the entry point's name, so a launch that leaves an argument out fails to
+find the entry:
+
+| Step | Tag | Argument |
 | --- | --- | --- |
-| plain | `apply_f32`, `apply_f16` | none |
-| `--exposure` | `apply_exp_f32`, `apply_exp_f16` | `float stops` |
-| `--grade ASC` | `apply_cdl_f32`, `apply_cdl_f16` | `Grade g`: slope, offset and power as three floats each, then saturation |
-| both | `apply_exp_cdl_f32`, `apply_exp_cdl_f16` | `float stops`, `Grade g` |
+| exposure | `exp` | `float stops` |
+| CDL | `cdl` | `Grade g`: slope, offset and power as three floats each, then saturation |
 
-```sh
-ocio-codegen compile --from ACEScg --to ACEScg --exposure --cuda gain.cu
-ocio-codegen compile --display "sRGB - Display" --view "ACES 2.0 - SDR 100 nits (Rec.709)" \
-    --exposure --grade ASC --cuda graded.cu --verify
-```
+The chain above publishes `apply_cdl_exp_f32` and `apply_cdl_exp_f16`, each
+taking `Grade g, float stops` after `n`; a chain with no live step publishes
+`apply_f32` and `apply_f16`. A second step of the same kind takes a numbered
+name, such as `stops2`. The record's `arguments` list each one with the
+step it drives, its type and its default.
 
 The kernel refuses a dynamic property that a config declares, because OCIO's
 shader takes it as a uniform. The graph carries those.
 
 ### Graph inputs
 
-The graph takes the same exposure and grade, and a config's own dynamic
-properties besides, as graph *inputs*.
+The graph takes a config's own dynamic properties as graph *inputs*.
 
 `ExposureContrast` carries `EXPOSURE`, `CONTRAST`, and `GAMMA`; ASC CDL
 carries `CDL_SLOPE`, `CDL_OFFSET`, `CDL_POWER`, and `CDL_SATURATION`. Each
@@ -263,15 +327,6 @@ from_scene_reference: !<ExposureContrastTransform> {style: linear, contrast: 1, 
 
 A CDL has no such declaration — OCIO defines no dynamic property for one —
 so a neutral CDL meant to be driven has to be authored off its identity.
-
-`--exposure` and `--grade` lead the graph the same way they lead the kernel,
-taken as the `EXPOSURE` input and the four `CDL_*` inputs. From Python, both
-entry points take `exposure=True` for the kernel, and `compile_display_view`
-takes `grade="ASC"`:
-
-```sh
-ocio-codegen compile --from ACEScg --to ACEScg --exposure --onnx gain.onnx
-```
 
 The four `GRADING_*` families are compiled into neither artifact, because
 their parameters are control points rather than values. Each refuses by
@@ -415,9 +470,10 @@ file's terms, not this compiler's. Point it at configs you would run
 Coverage is complete for the pinned config: every one of its 159
 transforms compiles to a kernel and to a graph, and each verifies against
 OCIO's CPU processor, including the ACES 2.0 display renderings. The kernel
-takes a live exposure and ASC CDL. The graph takes those, and a config's own
-dynamic properties besides, each swept against the oracle rather
-than checked at its default. The curve-shaped
+compiles a chain of conversions, views, and live exposure and ASC CDL steps,
+held against OCIO across each knob's range rather than at its default. The
+graph takes a config's own dynamic properties, swept against the oracle the
+same way. The curve-shaped
 `GRADING_*` families are deferred until a consumer needs one, and refuse by
 name meanwhile. Packaging is what is left in [ROADMAP.md](ROADMAP.md).
 

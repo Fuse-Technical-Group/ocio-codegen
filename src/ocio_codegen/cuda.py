@@ -12,11 +12,11 @@ from __future__ import annotations
 import contextlib
 import functools
 from collections.abc import Iterator, Sequence
+from typing import Any
 
 import numpy as np
 
-from ocio_codegen.addressing import Grade
-from ocio_codegen.transpiler import CHANNELS, Kernel, argument_values
+from ocio_codegen.transpiler import CHANNELS, Kernel
 
 __all__ = [
     "compile_cubin",
@@ -124,39 +124,23 @@ def _compile(source: str, arch: str, *, cubin: bool) -> bytes:
     return code
 
 
-#: The `run_kernel` keyword that carries each live step's value.
-_KEYWORD = {"exposure": "exposure", "cdl": "grade"}
-
-
 def run_kernel(
     kernel: Kernel,
     samples: np.ndarray,
     precision: str = "f32",
     *,
-    grade: Grade | None = None,
-    exposure: float | None = None,
+    settings: Sequence[Any] | None = None,
 ) -> np.ndarray:
     """Executes a generated kernel over lattice-shaped samples, on device zero.
 
     ``precision`` names the entry point. The half path quantizes the samples
     to float16 on the way in, which is the claim that entry point makes: the
-    same arithmetic behind half-precision edges. A graded kernel runs at
-    ``grade``, which it needs, and a plain one refuses one it cannot take; an
-    exposed kernel runs at ``exposure``, in stops, the same way.
+    same arithmetic behind half-precision edges. ``settings`` holds one
+    setting per live argument, in launch order — a `Grade` for a CDL, stops
+    for an exposure — and each argument runs at its default when it is
+    ``None``. Raises ``ValueError`` when ``settings`` holds a different count.
     """
-    given = {
-        step: value
-        for step, value in (("exposure", exposure), ("cdl", grade))
-        if value is not None
-    }
-    takes = {argument.step for argument in kernel.arguments}
-    if missing := takes - given.keys():
-        names = ", ".join(_KEYWORD[step] for step in sorted(missing))
-        raise ValueError(f"this kernel needs the {names} it runs at")
-    if extra := given.keys() - takes:
-        names = ", ".join(_KEYWORD[step] for step in sorted(extra))
-        raise ValueError(f"this kernel takes no {names}")
-    values = [argument_values(a, given[a.step]) for a in kernel.arguments]
+    values = kernel.values(settings)
     from cuda.bindings import driver as cu
 
     shape = np.shape(samples)

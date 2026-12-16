@@ -300,7 +300,7 @@ every sample is checked one way or the other, the only quantity left worth
 asserting is that the finite kind occurred at all.
 
 ## Dynamic properties §spec:dynamic-properties
-*Status: not started*
+*Status: in progress*
 
 A live property varies per frame without recompiling, which a baked LUT
 cannot do. The kernel takes each one as a by-value launch argument, so a
@@ -463,7 +463,7 @@ README quotes one run and names its machine. *Why not timed in CI*: the
 hosted runners have no GPU (§spec:verification).
 
 ## Chain §spec:chain
-*Status: not started*
+*Status: in progress*
 
 A pipeline's color is rarely one conversion. A camera's look is graded in
 the camera's log encoding, an operator trims exposure in scene-linear

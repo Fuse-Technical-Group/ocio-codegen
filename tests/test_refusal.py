@@ -16,7 +16,6 @@ import pytest
 
 from ocio_codegen.addressing import (
     DEFAULT_CONFIG,
-    Resolved,
     resolve_colorspaces,
     resolve_display_view,
 )
@@ -55,17 +54,12 @@ CROWDED_OPS = ["GradingPrimary", "GradingTone"]
 
 
 @pytest.fixture
-def bare(config):
-    """Resolve a transform a test built rather than a config supplied."""
+def bare(built):
+    """Resolve a transform a test built rather than a config supplied, as
+    it stands: the refusals here read the op list before OCIO optimizes it."""
 
     def bare(transform, source="bare", target="bare"):
-        return Resolved(
-            processor=config.getProcessor(transform),
-            config_name=config.getName(),
-            config_uri=DEFAULT_CONFIG,
-            source=source,
-            target=target,
-        )
+        return built(transform, source, target, optimize=False)
 
     return bare
 

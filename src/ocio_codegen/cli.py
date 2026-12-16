@@ -15,22 +15,31 @@ parsing text.
 from __future__ import annotations
 
 import argparse
-import dataclasses
+import json
+import math
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from typing import Any
 
 import onnx
 import PyOpenColorIO as OCIO
 
 from ocio_codegen import __version__, census, transpiler
 from ocio_codegen.addressing import (
+    CDL,
     DEFAULT_CONFIG,
-    GRADE_STYLES,
     AddressError,
+    Chain,
+    Conversion,
+    DisplayView,
+    Exposure,
+    Grade,
     Resolved,
+    Step,
     enumerate_requests,
     load_config,
     reference_space,
+    resolve_chain,
     resolve_colorspaces,
     resolve_display_view,
 )
@@ -45,11 +54,6 @@ FAILED = 1
 USAGE = 2  # argparse's own, restated so the tests can name it
 CANNOT_RESOLVE = 3
 WILL_NOT_EMIT = 4
-
-#: The stops an exposed graph is held at when the command verifies it: the
-#: identity, then a gain and a cut either side of it, so "verified" covers the
-#: knob rather than its default (§spec:exposed-render).
-EXPOSURE_CHECKS = (0.0, 2.5, -2.5)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -85,18 +89,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="emit one transform as a CUDA kernel, an ONNX graph, or both",
         description=(
             "Emit one transform as a fused CUDA kernel (--cuda), an ONNX graph "
-            "(--onnx), or both. Name either a color space pair or a display view."
+            "(--onnx), or both. Name a color space pair, a display view, or a "
+            "chain file."
         ),
     )
     _add_config(emit)
     _add_form(emit, required=True)
-    emit.add_argument(
-        "--grade",
-        choices=sorted(GRADE_STYLES),
-        help="lead the --display render with a live ASC CDL in this style, "
-        "its four parameters taken as inputs (§spec:graded-render)",
-    )
-    _add_exposure(emit)
     emit.add_argument("--onnx", metavar="PATH", help="write the ONNX graph here")
     emit.add_argument(
         "--cuda", metavar="PATH", help="write the fused CUDA kernel source here"
@@ -119,7 +117,6 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     _add_config(sweep)
-    _add_exposure(sweep)
     sweep.set_defaults(run=_verify)
 
     report = subcommands.add_parser(
@@ -151,7 +148,7 @@ def build_parser() -> argparse.ArgumentParser:
     measure.add_argument(
         "-o", "--output", metavar="PATH", help="also write the report here"
     )
-    measure.set_defaults(run=_bench, grade=None, exposure=False)
+    measure.set_defaults(run=_bench)
 
     return parser
 
@@ -170,15 +167,22 @@ def _size(text: str) -> tuple[int, int]:
 
 
 def _add_form(parser: argparse.ArgumentParser, *, required: bool) -> None:
-    # A mutually exclusive group takes one argument at a time, so the two
-    # forms are told apart by their target: --to or --display. The source is
-    # shared — required by the first form, optional in the second.
+    # A mutually exclusive group takes one argument at a time, so the forms
+    # are told apart by their target: --to, --display, or a chain file. The
+    # source is shared by the two short forms — required by the first,
+    # optional in the second.
     form = parser.add_mutually_exclusive_group(required=required)
     form.add_argument(
         "--to", dest="dst", metavar="SPACE", help="target color space, with --from"
     )
     form.add_argument(
         "--display", metavar="DISPLAY", help="target display, with --view"
+    )
+    form.add_argument(
+        "--chain",
+        metavar="PATH",
+        help="a JSON file listing the chain's steps in order: conversions, "
+        "views, and live CDL and exposure steps (§spec:chain)",
     )
     parser.add_argument(
         "--from",
@@ -199,15 +203,6 @@ def _add_config(parser: argparse.ArgumentParser) -> None:
     )
 
 
-def _add_exposure(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument(
-        "--exposure",
-        action="store_true",
-        help="lead the transform with a live linear exposure, taken as the "
-        "EXPOSURE input in stops (§spec:exposed-render)",
-    )
-
-
 def _refuse(exc: Exception, code: int) -> int:
     """A refusal is an answer: the message, no traceback."""
     print(str(exc), file=sys.stderr)
@@ -216,26 +211,136 @@ def _refuse(exc: Exception, code: int) -> int:
 
 def _resolve(parser: argparse.ArgumentParser, args: argparse.Namespace) -> Resolved:
     """Bind the named form to a processor, or say which half is missing."""
+    # The chain file is read before the config loads, so a malformed file is
+    # reported ahead of a config it never needed.
+    chain: Chain | None = None
+    if args.chain is not None:
+        if args.src is not None or args.view is not None:
+            parser.error("--chain names every step; drop --from and --view")
+        chain = read_chain(args.chain)
     config = load_config(args.config)
+    if chain is not None:
+        return resolve_chain(config, chain, uri=args.config)
     if args.dst is not None:
         if args.src is None:
             parser.error("--to needs --from")
-        if args.grade is not None:
-            parser.error("--grade leads a --display render, not a --to conversion")
-        return resolve_colorspaces(
-            config, args.src, args.dst, uri=args.config, exposure=args.exposure
-        )
+        return resolve_colorspaces(config, args.src, args.dst, uri=args.config)
     if args.view is None:
         parser.error("--display needs --view")
     return resolve_display_view(
-        config,
-        args.display,
-        args.view,
-        src=args.src,
-        uri=args.config,
-        grade=args.grade,
-        exposure=args.exposure,
+        config, args.display, args.view, src=args.src, uri=args.config
     )
+
+
+def read_chain(path: str) -> Chain:
+    """Returns the chain a chain file lists, or raises ``AddressError`` naming
+    the file and what is wrong with it."""
+    with open(path, "rb") as file:
+        data = file.read()
+    try:
+        raw = json.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise AddressError(f"{path} is not a JSON chain file: {exc}") from exc
+    return Chain(parse_steps(raw, path))
+
+
+#: The keys each step of a chain file takes, by the key that names its kind,
+#: and the keys it needs. A key outside these is refused, so a misspelt
+#: setting fails rather than reading as its default.
+_STEP_KEYS = {
+    "to": ({"from", "to"}, {"from", "to"}),
+    "display": ({"from", "display", "view"}, {"from", "display", "view"}),
+    "cdl": ({"cdl", "slope", "offset", "power", "saturation"}, {"cdl"}),
+    "exposure": ({"exposure"}, {"exposure"}),
+}
+
+
+def parse_steps(raw: Any, path: str) -> tuple[Step, ...]:
+    """Returns the steps a chain file's decoded JSON lists, or raises
+    ``AddressError`` naming the step that is malformed."""
+    if not isinstance(raw, list):
+        raise AddressError(f"{path} holds a list of steps; found {type(raw).__name__}")
+    return tuple(
+        _parse_step(item, f"{path}: step {n}") for n, item in enumerate(raw, 1)
+    )
+
+
+def _parse_step(item: Any, where: str) -> Step:
+    """Returns one chain-file step as its typed step."""
+    if not isinstance(item, dict):
+        raise AddressError(f"{where} is an object; found {type(item).__name__}")
+    kinds = [kind for kind in _STEP_KEYS if kind in item]
+    if len(kinds) != 1:
+        raise AddressError(
+            f"{where} names one of 'to', 'display', 'cdl' or 'exposure'; "
+            f"found {sorted(item)}"
+        )
+    (kind,) = kinds
+    allowed, needed = _STEP_KEYS[kind]
+    if unknown := sorted(set(item) - allowed):
+        raise AddressError(
+            f"{where} takes {sorted(allowed)}; {', '.join(map(repr, unknown))} "
+            "is not one of them"
+        )
+    if missing := sorted(needed - set(item)):
+        raise AddressError(f"{where} needs {', '.join(map(repr, missing))}")
+    try:
+        if kind == "to":
+            return Conversion(_text(item["from"]), _text(item["to"]))
+        if kind == "display":
+            return DisplayView(
+                _text(item["from"]), _text(item["display"]), _text(item["view"])
+            )
+        if kind == "exposure":
+            return Exposure(_number(item["exposure"], "exposure"))
+        # Only the keys the file names: Grade's defaults are the identity.
+        grade = Grade(
+            **{
+                key: read(item[key], key)
+                for key, read in _GRADE_KEYS.items()
+                if key in item
+            }
+        )
+        return CDL(grade, _text(item["cdl"]))
+    except (TypeError, ValueError) as exc:
+        raise AddressError(f"{where}: {exc}") from exc
+
+
+def _text(value: Any) -> str:
+    """Returns ``value`` when it is a name, or raises ``TypeError``."""
+    if not isinstance(value, str):
+        raise TypeError(f"expected a name, found {value!r}")
+    return value
+
+
+def _number(value: Any, name: str) -> float:
+    """Returns ``value`` as a float when it is a finite JSON number.
+
+    JSON's parser reads ``NaN`` and ``Infinity``, and a kernel stored with
+    one as a default renders nothing, so ``name`` is refused for either.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"{name} takes a number, found {value!r}")
+    if not math.isfinite(value):
+        raise ValueError(f"{name} takes a finite number, found {value!r}")
+    return float(value)
+
+
+def _triple(value: Any, name: str) -> tuple[float, float, float]:
+    """Returns a per-channel setting as three floats."""
+    if not isinstance(value, (list, tuple)) or len(value) != 3:
+        raise TypeError(f"{name} takes three numbers, one per channel; found {value!r}")
+    red, green, blue = (_number(v, name) for v in value)
+    return red, green, blue
+
+
+#: How a CDL step reads each `Grade` field a chain file may name.
+_GRADE_KEYS: dict[str, Callable[[Any, str], Any]] = {
+    "slope": _triple,
+    "offset": _triple,
+    "power": _triple,
+    "saturation": _number,
+}
 
 
 def _compile(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
@@ -255,24 +360,27 @@ def _compile(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
     if args.verify:
         # The oracle executes a graph, which needs a runtime; compiling does
         # not, so the import stays inside the branch that uses it.
-        from ocio_codegen.oracle import verify, verify_kernel
+        from ocio_codegen.oracle import checked_settings, verify, verify_kernel
 
         if model is not None:
-            for result in _held(verify, resolved, model):
-                print(f"{'verified' if result.ok else 'FAILED'}: {result}")
-                if not result.ok:
-                    return FAILED
+            result = verify(resolved, model)
+            print(f"{'verified' if result.ok else 'FAILED'}: {result}")
+            if not result.ok:
+                return FAILED
 
         if kernel is not None:
-            # No device is not a quiet pass: a caller asking for a verified
-            # kernel on a machine that cannot execute one gets an answer.
-            try:
-                results = _held(verify_kernel, resolved, kernel)
-            except (ImportError, RuntimeError) as exc:
-                return _refuse(exc, FAILED)
-            for result in results:
+            # Held at the settings the chain authors and at settings off them,
+            # so "verified" covers each knob rather than its default
+            # (§spec:chain).
+            for settings in checked_settings(resolved.chain):
+                # No device is not a quiet pass: a caller asking for a verified
+                # kernel on a machine that cannot execute one gets an answer.
+                try:
+                    result = verify_kernel(resolved, kernel, settings=settings)
+                except (ImportError, RuntimeError) as exc:
+                    return _refuse(exc, FAILED)
                 verdict = "kernel verified" if result.ok else "kernel FAILED"
-                print(f"{verdict}: {result}")
+                print(f"{verdict}{_at(kernel, settings)}: {result}")
                 if not result.ok:
                     return FAILED
 
@@ -288,17 +396,19 @@ def _compile(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
     return OK
 
 
-#: How the sweep's census names a transform refused an exposure because it
-#: carries its own (§spec:exposed-render).
-DOUBLED_EXPOSURE = "ExposureContrast (a second exposure requested)"
-
-
-def _held(verify, resolved: Resolved, artifact=None) -> list:
-    """Returns ``resolved`` held against the oracle: once, or at each of
-    `EXPOSURE_CHECKS` when it leads with a live exposure. ``verify`` is passed
-    in because the oracle loads lazily."""
-    checks = EXPOSURE_CHECKS if resolved.exposure else (None,)
-    return [verify(resolved, artifact, exposure=stops) for stops in checks]
+def _at(kernel: transpiler.Kernel, settings) -> str:
+    """Says which live settings a kernel was held at: nothing for a kernel
+    with none, the authored settings, or each argument's value."""
+    if not kernel.arguments:
+        return ""
+    if settings is None:
+        return " at the chain's own settings"
+    return " at " + ", ".join(
+        f"{argument.name}={' '.join(f'{v:g}' for v in value)}"
+        for argument, value in zip(
+            kernel.arguments, kernel.values(settings), strict=True
+        )
+    )
 
 
 def _report_parameters(model: onnx.ModelProto) -> None:
@@ -345,25 +455,17 @@ def _verify(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
             continue
 
         try:
-            resolved = dataclasses.replace(request, exposure=args.exposure)
-            # One compile serves every setting it is held at.
-            results = _held(verify, resolved, compile_processor(resolved))
-        except AddressError:
-            # The request refused an exposure ahead of the transform's own,
-            # counted under one key so the census groups every such transform.
-            refusals.append((label, [DOUBLED_EXPOSURE]))
-            continue
+            result = verify(request, compile_processor(request))
         except UnsupportedOpError as exc:
             # An emitter refused a parameter rather than an op type, which the
             # check above cannot see. Still a refusal, not a failure.
             refusals.append((label, [str(exc)]))
             continue
 
-        worst_abs = max(worst_abs, *(result.max_abs for result in results))
-        worst_rel = max(worst_rel, *(result.max_rel for result in results))
-        failed = [result for result in results if not result.ok]
-        if failed:
-            failures.append(f"{label}: {failed[0]}")
+        worst_abs = max(worst_abs, result.max_abs)
+        worst_rel = max(worst_rel, result.max_rel)
+        if not result.ok:
+            failures.append(f"{label}: {result}")
         else:
             verified.append(label)
 
@@ -413,7 +515,7 @@ def _bench(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
     try:
         from ocio_codegen import bench, cuda, gpu_runtime
 
-        if args.dst is not None or args.display is not None:
+        if args.dst is not None or args.display is not None or args.chain:
             requests = [_resolve(parser, args)]
         else:
             requests = _every_transform(args.config)

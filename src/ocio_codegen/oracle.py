@@ -14,7 +14,7 @@ graph verifies only once the finite kind has occurred (§spec:evidence-floor).
 from __future__ import annotations
 
 import dataclasses
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import numpy as np
@@ -22,7 +22,14 @@ import onnx
 import PyOpenColorIO as OCIO
 
 from ocio_codegen import cuda, emitters, transpiler
-from ocio_codegen.addressing import OPTIMIZATION_FLAGS, Grade, Resolved
+from ocio_codegen.addressing import (
+    CDL,
+    OPTIMIZATION_FLAGS,
+    Chain,
+    Exposure,
+    Grade,
+    Resolved,
+)
 from ocio_codegen.builder import INPUT
 from ocio_codegen.compiler import compile_processor
 from ocio_codegen.transpiler import CHANNELS
@@ -34,6 +41,7 @@ __all__ = [
     "GPU_TOLERANCE",
     "OPTIMIZATION_FLAGS",
     "Comparison",
+    "checked_settings",
     "compare",
     "lattice",
     "verify",
@@ -237,8 +245,16 @@ def lattice(processor: OCIO.Processor | None = None) -> np.ndarray:
     return np.ascontiguousarray(rolled.reshape(1, CHANNELS, 1, -1))
 
 
-def cpu_reference(processor: OCIO.Processor, samples: np.ndarray) -> np.ndarray:
+def cpu_reference(
+    processor: OCIO.Processor,
+    samples: np.ndarray,
+    *,
+    cpu: OCIO.CPUProcessor | None = None,
+) -> np.ndarray:
     """Run ``samples`` through OCIO's CPU processor.
+
+    ``cpu`` is `cpu_processor`'s answer for ``processor``, for a caller
+    running the same processor many times; it is built here when not given.
 
     ``applyRGB`` wants a contiguous ``(N, 3)`` float32 array and mutates it in
     place, so the channels-first lattice is transposed in and back out.
@@ -253,15 +269,23 @@ def cpu_reference(processor: OCIO.Processor, samples: np.ndarray) -> np.ndarray:
     pixels = np.array(
         planes.transpose(0, 2, 1).reshape(-1, CHANNELS), dtype=np.float32, order="C"
     )
-    processor.getOptimizedCPUProcessor(OPTIMIZATION_FLAGS).applyRGB(pixels)
+    (cpu if cpu is not None else cpu_processor(processor)).applyRGB(pixels)
     return np.reshape(
         pixels.reshape(planes.shape[0], planes.shape[2], CHANNELS).transpose(0, 2, 1),
         shape,
     )
 
 
+def cpu_processor(processor: OCIO.Processor) -> OCIO.CPUProcessor:
+    """Returns OCIO's CPU renderer for ``processor``, at `OPTIMIZATION_FLAGS`."""
+    return processor.getOptimizedCPUProcessor(OPTIMIZATION_FLAGS)
+
+
 def reference_band(
-    processor: OCIO.Processor, samples: np.ndarray
+    processor: OCIO.Processor,
+    samples: np.ndarray,
+    *,
+    cpu: OCIO.CPUProcessor | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """The lowest and highest finite answers OCIO gives within one float32 ulp
     of each sample (§spec:verification).
@@ -270,10 +294,12 @@ def reference_band(
     spans seven evaluations: the sample itself and its six neighbours. A
     neighbour whose answer is not finite is left out, and the sample's own
     answer is always in, so the band holds the reference wherever the
-    reference is finite.
+    reference is finite. ``cpu`` is as `cpu_reference` takes it.
     """
     samples = np.asarray(samples, dtype=np.float32)
-    want = cpu_reference(processor, samples)
+    # Built once for all seven evaluations rather than once per evaluation.
+    cpu = cpu if cpu is not None else cpu_processor(processor)
+    want = cpu_reference(processor, samples, cpu=cpu)
     low = np.where(np.isfinite(want), want, np.inf)
     high = np.where(np.isfinite(want), want, -np.inf)
     planes = np.reshape(samples, (np.shape(samples)[0], CHANNELS, -1))
@@ -281,7 +307,9 @@ def reference_band(
         for direction in (-np.inf, np.inf):
             nudged = planes.copy()
             nudged[:, channel] = np.nextafter(nudged[:, channel], np.float32(direction))
-            answer = cpu_reference(processor, nudged.reshape(np.shape(samples)))
+            answer = cpu_reference(
+                processor, nudged.reshape(np.shape(samples)), cpu=cpu
+            )
             finite = np.isfinite(answer)
             low = np.where(finite, np.minimum(low, answer), low)
             high = np.where(finite, np.maximum(high, answer), high)
@@ -426,82 +454,87 @@ def compare(
     )
 
 
-def verify(
-    resolved: Resolved,
-    model: onnx.ModelProto | None = None,
-    *,
-    grade: Grade | None = None,
-    exposure: float | None = None,
-) -> Comparison:
+def verify(resolved: Resolved, model: onnx.ModelProto | None = None) -> Comparison:
     """Hold a graph against the oracle, compiling one if none is given.
 
     A caller holding the model it is about to write hands it over, so what is
     verified is the artifact rather than a second compilation of the request.
-
-    A graded request is held at ``grade``, its identity when none is given: the
-    graph runs with its four live inputs bound to that setting, and the
-    reference is OCIO's processor led by the same CDL (§spec:graded-render).
-    An exposed request is held at ``exposure`` stops the same way, 0 when none
-    is given (§spec:exposed-render).
     """
-    reference = resolved.led(grade=grade, exposure=exposure)
-    grade, exposure = resolved.settings(grade=grade, exposure=exposure)
-    bound: dict[str, Any] = {}
-    if grade is not None:
-        bound.update(grade_parameters(grade))
-    if exposure is not None:
-        bound[emitters.EXPOSURE] = [exposure]
+    reference = resolved.processor
     samples = lattice(reference)
+    cpu = cpu_processor(reference)
     return compare(
-        cpu_reference(reference, samples),
-        run_graph(
-            compile_processor(resolved) if model is None else model, samples, bound
-        ),
+        cpu_reference(reference, samples, cpu=cpu),
+        run_graph(compile_processor(resolved) if model is None else model, samples),
         samples,
-        band=reference_band(reference, samples),
+        band=reference_band(reference, samples, cpu=cpu),
     )
 
 
-def grade_parameters(grade: Grade) -> dict[str, Any]:
-    """A grade as the four graph inputs a graded render declares."""
-    return {
-        emitters.CDL_SLOPE: grade.slope,
-        emitters.CDL_OFFSET: grade.offset,
-        emitters.CDL_POWER: grade.power,
-        emitters.CDL_SATURATION: [grade.saturation],
-    }
+#: The settings each kind of live step is held at beside the one it authors
+#: (§spec:chain): a gain and a cut either side of the identity, and grades
+#: with every channel different, a lift and a crush, a power either side of
+#: one, and saturation both ways. "Verified" then covers the knob rather than
+#: its default.
+SETTING_CHECKS: dict[type, tuple] = {
+    CDL: (
+        Grade(
+            slope=(1.1, 0.95, 0.8),
+            offset=(0.02, 0.0, -0.03),
+            power=(1.2, 1.0, 0.85),
+            saturation=1.25,
+        ),
+        Grade(slope=(0.8, 0.9, 1.2), offset=(-0.01, 0.0, 0.01), saturation=0.7),
+    ),
+    Exposure: (2.5, -2.5),
+}
+
+
+def checked_settings(chain: Chain) -> list[tuple | None]:
+    """Returns the settings a chain's kernel is held at: ``None`` for the
+    settings its steps author, then each of `SETTING_CHECKS` across every
+    live step at once. A chain with no live step is held once."""
+    if not chain.live:
+        return [None]
+    count = max(len(SETTING_CHECKS[type(step)]) for step in chain.live)
+    return [None] + [
+        tuple(
+            SETTING_CHECKS[type(step)][k % len(SETTING_CHECKS[type(step)])]
+            for step in chain.live
+        )
+        for k in range(count)
+    ]
 
 
 def verify_kernel(
     resolved: Resolved,
     kernel: transpiler.Kernel | None = None,
     *,
-    grade: Grade | None = None,
-    exposure: float | None = None,
+    settings: Sequence | None = None,
 ) -> Comparison:
     """Hold a kernel against the oracle at `GPU_TOLERANCE`, on device zero.
 
     The same lattice and the same reference as the graph's verification
     (§spec:verification); only the tolerance differs, for the reason it
     documents. A caller holding the kernel it is about to write hands it
-    over, so what is verified is the artifact. A graded request is held at
-    ``grade``, its identity when none is given, against OCIO's processor led by
-    the same CDL (§spec:graded-render), and an exposed one at ``exposure``, its
-    identity when none is given, against the processor led by the same gain
-    (§spec:exposed-render).
+    over, so what is verified is the artifact. The kernel runs with each live
+    argument at its entry of ``settings``, and the reference is OCIO's
+    processor for the whole chain with each live step at the same setting
+    (§spec:chain); ``None`` holds both at the settings the steps author.
     """
-    reference = resolved.led(grade=grade, exposure=exposure)
-    grade, exposure = resolved.settings(grade=grade, exposure=exposure)
+    reference = resolved.processor if settings is None else resolved.reference(settings)
+    # Per setting, not per chain: a CDL's breakpoints move with its grade
+    # (`emitters.cdl_breakpoints`), so the lattice does too.
     samples = lattice(reference)
+    cpu = cpu_processor(reference)
     return compare(
-        cpu_reference(reference, samples),
+        cpu_reference(reference, samples, cpu=cpu),
         cuda.run_kernel(
             transpiler.transpile(resolved) if kernel is None else kernel,
             samples,
-            grade=grade,
-            exposure=exposure,
+            settings=settings,
         ),
         samples,
         tolerance=GPU_TOLERANCE,
-        band=reference_band(reference, samples),
+        band=reference_band(reference, samples, cpu=cpu),
     )

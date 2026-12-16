@@ -1,16 +1,18 @@
-"""Resolve a compile request to an OCIO processor (§spec:cuda-kernel).
+"""Resolve a chain of steps to OCIO processors (§spec:chain).
 
-A request names a config plus either a source and target color space or a
-display and a view. Every name is checked against the config that was
-actually loaded, so an unresolvable request fails naming both the offender
-and the database it was checked against (§spec:cuda-kernel).
+A request names a config and an ordered chain of steps: conversions between
+two color spaces, display views, and grading steps that stay live in the
+kernel. Every name is checked against the config that was actually loaded,
+so an unresolvable request fails naming both the offender and the database it
+was checked against (§spec:cuda-kernel).
 """
 
 from __future__ import annotations
 
 import dataclasses
-from collections.abc import Iterator
-from typing import Any
+import functools
+from collections.abc import Iterator, Sequence
+from typing import Any, ClassVar, get_args
 
 import PyOpenColorIO as OCIO
 
@@ -83,25 +85,17 @@ OPTIMIZATION_FLAGS = OCIO.OptimizationFlags(
 )
 
 
-#: The ASC CDL styles a graded render may lead with (§spec:graded-render), by
-#: the name a request spells and the OCIO style it selects. ``ASC`` alone: the
-#: unclamped style hands the render values past its finite range, where the
-#: graph and OCIO part company (§road:unclamped-grade).
+#: The ASC CDL styles a CDL step may take (§spec:graded-render), by the name a
+#: request spells and the OCIO style it selects. ``ASC`` alone: unclamped, a
+#: grade hands the render values past its finite range, where the kernel and
+#: OCIO part company (§road:unclamped-grade).
 GRADE_STYLES = {"ASC": OCIO.CDL_ASC}
 
-#: Where a graded artifact records the style of the grade it leads with. A
-#: consumer reads it to know the artifact takes a grade at all.
-GRADE_KEY = f"{METADATA_PREFIX}grade"
-
-#: The ``ExposureContrast`` style an exposed request leads with
-#: (§spec:exposed-render), by the name its artifact records. Linear alone: it
-#: multiplies scene-linear light by ``2 ** stops`` with no curve, which is what
-#: exposure means photometrically.
-EXPOSURE_STYLE = "linear"
-
-#: Where an exposed artifact records the style of the exposure it leads with. A
-#: consumer reads it to know the artifact takes the ``EXPOSURE`` input.
-EXPOSURE_KEY = f"{METADATA_PREFIX}exposure"
+#: The ``ExposureContrast`` styles an exposure step may take
+#: (§spec:exposed-render), by the name a step spells and the OCIO style it
+#: selects. Linear alone: it multiplies scene-linear light by ``2 ** stops``
+#: with no curve, which is what exposure means photometrically.
+EXPOSURE_STYLES = {"linear": OCIO.EXPOSURE_CONTRAST_LINEAR}
 
 #: Where an artifact records its target's OCIO ``encoding``, such as
 #: ``scene-linear``, ``display-linear`` or ``sdr-video``: whether the values it
@@ -128,7 +122,7 @@ class Grade:
     saturation: float = 1.0
 
     def transform(self, style: str) -> OCIO.CDLTransform:
-        """The OCIO transform for this setting, in ``style``."""
+        """Returns the OCIO transform for this setting, in ``style``."""
         transform = OCIO.CDLTransform()
         transform.setStyle(GRADE_STYLES[style])
         transform.setSlope(list(self.slope))
@@ -138,57 +132,246 @@ class Grade:
         return transform
 
 
-#: The grade an artifact's live parameters default to.
+#: The grade a CDL step authors unless it names another.
 IDENTITY_GRADE = Grade()
 
 
-def exposure_transform(stops: float = 0.0) -> OCIO.ExposureContrastTransform:
-    """Returns OCIO's linear ``ExposureContrast`` at ``stops``, its contrast and
-    gamma at their identity: the op an exposed request leads with."""
-    transform = OCIO.ExposureContrastTransform()
-    transform.setStyle(OCIO.EXPOSURE_CONTRAST_LINEAR)
-    transform.setExposure(stops)
-    return transform
+@dataclasses.dataclass(frozen=True)
+class Conversion:
+    """A chain step converting from one color space to another, as the config
+    defines the two."""
+
+    #: A conversion ends in a color space, which has no view.
+    view: ClassVar[str | None] = None
+
+    src: str
+    dst: str
+
+    def __str__(self) -> str:
+        return f"{self.src} -> {self.dst}"
+
+    @property
+    def end(self) -> str:
+        """Returns the space the step ends in."""
+        return self.dst
+
+    def written(self, config: OCIO.Config) -> str:
+        """Returns the color space the step writes in ``config``."""
+        return self.dst
+
+    def require_end(self, config: OCIO.Config, *, uri: str, where: str) -> None:
+        """Raises ``AddressError`` when ``config`` lacks the step's target."""
+        _require_colorspace(config, self.dst, uri=uri, role=f"{where}target")
+
+    def transform(self) -> OCIO.ColorSpaceTransform:
+        """Returns the step as an OCIO transform, for a config to bind."""
+        transform = OCIO.ColorSpaceTransform()
+        transform.setSrc(self.src)
+        transform.setDst(self.dst)
+        return transform
+
+
+@dataclasses.dataclass(frozen=True)
+class DisplayView:
+    """A chain step rendering a color space to a display through one of its
+    views, as the config defines them."""
+
+    src: str
+    display: str
+    view: str
+
+    def __str__(self) -> str:
+        return f"{self.src} -> {self.display} / {self.view}"
+
+    @property
+    def end(self) -> str:
+        """Returns the display the step ends on."""
+        return self.display
+
+    def written(self, config: OCIO.Config) -> str:
+        """Returns the color space the step's view renders into in ``config``."""
+        return _view_colorspace(config, self.display, self.view)
+
+    def require_end(self, config: OCIO.Config, *, uri: str, where: str) -> None:
+        """Raises ``AddressError`` when ``config`` lacks the display or its
+        view. Takes ``where`` as a conversion does, and ignores it because
+        the display's message names no step role."""
+        _require_display_view(config, self.display, self.view, uri=uri)
+
+    def transform(self) -> OCIO.DisplayViewTransform:
+        """Returns the step as an OCIO transform, for a config to bind."""
+        transform = OCIO.DisplayViewTransform()
+        transform.setSrc(self.src)
+        transform.setDisplay(self.display)
+        transform.setView(self.view)
+        return transform
+
+
+@dataclasses.dataclass(frozen=True)
+class CDL:
+    """A live ASC CDL step (§spec:graded-render). ``grade`` is the setting the
+    step authors, which the kernel takes as its argument's default."""
+
+    #: The kind of live step this is, as `transpiler.Argument.step` names it.
+    kind: ClassVar[str] = "cdl"
+
+    grade: Grade = IDENTITY_GRADE
+    style: str = "ASC"
+
+    def __post_init__(self) -> None:
+        """Refuses a style the compiler has no path for."""
+        if self.style not in GRADE_STYLES:
+            raise AddressError(
+                f"grade style {self.style!r} has no path in this compiler; "
+                f"name one of {', '.join(sorted(GRADE_STYLES))}"
+            )
+
+    def __str__(self) -> str:
+        return f"CDL {self.style}"
+
+    @property
+    def setting(self) -> Grade:
+        """Returns the setting the step authors."""
+        return self.grade
+
+    def transform(self, grade: Grade | None = None) -> OCIO.CDLTransform:
+        """Returns OCIO's CDL at ``grade``, the authored grade when not given."""
+        return (self.grade if grade is None else grade).transform(self.style)
+
+
+@dataclasses.dataclass(frozen=True)
+class Exposure:
+    """A live exposure step in stops (§spec:exposed-render): OCIO's linear
+    ``ExposureContrast`` with its contrast and gamma at their identity.
+    ``stops`` is the setting the step authors."""
+
+    #: The kind of live step this is, as `transpiler.Argument.step` names it.
+    kind: ClassVar[str] = "exposure"
+
+    #: The one style in `EXPOSURE_STYLES`, so the step reads as a CDL does.
+    style: ClassVar[str] = "linear"
+
+    stops: float = 0.0
+
+    def __str__(self) -> str:
+        return f"exposure {self.style}"
+
+    @property
+    def setting(self) -> float:
+        """Returns the setting the step authors."""
+        return self.stops
+
+    def transform(self, stops: float | None = None) -> OCIO.ExposureContrastTransform:
+        """Returns OCIO's linear ``ExposureContrast`` at ``stops``, the authored
+        stops when not given."""
+        transform = OCIO.ExposureContrastTransform()
+        transform.setStyle(EXPOSURE_STYLES[self.style])
+        transform.setExposure(self.stops if stops is None else stops)
+        return transform
+
+
+#: A step the config defines, which OCIO optimizes within its segment.
+Definition = Conversion | DisplayView
+
+#: A grading step, which the kernel holds apart from OCIO's optimizer and
+#: takes as a launch argument (§spec:dynamic-properties).
+LiveStep = CDL | Exposure
+
+#: Any step a chain carries.
+Step = Definition | LiveStep
+
+#: The step types a chain holds apart as live.
+LIVE_STEPS: tuple[type[LiveStep], ...] = get_args(LiveStep)
+
+
+@dataclasses.dataclass(frozen=True)
+class Chain:
+    """An ordered chain of steps, compiled into one kernel (§spec:chain).
+
+    Refuses a chain with no conversion or view, which places it in no color
+    space. Whether the steps meet in one space is a question for the config,
+    which knows aliases and roles, so `resolve_chain` answers it.
+    """
+
+    steps: tuple[Step, ...]
+
+    def __post_init__(self) -> None:
+        """Holds the steps as a tuple, and refuses a chain in no space."""
+        object.__setattr__(self, "steps", tuple(self.steps))
+        if not self.definitions:
+            raise AddressError(
+                "a chain needs a conversion or a view to place it in a color space"
+            )
+
+    @property
+    def definitions(self) -> tuple[Definition, ...]:
+        """Returns the conversions and views, in order."""
+        return tuple(s for s in self.steps if not isinstance(s, LIVE_STEPS))
+
+    @property
+    def live(self) -> tuple[LiveStep, ...]:
+        """Returns the grading steps, in the order the kernel takes them."""
+        return tuple(s for s in self.steps if isinstance(s, LIVE_STEPS))
+
+    @property
+    def source(self) -> str:
+        """Returns the space the chain starts in: its first space."""
+        return self.definitions[0].src
+
+    @property
+    def target(self) -> str:
+        """Returns the space or display the chain ends in."""
+        return self.definitions[-1].end
+
+    @property
+    def view(self) -> str | None:
+        """Returns the view the chain ends with, ``None`` when it ends in a
+        color space."""
+        return self.definitions[-1].view
 
 
 @dataclasses.dataclass(frozen=True)
 class Resolved:
-    """A compile request bound to a processor, with its provenance.
+    """A chain bound to the config that defines its steps.
 
-    ``grade`` names the style of a live CDL leading the processor, or ``None``
-    for a request with no grade (§spec:graded-render). ``exposure`` says a live
-    linear exposure leads everything, the grade included
-    (§spec:exposed-render). The processor itself never carries either: the
-    artifact leads with them as live parameters.
+    Built by `resolve_chain`, which checks every name and where the steps
+    meet, so a `Resolved` holds a chain the config can serve.
+
+    ``optimization`` is the level its processors are built at. Only a test
+    reading an op list as the config declares it lowers it from
+    `OPTIMIZATION_FLAGS`.
     """
 
-    processor: OCIO.Processor
-    config_name: str
+    chain: Chain
+    config: OCIO.Config
     config_uri: str
-    #: The color space the transform starts in.
-    source: str
-    #: The color space, or the display, the transform ends in.
-    target: str
-    #: The view rendered on ``target``, ``None`` for a conversion.
-    view: str | None = None
-    grade: str | None = None
-    exposure: bool = False
-    #: The target's OCIO ``encoding``, ``""`` when the config declares none.
-    target_encoding: str = ""
+    optimization: OCIO.OptimizationFlags = OPTIMIZATION_FLAGS
 
-    def __post_init__(self) -> None:
-        """Refuses an exposure ahead of a transform holding its own
-        ``ExposureContrast``: the two would contend for the one ``EXPOSURE``
-        input, and the config's own would move to a name its consumer never
-        binds (§spec:exposed-render)."""
-        if self.exposure and any(
-            isinstance(op, OCIO.ExposureContrastTransform)
-            for op in self.processor.createGroupTransform()
-        ):
-            raise AddressError(
-                f"{self.endpoints!r} already carries an ExposureContrast, so it "
-                "takes no leading exposure; drive the config's own instead"
-            )
+    @property
+    def config_name(self) -> str:
+        """Returns the name the loaded config declares."""
+        return self.config.getName()
+
+    @property
+    def source(self) -> str:
+        """Returns the space the chain starts in."""
+        return self.chain.source
+
+    @property
+    def target(self) -> str:
+        """Returns the space or display the chain ends in."""
+        return self.chain.target
+
+    @property
+    def view(self) -> str | None:
+        """Returns the view rendered on ``target``, ``None`` for a space."""
+        return self.chain.view
+
+    @property
+    def target_encoding(self) -> str:
+        """Returns the target's OCIO ``encoding``, ``""`` when the config
+        declares none."""
+        return _encoding(self.config, self.chain.definitions[-1].written(self.config))
 
     @property
     def endpoints(self) -> str:
@@ -205,7 +388,7 @@ class Resolved:
         an artifact says which database produced it rather than which alias
         was used to reach it.
         """
-        metadata = {
+        return {
             f"{METADATA_PREFIX}version": __version__,
             f"{METADATA_PREFIX}ocio.version": OCIO.GetVersion(),
             f"{METADATA_PREFIX}config.name": self.config_name,
@@ -213,83 +396,74 @@ class Resolved:
             f"{METADATA_PREFIX}endpoints": self.endpoints,
             TARGET_ENCODING_KEY: self.target_encoding,
         }
-        if self.grade is not None:
-            metadata[GRADE_KEY] = self.grade
-        if self.exposure:
-            metadata[EXPOSURE_KEY] = EXPOSURE_STYLE
-        return metadata
 
-    def graded(self, grade: Grade) -> OCIO.Processor:
-        """The processor led by ``grade`` in this request's style: what a graded
-        artifact computes at that setting, and so what it is verified against.
+    @functools.cached_property
+    def processor(self) -> OCIO.Processor:
+        """Returns OCIO's processor for the whole chain, each live step at the
+        setting it authors."""
+        return self.reference()
+
+    def reference(self, settings: Sequence[Any] | None = None) -> OCIO.Processor:
+        """Returns OCIO's processor for the whole chain as one group transform,
+        each live step at its entry of ``settings``, in chain order, or at the
+        setting it authors when ``settings`` is ``None`` (§spec:chain).
+
+        The whole chain rather than its segments, so OCIO optimizes across
+        every step, and a mistake in where the kernel cuts it is a difference
+        verification sees. Raises ``ValueError`` when ``settings`` does not
+        hold one setting per live step.
         """
-        return self.led(grade=grade)
-
-    def settings(
-        self, *, grade: Grade | None = None, exposure: float | None = None
-    ) -> tuple[Grade | None, float | None]:
-        """Returns the setting of each live op this request carries, each at its
-        identity when not given, and ``None`` for an op it does not carry.
-
-        Raises ``ValueError`` for a setting the request carries no op for, so a
-        caller binding a knob the artifact lacks hears so rather than
-        verifying a different transform from the one it asked about.
-        """
-        if grade is not None and self.grade is None:
-            raise ValueError(f"{self.endpoints!r} carries no grade")
-        if exposure is not None and not self.exposure:
-            raise ValueError(f"{self.endpoints!r} carries no exposure")
-        if self.grade is not None and grade is None:
-            grade = IDENTITY_GRADE
-        if self.exposure and exposure is None:
-            exposure = 0.0
-        return grade, exposure
-
-    def leading(
-        self, *, grade: Grade | None = None, exposure: float | None = None
-    ) -> list[OCIO.Transform]:
-        """Returns the live ops that lead the processor, in the order the
-        artifact applies them, at the given settings (see `settings`): the
-        exposure, then the grade. The compiler emits these and `led` builds its
-        reference from them, so the two read one order."""
-        grade, exposure = self.settings(grade=grade, exposure=exposure)
-        ops: list[OCIO.Transform] = []
-        if exposure is not None:
-            ops.append(exposure_transform(exposure))
-        if grade is not None:
-            assert self.grade is not None  # settings returns a grade only then
-            ops.append(grade.transform(self.grade))
-        return ops
-
-    def led(
-        self, *, grade: Grade | None = None, exposure: float | None = None
-    ) -> OCIO.Processor:
-        """Returns the processor led by every live op this request carries, at
-        ``grade`` and ``exposure``, each at its identity when not given, and
-        the resolved processor itself when the request carries none.
-
-        Raises ``ValueError`` for a setting the request carries no op for, so a
-        caller binding a knob the artifact lacks hears so rather than
-        verifying a different transform from the one it asked about.
-
-        Built from the resolved op list rather than from the config, which the
-        list already answers for. Optimized at `OPTIMIZATION_FLAGS` like every
-        processor this module hands out, so a live op at its identity reduces
-        the way OCIO's own renderer reduces it.
-        """
-        leading = self.leading(grade=grade, exposure=exposure)
-        if not leading:
-            return self.processor
-        group = OCIO.GroupTransform()
-        for transform in leading:
-            group.appendTransform(transform)
-        for transform in self.processor.createGroupTransform():
-            group.appendTransform(transform)
-        return (
-            OCIO.Config.CreateRaw()
-            .getProcessor(group)
-            .getOptimizedProcessor(OPTIMIZATION_FLAGS)
+        live = self.chain.live
+        if settings is None:
+            settings = [step.setting for step in live]
+        if len(settings) != len(live):
+            raise ValueError(
+                f"{self.endpoints!r} has {len(live)} live steps, "
+                f"given {len(settings)} settings"
+            )
+        given = iter(settings)
+        transforms = [
+            step.transform(next(given))
+            if isinstance(step, LIVE_STEPS)
+            else step.transform()
+            for step in self.chain.steps
+        ]
+        return _processor(
+            self.config, transforms, uri=self.config_uri, flags=self.optimization
         )
+
+    def _run(self, transforms: list[OCIO.Transform]) -> OCIO.Processor:
+        """Returns the processor for one run of definitions."""
+        return _processor(
+            self.config, transforms, uri=self.config_uri, flags=self.optimization
+        )
+
+    def segments(self) -> tuple[OCIO.Processor | LiveStep, ...]:
+        """Returns the chain cut at each live step: OCIO's processor for each
+        run of definitions between them, and the live steps themselves, in
+        chain order (§spec:chain). OCIO optimizes within a segment and never
+        across a live step."""
+        return self._segments
+
+    @functools.cached_property
+    def _segments(self) -> tuple[OCIO.Processor | LiveStep, ...]:
+        """Returns `segments`' answer, built once per chain."""
+        if not self.chain.live:
+            # One run covering the whole chain is the processor already built.
+            return (self.processor,)
+        segments: list[OCIO.Processor | LiveStep] = []
+        run: list[OCIO.Transform] = []
+        for step in self.chain.steps:
+            if isinstance(step, LIVE_STEPS):
+                if run:
+                    segments.append(self._run(run))
+                    run = []
+                segments.append(step)
+            else:
+                run.append(step.transform())
+        if run:
+            segments.append(self._run(run))
+        return tuple(segments)
 
 
 def load_config(uri: str = DEFAULT_CONFIG) -> OCIO.Config:
@@ -320,26 +494,45 @@ def reference_space(config: OCIO.Config) -> str:
     return config.getCanonicalName(OCIO.ROLE_REFERENCE) or FALLBACK_REFERENCE
 
 
+def resolve_chain(config: OCIO.Config, chain: Chain, *, uri: str) -> Resolved:
+    """Binds ``chain`` to ``config``, or refuses naming what the config lacks.
+
+    Each conversion and view starts in the space the chain is in where it
+    stands, compared by the config's canonical names so an alias or a role
+    meets the space it names; one that starts elsewhere is refused naming
+    both (§spec:chain).
+    """
+    here: str | None = None
+    written = ""
+    for number, step in enumerate(chain.steps, start=1):
+        if isinstance(step, LIVE_STEPS):
+            continue
+        where = f"step {number}'s " if len(chain.steps) > 1 else ""
+        _require_colorspace(config, step.src, uri=uri, role=f"{where}source")
+        if here is not None and config.getCanonicalName(step.src) != here:
+            raise AddressError(
+                f"step {number} ({step}) starts in {step.src!r}, but the chain is "
+                f"in {written!r} there; start it in {written!r}"
+            )
+        step.require_end(config, uri=uri, where=where)
+        written = step.written(config)
+        here = config.getCanonicalName(written) or written
+    resolved = Resolved(chain=chain, config=config, config_uri=uri)
+    # Built here, so a config naming a LUT it cannot read refuses at resolve
+    # time, the way a missing name does.
+    _ = resolved.processor
+    return resolved
+
+
 def resolve_colorspaces(
-    config: OCIO.Config, src: str, dst: str, *, uri: str, exposure: bool = False
+    config: OCIO.Config, src: str, dst: str, *, uri: str
 ) -> Resolved:
-    """Resolve a source and target color space to a processor.
+    """Resolve a source and target color space: a one-step chain.
 
     Both names may be color spaces, aliases, or roles, and may name the same
-    space. ``exposure`` leads the transform with a live linear exposure
-    (§spec:exposed-render).
+    space.
     """
-    _require_colorspace(config, src, uri=uri, role="source")
-    _require_colorspace(config, dst, uri=uri, role="target")
-    return Resolved(
-        processor=_processor(config, src, dst, uri=uri),
-        config_name=config.getName(),
-        config_uri=uri,
-        source=src,
-        target=dst,
-        exposure=exposure,
-        target_encoding=_encoding(config, dst),
-    )
+    return resolve_chain(config, Chain((Conversion(src, dst),)), uri=uri)
 
 
 def resolve_display_view(
@@ -349,24 +542,17 @@ def resolve_display_view(
     *,
     src: str | None = None,
     uri: str,
-    grade: str | None = None,
-    exposure: bool = False,
 ) -> Resolved:
-    """Resolve a display and view to a processor.
-
-    ``src`` defaults to the config's reference space. ``grade`` names a style
-    in `GRADE_STYLES` for a render led by a live ASC CDL in ``src``
-    (§spec:graded-render), or ``None`` for none. ``exposure`` leads the render,
-    and any grade, with a live linear exposure (§spec:exposed-render).
-    """
-    if grade is not None and grade not in GRADE_STYLES:
-        raise AddressError(
-            f"grade style {grade!r} has no path in this compiler; "
-            f"name one of {', '.join(sorted(GRADE_STYLES))}"
-        )
+    """Resolve a display and view: a one-step chain. ``src`` defaults to the
+    config's reference space."""
     src = src if src is not None else reference_space(config)
-    _require_colorspace(config, src, uri=uri, role="source")
+    return resolve_chain(config, Chain((DisplayView(src, display, view),)), uri=uri)
 
+
+def _require_display_view(
+    config: OCIO.Config, display: str, view: str, *, uri: str
+) -> None:
+    """Reject a display, or a view of it, the loaded config does not carry."""
     if display not in set(config.getDisplays()):
         raise AddressError(f"display {display!r} is not in {_label(config, uri)}")
     views = list(config.getViews(display))
@@ -375,39 +561,6 @@ def resolve_display_view(
             f"{view!r} is not a view of display {display!r} in "
             f"{_label(config, uri)}; views are {', '.join(repr(v) for v in views)}"
         )
-
-    return _view_request(
-        config, src, display, view, uri=uri, grade=grade, exposure=exposure
-    )
-
-
-def _view_request(
-    config: OCIO.Config,
-    src: str,
-    display: str,
-    view: str,
-    *,
-    uri: str,
-    grade: str | None = None,
-    exposure: bool = False,
-) -> Resolved:
-    """Binds a display and view, already checked against ``config``, to a
-    processor."""
-    transform = OCIO.DisplayViewTransform()
-    transform.setSrc(src)
-    transform.setDisplay(display)
-    transform.setView(view)
-    return Resolved(
-        processor=_processor(config, transform, uri=uri),
-        config_name=config.getName(),
-        config_uri=uri,
-        source=src,
-        target=display,
-        view=view,
-        grade=grade,
-        exposure=exposure,
-        target_encoding=_encoding(config, _view_colorspace(config, display, view)),
-    )
 
 
 def _view_colorspace(config: OCIO.Config, display: str, view: str) -> str:
@@ -444,7 +597,7 @@ def enumerate_requests(
         for view in config.getViews(display):
             yield (
                 f"view {display}/{view}",
-                _view_request(config, reference, display, view, uri=uri),
+                resolve_display_view(config, display, view, src=reference, uri=uri),
             )
 
 
@@ -457,20 +610,35 @@ def enumerate_transforms(
         yield label, resolved.processor
 
 
-def _processor(config: OCIO.Config, *request: Any, uri: str) -> OCIO.Processor:
-    """Build a processor, reporting OCIO's own refusal as an ``AddressError``.
+def _processor(
+    config: OCIO.Config,
+    transforms: Sequence[OCIO.Transform],
+    *,
+    uri: str,
+    flags: OCIO.OptimizationFlags = OPTIMIZATION_FLAGS,
+) -> OCIO.Processor:
+    """Build the processor for ``transforms`` in order, reporting OCIO's own
+    refusal as an ``AddressError``.
 
-    Optimized at `OPTIMIZATION_FLAGS` before it leaves, so every caller — the
-    compiler, the census, the oracle — walks the op list OCIO's own renderer
-    runs rather than the one the config declares.
+    Optimized at ``flags``, `OPTIMIZATION_FLAGS` by default, before it
+    leaves, so every caller — the compiler, the census, the oracle — walks
+    the op list OCIO's own renderer runs rather than the one the config
+    declares. One transform is handed over bare, and several as one group,
+    so OCIO optimizes across them.
 
     A config parses long before its `FileTransform` references resolve, so a
     config naming a LUT that is missing or unreadable fails here rather than
     at load. That is still a request the loaded config cannot serve, so the
     caller sees the one error type it already handles.
     """
+    if len(transforms) == 1:
+        (transform,) = transforms
+    else:
+        transform = OCIO.GroupTransform()
+        for each in transforms:
+            transform.appendTransform(each)
     try:
-        return config.getProcessor(*request).getOptimizedProcessor(OPTIMIZATION_FLAGS)
+        return config.getProcessor(transform).getOptimizedProcessor(flags)
     except OCIO_ERRORS as exc:
         raise AddressError(
             f"{_label(config, uri)} cannot build a processor: {exc}"

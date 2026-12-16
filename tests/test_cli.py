@@ -17,6 +17,7 @@ actually consumes.
 """
 
 import importlib.metadata
+import json
 import pathlib
 import re
 
@@ -27,8 +28,6 @@ from ocio_codegen.addressing import DEFAULT_CONFIG, METADATA_PREFIX
 from ocio_codegen.builder import PRECISION
 from ocio_codegen.cli import (
     CANNOT_RESOLVE,
-    DOUBLED_EXPOSURE,
-    EXPOSURE_CHECKS,
     FAILED,
     OK,
     USAGE,
@@ -138,69 +137,6 @@ def test_compile_emits_a_cuda_kernel_beside_the_graph(graph, tmp_path):
     assert onnx.load(graph)
 
 
-def test_compile_leads_a_display_view_with_a_live_grade(graph, tmp_path, capsys):
-    """A graded render's graph takes the CDL's four knobs, and its kernel takes
-    the grade as an argument (§spec:graded-render)."""
-    kernel = tmp_path / "kernel.cu"
-    argv = [
-        "compile",
-        "--from",
-        PAIR[0],
-        "--display",
-        ACES_VIEW[0],
-        "--view",
-        ACES_VIEW[1],
-        "--grade",
-        "ASC",
-        "--onnx",
-        graph,
-        "--cuda",
-        str(kernel),
-    ]
-    assert main(argv) == OK
-    assert "apply_cdl_f32" in kernel.read_text()
-    assert "CDL_SLOPE" in capsys.readouterr().out
-    recorded = {entry.key: entry.value for entry in onnx.load(graph).metadata_props}
-    assert recorded[f"{METADATA_PREFIX}grade"] == "ASC"
-
-
-def test_a_grade_needs_a_display_view(graph, capsys):
-    argv = ["compile", "--from", PAIR[0], "--to", PAIR[1], "--grade", "ASC"]
-    with pytest.raises(SystemExit) as raised:
-        main([*argv, "--onnx", graph])
-    assert raised.value.code == USAGE
-    assert "--grade" in capsys.readouterr().err
-
-
-def test_compile_leads_a_same_space_request_with_a_live_exposure(graph, capsys):
-    """An exposed graph takes the gain as an input and verifies across its
-    range before it is written (§spec:exposed-render)."""
-    argv = ["compile", "--from", "ACEScg", "--to", "ACEScg", "--exposure"]
-    assert main([*argv, "--verify", "--onnx", graph]) == OK
-    out = capsys.readouterr().out
-    assert "EXPOSURE" in out
-    assert "FAILED" not in out
-    recorded = {entry.key: entry.value for entry in onnx.load(graph).metadata_props}
-    assert recorded[f"{METADATA_PREFIX}exposure"] == "linear"
-
-
-def test_compile_emits_an_exposed_kernel(graph, tmp_path):
-    """The kernel takes the exposure as an argument (§spec:exposed-render)."""
-    kernel = tmp_path / "kernel.cu"
-    argv = ["compile", "--from", PAIR[0], "--display", ACES_VIEW[0]]
-    argv += [
-        "--view",
-        ACES_VIEW[1],
-        "--exposure",
-        "--onnx",
-        graph,
-        "--cuda",
-        str(kernel),
-    ]
-    assert main(argv) == OK
-    assert "apply_exp_f32" in kernel.read_text()
-
-
 def needs_a_cuda_device():
     """Skip where the CUDA bindings or a device are absent."""
     from ocio_codegen import cuda
@@ -210,17 +146,6 @@ def needs_a_cuda_device():
         cuda.device_arch()
     except Exception as exc:  # any miss means "no GPU here", not a failure
         pytest.skip(f"no usable CUDA runtime: {exc}")
-
-
-def test_verify_holds_an_exposed_kernel_at_each_setting(graph, tmp_path, capsys):
-    """``--verify`` holds the kernel at every setting it holds the graph at."""
-    needs_a_cuda_device()
-    # A scene-linear source, which is what an exposure leads.
-    argv = ["compile", "--from", PAIR[1], "--display", ACES_VIEW[0]]
-    argv += ["--view", ACES_VIEW[1], "--exposure", "--onnx", graph]
-    argv += ["--cuda", str(tmp_path / "kernel.cu"), "--verify"]
-    assert main(argv) == OK
-    assert capsys.readouterr().out.count("kernel verified") == len(EXPOSURE_CHECKS)
 
 
 def test_compile_writes_the_kernel_alone(tmp_path, capsys):
@@ -731,19 +656,6 @@ def test_verify_partitions_the_whole_config_with_nothing_skipped(capsys):
     assert "worst deviation" in printed
 
 
-def test_verify_holds_the_whole_config_led_by_an_exposure(capsys):
-    """Every transform, led by a live exposure, verifies across the settings
-    the command holds it at (§spec:exposed-render)."""
-    assert main(["verify", "--exposure"]) == OK
-    assert buckets(capsys.readouterr().out) == {
-        "verified": VERIFIED,
-        "refused": REFUSED,
-        "failed": 0,
-        "skipped": 0,
-        "total": TOTAL,
-    }
-
-
 def test_census_is_reachable_from_the_cli(capsys):
     assert main(["census"]) == OK
     printed = capsys.readouterr().out
@@ -761,35 +673,163 @@ def test_failure_is_distinct_from_refusal_and_from_success():
     assert len({OK, FAILED, USAGE, CANNOT_RESOLVE, WILL_NOT_EMIT}) == 5
 
 
-def test_compile_refuses_an_exposure_ahead_of_one_the_config_carries(
-    config_with_a_live_grade, graph, capsys
-):
-    """§spec:exposed-render: the request is refused with the resolve exit code,
-    not a traceback, and nothing is written."""
-    code = main(
-        [
-            "compile",
-            "--from",
-            "ref",
-            "--to",
-            "graded",
-            "--exposure",
-            "--onnx",
-            graph,
-            "--config",
-            config_with_a_live_grade,
-        ]
-    )
-    assert code == CANNOT_RESOLVE
-    assert "ExposureContrast" in capsys.readouterr().err
+@pytest.mark.parametrize("command", ["compile", "verify", "bench"])
+def test_the_leading_op_flags_are_retired(command, capsys):
+    """A chain places a grade or an exposure where it belongs, so no flag
+    leads a transform with one (§spec:chain)."""
+    with pytest.raises(SystemExit):
+        main([command, "--help"])
+    out = capsys.readouterr().out
+    assert "--grade" not in out
+    assert "--exposure" not in out
+
+
+#: The chain §road:chain-cli's Verify names: a CDL in the camera's log
+#: encoding, the conversion out of it, an exposure, and a view.
+CHAIN = [
+    {"cdl": "ASC"},
+    {"from": PAIR[0], "to": "ACEScg"},
+    {"exposure": 0},
+    {"from": "ACEScg", "display": ACES_VIEW[0], "view": ACES_VIEW[1]},
+]
+
+
+def chain_file(tmp_path, steps=CHAIN):
+    """Writes ``steps`` as a chain file and returns its path."""
+    path = tmp_path / "chain.json"
+    path.write_text(json.dumps(steps))
+    return str(path)
+
+
+def test_compile_verifies_a_chain_at_each_setting(tmp_path, capsys):
+    """The section's Verify: the chain compiles, and the kernel agrees with
+    OCIO at the chain's own settings and at each setting off them."""
+    needs_a_cuda_device()
+    from ocio_codegen.addressing import Chain
+    from ocio_codegen.oracle import checked_settings
+
+    kernel = tmp_path / "chain.cu"
+    argv = ["compile", "--chain", chain_file(tmp_path), "--cuda", str(kernel)]
+    assert main([*argv, "--verify"]) == OK
+    out = capsys.readouterr().out
+    assert "FAILED" not in out
+    verified = [line for line in out.splitlines() if line.startswith("kernel verified")]
+    assert len(verified) == len(checked_settings(Chain(_steps(CHAIN))))
+    assert "stops=2.5" in out
+    assert (
+        "// ocio_codegen.arguments: Grade g = 1 1 1 0 0 0 1 1 1 1 (cdl ASC), "
+        "float stops = 0 (exposure linear)\n"
+    ) in kernel.read_text()
+    assert "void apply_cdl_exp_f32(" in kernel.read_text()
+
+
+def _steps(raw):
+    """The chain file's steps, parsed the way the command parses them."""
+    from ocio_codegen.cli import parse_steps
+
+    return parse_steps(raw, "chain.json")
+
+
+def test_a_chain_file_authors_its_settings(tmp_path):
+    steps = [
+        {
+            "cdl": "ASC",
+            "slope": [1.1, 1, 0.9],
+            "offset": [0.01, 0, 0],
+            "power": [1, 1, 1.2],
+            "saturation": 0.8,
+        },
+        {"from": PAIR[0], "to": "ACEScg"},
+        {"exposure": 1.5},
+    ]
+    kernel = tmp_path / "chain.cu"
+    argv = ["compile", "--chain", chain_file(tmp_path, steps), "--cuda", str(kernel)]
+    assert main(argv) == OK
+    assert (
+        "Grade g = 1.1 1 0.9 0.01 0 0 1 1 1.2 0.8 (cdl ASC), "
+        "float stops = 1.5 (exposure linear)"
+    ) in kernel.read_text()
+
+
+def test_a_chain_whose_steps_meet_in_different_spaces_is_refused(tmp_path, capsys):
+    steps = [
+        {"from": PAIR[0], "to": "ACEScg"},
+        {"from": PAIR[1], "display": ACES_VIEW[0], "view": ACES_VIEW[1]},
+    ]
+    kernel = tmp_path / "chain.cu"
+    argv = ["compile", "--chain", chain_file(tmp_path, steps), "--cuda", str(kernel)]
+    assert main(argv) == CANNOT_RESOLVE
+    err = capsys.readouterr().err
+    assert f"'{PAIR[1]}'" in err
+    assert "'ACEScg'" in err
+    assert not kernel.exists()
+
+
+def test_the_graph_refuses_a_chain_with_a_live_step(tmp_path, graph, capsys):
+    argv = ["compile", "--chain", chain_file(tmp_path), "--onnx", graph]
+    assert main(argv) == WILL_NOT_EMIT
+    assert "CDL ASC, exposure linear" in capsys.readouterr().err
     assert not pathlib.Path(graph).exists()
 
 
-def test_verify_counts_a_refused_exposure_and_goes_on(config_with_a_live_grade, capsys):
-    """Each transform carrying its own exposure is a refusal, not a crash, and
-    the census counts them under one key: both directions through the graded
-    space carry it."""
-    main(["verify", "--exposure", "--config", config_with_a_live_grade])
-    out = capsys.readouterr().out
-    assert "total:" in out
-    assert f"2  {DOUBLED_EXPOSURE}" in out
+@pytest.mark.parametrize(
+    ("steps", "complaint"),
+    [
+        ({"cdl": "ASC"}, "a list of steps"),
+        ([{"from": PAIR[0]}], "step 1"),
+        ([{"from": PAIR[0], "to": "ACEScg", "gain": 2}], "'gain'"),
+        ([{"exposure": "two"}], "step 1"),
+        ([{"cdl": "ASC", "slope": [1, 1]}], "slope"),
+    ],
+)
+def test_a_malformed_chain_file_is_refused_naming_the_step(
+    steps, complaint, tmp_path, capsys
+):
+    argv = ["compile", "--chain", chain_file(tmp_path, steps)]
+    assert main([*argv, "--cuda", str(tmp_path / "k.cu")]) == CANNOT_RESOLVE
+    err = capsys.readouterr().err
+    assert complaint in err
+    assert "Traceback" not in err
+
+
+def test_a_chain_file_that_is_not_json_is_refused(tmp_path, capsys):
+    path = tmp_path / "chain.json"
+    path.write_text("CDL then a view")
+    argv = ["compile", "--chain", str(path), "--cuda", str(tmp_path / "k.cu")]
+    assert main(argv) == CANNOT_RESOLVE
+    assert "chain.json" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("extra", [["--from", PAIR[0]], ["--view", ACES_VIEW[1]]])
+def test_a_chain_file_takes_no_short_form_names(extra, tmp_path, capsys):
+    argv = ["compile", "--chain", chain_file(tmp_path), *extra]
+    with pytest.raises(SystemExit) as caught:
+        main([*argv, "--cuda", str(tmp_path / "k.cu")])
+    assert caught.value.code == USAGE
+    assert "--chain" in capsys.readouterr().err
+
+
+def test_a_chain_file_that_is_not_text_is_refused_without_a_traceback(tmp_path, capsys):
+    path = tmp_path / "chain.json"
+    path.write_bytes(b"\xff\xfe")
+    kernel = tmp_path / "chain.cu"
+    assert main(["compile", "--chain", str(path), "--cuda", str(kernel)]) == (
+        CANNOT_RESOLVE
+    )
+    assert "chain.json" in capsys.readouterr().err
+    assert not kernel.exists()
+
+
+@pytest.mark.parametrize("token", ["NaN", "Infinity", "-Infinity"])
+def test_a_chain_file_setting_a_non_finite_value_is_refused_by_name(
+    tmp_path, capsys, token
+):
+    """JSON's parser reads these tokens, and a kernel stored with one as its
+    default renders nothing a consumer can see."""
+    path = tmp_path / "chain.json"
+    path.write_text(f'[{{"from": "ACEScct", "to": "ACEScg"}}, {{"exposure": {token}}}]')
+    kernel = tmp_path / "chain.cu"
+    argv = ["compile", "--chain", str(path), "--cuda", str(kernel)]
+    assert main(argv) == CANNOT_RESOLVE
+    assert "exposure" in capsys.readouterr().err
+    assert not kernel.exists()
