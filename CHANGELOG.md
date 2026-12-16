@@ -1,3 +1,16 @@
+# [0.10.0](https://github.com/Fuse-Technical-Group/ocio-codegen/compare/v0.9.0...v0.10.0) (2026-12-16)
+
+
+### Bug Fixes
+
+* **cuda:** escape line breaks in the kernel's header ([2bfbf61](https://github.com/Fuse-Technical-Group/ocio-codegen/commit/2bfbf61f12c2be7d9c83db1b20ca3134457aef4b))
+* **cuda:** record each live argument's style ([6a956cc](https://github.com/Fuse-Technical-Group/ocio-codegen/commit/6a956ccb24823e76f7da66d2e40f92cb500bb1b1))
+
+
+### Features
+
+* **api:** return the kernel record from the compile entry points ([3433d91](https://github.com/Fuse-Technical-Group/ocio-codegen/commit/3433d916ab28dd739fcf70053924fe03eec9cb6d))
+
 # [0.9.0](https://github.com/Fuse-Technical-Group/ocio-codegen/compare/v0.8.0...v0.9.0) (2026-12-15)
 
 
