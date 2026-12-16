@@ -24,7 +24,7 @@ TOTAL_TRANSFORMS = 159
 
 #: The op each provider has no kernel for, and how many of the pinned config's
 #: graphs carry it: the CUDA provider has no ``Atan``, the hue angle of every
-#: ACES 2.0 view (§road:cuda-atan). Pinned, so a release that adds the kernel,
+#: ACES 2.0 view. Pinned, so a release that adds the kernel,
 #: or a graph that reaches the op in a new transform, moves the count rather
 #: than passing unnoticed.
 UNPLACED = {"CUDAExecutionProvider": ("Atan", 24)}
