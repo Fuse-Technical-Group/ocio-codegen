@@ -12,7 +12,7 @@ from __future__ import annotations
 import dataclasses
 import functools
 from collections.abc import Iterator, Sequence
-from typing import Any
+from typing import Any, ClassVar, get_args
 
 import PyOpenColorIO as OCIO
 
@@ -91,10 +91,11 @@ OPTIMIZATION_FLAGS = OCIO.OptimizationFlags(
 #: OCIO part company (§road:unclamped-grade).
 GRADE_STYLES = {"ASC": OCIO.CDL_ASC}
 
-#: The ``ExposureContrast`` style an exposure step takes (§spec:exposed-render).
-#: Linear alone: it multiplies scene-linear light by ``2 ** stops`` with no
-#: curve, which is what exposure means photometrically.
-EXPOSURE_STYLE = "linear"
+#: The ``ExposureContrast`` styles an exposure step may take
+#: (§spec:exposed-render), by the name a step spells and the OCIO style it
+#: selects. Linear alone: it multiplies scene-linear light by ``2 ** stops``
+#: with no curve, which is what exposure means photometrically.
+EXPOSURE_STYLES = {"linear": OCIO.EXPOSURE_CONTRAST_LINEAR}
 
 #: Where an artifact records its target's OCIO ``encoding``, such as
 #: ``scene-linear``, ``display-linear`` or ``sdr-video``: whether the values it
@@ -180,6 +181,9 @@ class CDL:
     """A live ASC CDL step (§spec:graded-render). ``grade`` is the setting the
     step authors, which the kernel takes as its argument's default."""
 
+    #: The kind of live step this is, as `transpiler.Argument.step` names it.
+    kind: ClassVar[str] = "cdl"
+
     grade: Grade = IDENTITY_GRADE
     style: str = "ASC"
 
@@ -210,10 +214,16 @@ class Exposure:
     ``ExposureContrast`` with its contrast and gamma at their identity.
     ``stops`` is the setting the step authors."""
 
+    #: The kind of live step this is, as `transpiler.Argument.step` names it.
+    kind: ClassVar[str] = "exposure"
+
+    #: The one style in `EXPOSURE_STYLES`, so the step reads as a CDL does.
+    style: ClassVar[str] = "linear"
+
     stops: float = 0.0
 
     def __str__(self) -> str:
-        return f"exposure {EXPOSURE_STYLE}"
+        return f"exposure {self.style}"
 
     @property
     def setting(self) -> float:
@@ -224,7 +234,7 @@ class Exposure:
         """Returns OCIO's linear ``ExposureContrast`` at ``stops``, the authored
         stops when not given."""
         transform = OCIO.ExposureContrastTransform()
-        transform.setStyle(OCIO.EXPOSURE_CONTRAST_LINEAR)
+        transform.setStyle(EXPOSURE_STYLES[self.style])
         transform.setExposure(self.stops if stops is None else stops)
         return transform
 
@@ -240,7 +250,7 @@ LiveStep = CDL | Exposure
 Step = Definition | LiveStep
 
 #: The step types a chain holds apart as live.
-LIVE_STEPS = (CDL, Exposure)
+LIVE_STEPS: tuple[type[LiveStep], ...] = get_args(LiveStep)
 
 
 @dataclasses.dataclass(frozen=True)

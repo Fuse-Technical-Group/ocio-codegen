@@ -30,15 +30,11 @@ import PyOpenColorIO as OCIO
 
 from ocio_codegen import __version__
 from ocio_codegen.addressing import (
-    CDL,
-    EXPOSURE_STYLE,
     GRADE_STYLES,
     IDENTITY_GRADE,
     LIVE_STEPS,
     OPTIMIZATION_FLAGS,
-    Exposure,
     Grade,
-    LiveStep,
     Resolved,
     Step,
 )
@@ -526,7 +522,7 @@ def _arguments(steps: tuple[Step, ...]) -> tuple[Argument, ...]:
     for position, step in enumerate(steps):
         if not isinstance(step, LIVE_STEPS):
             continue
-        kind = _kind(step)
+        kind = step.kind
         recipe = _STEPS[kind]
         seen[kind] = seen.get(kind, 0) + 1
         name = recipe.name + (str(seen[kind]) if seen[kind] > 1 else "")
@@ -536,7 +532,7 @@ def _arguments(steps: tuple[Step, ...]) -> tuple[Argument, ...]:
                 name,
                 recipe.type,
                 recipe.values(step.setting),
-                step.style if isinstance(step, CDL) else EXPOSURE_STYLE,
+                step.style,
                 position,
             )
         )
@@ -560,30 +556,38 @@ class _Step:
     """How one kind of live step reaches the source: the tag it adds to the
     entry points' names, its argument's base name and C++ type, how it
     applies to the pixel ``@P@`` with its argument ``@A@`` in style
-    ``@STYLE@``, and how a setting is laid out as its argument."""
+    ``@STYLE@``, how a setting is laid out as its argument, and the support
+    code a kernel carries for the styles of the kind its chain holds."""
 
     tag: str
     name: str
     type: str
     apply: str
     values: Callable[[Any], tuple[float, ...]]
+    support: Callable[[list[str]], list[str]]
 
 
-#: Every kind of live step the transpiler emits, keyed by `Argument.step`.
+#: Every kind of live step the transpiler emits, keyed by `Argument.step`,
+#: which is the step's ``kind``. The order is the order their support code
+#: appears in the source.
 _STEPS = {
     "exposure": _Step(
-        "exp", "stops", "float", "expose(@P@, @A@)", lambda stops: (float(stops),)
+        "exp",
+        "stops",
+        "float",
+        "expose(@P@, @A@)",
+        lambda stops: (float(stops),),
+        lambda styles: [_EXPOSE],
     ),
-    "cdl": _Step("cdl", "g", "Grade", "grade_@STYLE@(@P@, @A@)", _grade_values),
+    "cdl": _Step(
+        "cdl",
+        "g",
+        "Grade",
+        "grade_@STYLE@(@P@, @A@)",
+        _grade_values,
+        lambda styles: [_GRADE_STRUCT, *map(_grade_code, styles)],
+    ),
 }
-
-#: The kind of each live step type, as `Argument.step` names it.
-_KINDS: dict[type, str] = {Exposure: "exposure", CDL: "cdl"}
-
-
-def _kind(step: LiveStep) -> str:
-    """Returns the kind ``step`` is, as `Argument.step` names it."""
-    return _KINDS[type(step)]
 
 
 def argument_values(argument: Argument, value: Any) -> tuple[float, ...]:
@@ -710,16 +714,19 @@ def transpile(resolved: Resolved) -> Kernel:
         )
 
     live = resolved.chain.live
-    styles = sorted({step.style for step in live if isinstance(step, CDL)})
+    support = [
+        code
+        for kind, recipe in _STEPS.items()
+        if (styles := sorted({s.style for s in live if s.kind == kind}))
+        for code in recipe.support(styles)
+    ]
     code = "\n".join(
         [
             _header(resolved, arguments),
             _PRELUDE,
             *("".join(_table(texture) for texture in d.getTextures()) for d in descs),
             *(_transpile(d.getShaderText()) for d in descs),
-            *([_EXPOSE] if any(isinstance(s, Exposure) for s in live) else []),
-            *([_GRADE_STRUCT] if styles else []),
-            *(_grade_code(style) for style in styles),
+            *support,
             _functions(pixel, arguments),
         ]
     )
