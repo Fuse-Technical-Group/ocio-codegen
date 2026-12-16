@@ -210,12 +210,16 @@ def _refuse(exc: Exception, code: int) -> int:
 
 def _resolve(parser: argparse.ArgumentParser, args: argparse.Namespace) -> Resolved:
     """Bind the named form to a processor, or say which half is missing."""
+    # The chain file is read before the config loads, so a malformed file is
+    # reported ahead of a config it never needed.
+    chain: Chain | None = None
     if args.chain is not None:
         if args.src is not None or args.view is not None:
             parser.error("--chain names every step; drop --from and --view")
-        steps = read_chain(args.chain)
-        return resolve_chain(load_config(args.config), steps, uri=args.config)
+        chain = read_chain(args.chain)
     config = load_config(args.config)
+    if chain is not None:
+        return resolve_chain(config, chain, uri=args.config)
     if args.dst is not None:
         if args.src is None:
             parser.error("--to needs --from")
