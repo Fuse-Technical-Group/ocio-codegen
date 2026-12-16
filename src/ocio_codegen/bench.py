@@ -155,7 +155,7 @@ class KernelTimer:
         ):
 
             def run() -> None:
-                cuda.launch(function, d_in, d_out, count, values)
+                cuda.launch(function, d_in, d_out, count, values, kernel.arguments)
                 cuda.synchronize()
 
             return median_ms(run)

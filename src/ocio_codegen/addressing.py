@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import dataclasses
 import functools
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from typing import Any, ClassVar, get_args
 
 import PyOpenColorIO as OCIO
@@ -96,6 +96,57 @@ GRADE_STYLES = {"ASC": OCIO.CDL_ASC}
 #: selects. Linear alone: it multiplies scene-linear light by ``2 ** stops``
 #: with no curve, which is what exposure means photometrically.
 EXPOSURE_STYLES = {"linear": OCIO.EXPOSURE_CONTRAST_LINEAR}
+
+
+@dataclasses.dataclass(frozen=True)
+class ConfigProperty:
+    """A property a config may declare dynamic, which the kernel takes as
+    arguments (§spec:dynamic-properties): the transform that carries it, the
+    method asking whether it is dynamic there, and the one setting it."""
+
+    transform: type
+    dynamic: str
+    setter: str
+
+
+#: The dynamic properties the kernel takes, by OCIO's ``DynamicPropertyType``
+#: name. The two curve families are absent: OCIO passes them as arrays, which
+#: the kernel refuses (§spec:op-coverage).
+CONFIG_PROPERTIES = {
+    "EXPOSURE": ConfigProperty(
+        OCIO.ExposureContrastTransform, "isExposureDynamic", "setExposure"
+    ),
+    "CONTRAST": ConfigProperty(
+        OCIO.ExposureContrastTransform, "isContrastDynamic", "setContrast"
+    ),
+    "GAMMA": ConfigProperty(
+        OCIO.ExposureContrastTransform, "isGammaDynamic", "setGamma"
+    ),
+    "GRADING_PRIMARY": ConfigProperty(
+        OCIO.GradingPrimaryTransform, "isDynamic", "setValue"
+    ),
+    "GRADING_TONE": ConfigProperty(OCIO.GradingToneTransform, "isDynamic", "setValue"),
+}
+
+
+def dynamic_transform(processor: OCIO.Processor, kind: str) -> OCIO.Transform | None:
+    """Returns the op in ``processor`` carrying the dynamic property ``kind``,
+    as a transform, or ``None`` where no op carries it dynamic. OCIO keeps one
+    of each kind per processor, so the first is the one."""
+    return _carrier(processor.createGroupTransform(), kind)
+
+
+def _carrier(transforms: Iterable[OCIO.Transform], kind: str) -> OCIO.Transform | None:
+    """Returns the first of ``transforms`` carrying ``kind`` dynamic."""
+    carrier = CONFIG_PROPERTIES[kind]
+    for transform in transforms:
+        if (
+            isinstance(transform, carrier.transform)
+            and getattr(transform, carrier.dynamic)()
+        ):
+            return transform
+    return None
+
 
 #: Where an artifact records its target's OCIO ``encoding``, such as
 #: ``scene-linear``, ``display-linear`` or ``sdr-video``: whether the values it
@@ -403,16 +454,42 @@ class Resolved:
         setting it authors."""
         return self.reference()
 
-    def reference(self, settings: Sequence[Any] | None = None) -> OCIO.Processor:
+    def reference(
+        self,
+        settings: Sequence[Any] | None = None,
+        properties: Mapping[str, Any] | None = None,
+    ) -> OCIO.Processor:
         """Returns OCIO's processor for the whole chain as one group transform,
         each live step at its entry of ``settings``, in chain order, or at the
         setting it authors when ``settings`` is ``None`` (§spec:chain).
+
+        ``properties`` sets each dynamic property it names, by
+        `CONFIG_PROPERTIES` kind, on the op carrying it; a kind no op carries
+        dynamic changes nothing, and one left out stays at the config's value.
 
         The whole chain rather than its segments, so OCIO optimizes across
         every step, and a mistake in where the kernel cuts it is a difference
         verification sees. Raises ``ValueError`` when ``settings`` does not
         hold one setting per live step.
         """
+        processor = self._at_settings(settings)
+        if not properties:
+            return processor
+        group = processor.createGroupTransform()
+        for kind, value in properties.items():
+            transform = _carrier(group, kind)
+            if transform is not None:
+                getattr(transform, CONFIG_PROPERTIES[kind].setter)(value)
+        # OCIO's processor cache keys a dynamic op without its value, so a
+        # cached config would answer with the processor at the config's value.
+        uncached = OCIO.Config.CreateRaw()
+        uncached.setProcessorCacheFlags(OCIO.PROCESSOR_CACHE_OFF)
+        return _processor(
+            uncached, [group], uri=self.config_uri, flags=self.optimization
+        )
+
+    def _at_settings(self, settings: Sequence[Any] | None) -> OCIO.Processor:
+        """Returns `reference`'s processor before any property is set."""
         live = self.chain.live
         if settings is None:
             settings = [step.setting for step in live]

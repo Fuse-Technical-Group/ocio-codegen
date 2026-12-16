@@ -24,11 +24,13 @@ import PyOpenColorIO as OCIO
 from ocio_codegen import cuda, emitters, transpiler
 from ocio_codegen.addressing import (
     CDL,
+    CONFIG_PROPERTIES,
     OPTIMIZATION_FLAGS,
     Chain,
     Exposure,
     Grade,
     Resolved,
+    dynamic_transform,
 )
 from ocio_codegen.builder import INPUT
 from ocio_codegen.compiler import compile_processor
@@ -42,6 +44,7 @@ __all__ = [
     "OPTIMIZATION_FLAGS",
     "Comparison",
     "checked_settings",
+    "checks",
     "compare",
     "lattice",
     "verify",
@@ -506,34 +509,109 @@ def checked_settings(chain: Chain) -> list[tuple | None]:
     ]
 
 
+#: The settings each config property is held at beside the config's value
+#: (§spec:dynamic-properties): two stops either way, contrast and gamma either
+#: side of one, and a grade moving every knob a style reads. A grading
+#: property's setting depends on the op's style, so it is built from it.
+PROPERTY_CHECKS: dict[str, tuple] = {
+    "EXPOSURE": (2.0, -2.0),
+    "CONTRAST": (1.25, 0.8),
+    "GAMMA": (1.2, 0.85),
+    "GRADING_PRIMARY": (
+        lambda style: _primary(style, contrast=1.1, gamma=0.9, saturation=1.2),
+        lambda style: _primary(style, contrast=0.9, gamma=1.15, saturation=0.8),
+    ),
+    "GRADING_TONE": (
+        lambda style: _tone(style, midtones=1.2, contrast=1.1),
+        lambda style: _tone(style, midtones=0.85, contrast=0.9),
+    ),
+}
+
+
+def _primary(style, *, contrast: float, gamma: float, saturation: float):
+    """Returns a `GradingPrimary` in ``style`` off its identity, with every
+    channel different."""
+    value = OCIO.GradingPrimary(style)
+    value.contrast = OCIO.GradingRGBM(contrast, 1.0, 1.0 / contrast, 1.0)
+    value.gamma = OCIO.GradingRGBM(gamma, 1.0, 1.0 / gamma, 1.0)
+    value.saturation = saturation
+    return value
+
+
+def _tone(style, *, midtones: float, contrast: float):
+    """Returns a `GradingTone` in ``style`` with its midtones moved per
+    channel and its s-contrast off one."""
+    value = OCIO.GradingTone(style)
+    middle = value.midtones
+    value.midtones = OCIO.GradingRGBMSW(
+        midtones, 1.0, 2.0 - midtones, 1.0, middle.start, middle.width
+    )
+    value.scontrast = contrast
+    return value
+
+
+def checks(resolved: Resolved, kernel: transpiler.Kernel) -> list[tuple]:
+    """Returns the settings a kernel is held at, each a pair of the live
+    steps' settings, as `checked_settings` gives them, and the config
+    properties', by `CONFIG_PROPERTIES` kind. The first holds both where the
+    chain and the config author them; each after it moves every live step
+    and every property the processor carries dynamic off it at once."""
+    steps = checked_settings(resolved.chain)
+    held = {}
+    for kind in dict.fromkeys(a.step for a in kernel.arguments):
+        carrier = (
+            dynamic_transform(resolved.processor, kind)
+            if kind in CONFIG_PROPERTIES
+            else None
+        )
+        if carrier is not None:
+            held[kind] = [
+                value(carrier.getStyle()) if callable(value) else value
+                for value in PROPERTY_CHECKS[kind]
+            ]
+    count = max(len(steps) - 1, *(len(values) for values in held.values()), 0)
+    return [(None, {})] + [
+        (
+            steps[1 + k % (len(steps) - 1)] if len(steps) > 1 else None,
+            {kind: values[k % len(values)] for kind, values in held.items()},
+        )
+        for k in range(count)
+    ]
+
+
 def verify_kernel(
     resolved: Resolved,
     kernel: transpiler.Kernel | None = None,
     *,
     settings: Sequence | None = None,
+    properties: Mapping[str, Any] | None = None,
 ) -> Comparison:
     """Hold a kernel against the oracle at `GPU_TOLERANCE`, on device zero.
 
     The same lattice and the same reference as the graph's verification
     (§spec:verification); only the tolerance differs, for the reason it
     documents. A caller holding the kernel it is about to write hands it
-    over, so what is verified is the artifact. The kernel runs with each live
-    argument at its entry of ``settings``, and the reference is OCIO's
-    processor for the whole chain with each live step at the same setting
-    (§spec:chain); ``None`` holds both at the settings the steps author.
+    over, so what is verified is the artifact. The reference is OCIO's
+    processor for the whole chain with each live step at its entry of
+    ``settings`` (§spec:chain) and each property ``properties`` names at its
+    value; ``None`` holds them where the chain and the config author them.
+    The kernel runs at the same settings, each property argument at the
+    value OCIO's shader for the reference passes.
     """
-    reference = resolved.processor if settings is None else resolved.reference(settings)
+    kernel = transpiler.transpile(resolved) if kernel is None else kernel
+    if settings is None and not properties:
+        reference = resolved.processor
+        arguments = None
+    else:
+        reference = resolved.reference(settings, properties)
+        arguments = transpiler.launch_settings(kernel, settings, reference)
     # Per setting, not per chain: a CDL's breakpoints move with its grade
     # (`emitters.cdl_breakpoints`), so the lattice does too.
     samples = lattice(reference)
     cpu = cpu_processor(reference)
     return compare(
         cpu_reference(reference, samples, cpu=cpu),
-        cuda.run_kernel(
-            transpiler.transpile(resolved) if kernel is None else kernel,
-            samples,
-            settings=settings,
-        ),
+        cuda.run_kernel(kernel, samples, settings=arguments),
         samples,
         tolerance=GPU_TOLERANCE,
         band=reference_band(reference, samples, cpu=cpu),
