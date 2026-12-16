@@ -272,7 +272,8 @@ class TestAces2:
 
     @pytest.mark.parametrize(
         ("params", "limit"),
-        # The limiting lightness OCIO's own shader inlines for each peak.
+        # The limiting lightness OCIO 2.5's shader inlines for each peak,
+        # stated so that a misread literal has nothing to agree with.
         ((REC709_SDR, 100.0), (P3_HDR, 283.249878)),
     )
     def test_the_gamut_compressor_declares_black_and_its_limit(self, params, limit):
@@ -345,3 +346,10 @@ class TestCDL:
             OCIO.CDL_NO_CLAMP, slope=(0.0, 1.0, 2.0), offset=(0.5, 0.25, -0.5)
         )
         assert breakpoints.breakpoints(transform) == pytest.approx([-0.25, 0.25])
+
+
+def test_a_shader_with_no_lightness_limit_is_an_error():
+    """The limit is read off OCIO's shader, so a shader that no longer
+    states it fails loudly rather than placing no breakpoint."""
+    with pytest.raises(RuntimeError, match="limit"):
+        breakpoints._inlined_limit("vec3 ocio_gamut_compress0(vec3 JMh) {}")

@@ -14,13 +14,14 @@ somewhere no input value places, and widens the lattice by nothing.
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Callable
 from typing import Any
 
-import numpy as np
+import PyOpenColorIO as OCIO
 
 from ocio_codegen.ops import enum_member, op_label
-from ocio_codegen.transpiler import CHANNELS
+from ocio_codegen.transpiler import CHANNELS, LANGUAGE
 
 __all__ = ["BREAKPOINTS", "breakpoints"]
 
@@ -37,17 +38,9 @@ REC2100_MIN_LUM = 1e-4
 #: What a value of 1.0 means in nits to the ACES 2.0 ops.
 ACES_REFERENCE_LUMINANCE = 100.0
 
-#: The ACES 2.0 appearance model's constants that place the gamut
-#: compressor's limiting lightness, read off OCIO 2.5's renderer
-#: (``ACES2/Transform.cpp``) and computed at float32 as OCIO computes them.
-#: The model's viewing conditions are fixed, so none reads an op parameter.
-_F32 = np.float32
-_J_SCALE = _F32(100.0)
-_CONE_EXPONENT = _F32(0.42)
-_CONE_OFFSET = _F32(0.2713) * _F32(ACES_REFERENCE_LUMINANCE)
-_ADAPTING_LUMINANCE = _F32(100.0)
-_BACKGROUND_LUMINANCE = _F32(20.0)
-_SURROUND_C = _F32(0.59)
+#: The early return of OCIO's gamut-compressor shader: a lightness above the
+#: limit passes uncompressed, and OCIO inlines the limit as a literal.
+_LIMIT_TEST = re.compile(r"\|\| J > ([-+0-9.eE]+)\)")
 
 #: The styles named below, as their enums spell them without the prefix.
 EC_LOGARITHMIC = "LOGARITHMIC"
@@ -183,34 +176,28 @@ def _aces_output_transform(transform: Any) -> list[float]:
 
 def _aces_gamut_compress(transform: Any) -> list[float]:
     """Returns black and the limiting lightness, where the compressor stops
-    compressing; its input is lightness, so both are input values."""
-    return [0.0, float(_limit_lightness(float(transform.getParams()[0])))]
+    compressing; its input is lightness, so both are input values.
+
+    The limit follows from the peak through the appearance model, whose
+    constants OCIO holds privately. OCIO's shader for the op states the
+    limit it computed, so the reading comes from there.
+    """
+    desc = OCIO.GpuShaderDesc.CreateShaderDesc(language=LANGUAGE)
+    processor = OCIO.Config.CreateRaw().getProcessor(transform)
+    processor.getDefaultGPUProcessor().extractGpuShaderInfo(desc)
+    return [0.0, _inlined_limit(desc.getShaderText())]
 
 
-def _limit_lightness(peak_luminance: float) -> np.float32:
-    """Returns the ACES 2.0 model's lightness for a luminance in nits, as
-    OCIO's ``Y_to_J`` computes it, at float32."""
-    k = _F32(1.0) / (_F32(5.0) * _ADAPTING_LUMINANCE + _F32(1.0))
-    k4 = k * k * k * k
-    adapting = _F32(0.2) * k4 * (_F32(5.0) * _ADAPTING_LUMINANCE) + _F32(
-        0.1
-    ) * np.power(_F32(1.0) - k4, _F32(2.0), dtype=np.float32) * np.power(
-        _F32(5.0) * _ADAPTING_LUMINANCE, _F32(1.0 / 3.0), dtype=np.float32
-    )
-    gamma = _SURROUND_C * (
-        _F32(1.48) + _F32(math.sqrt(_BACKGROUND_LUMINANCE / _F32(100.0)))
-    )
-    white = _cone_compress(adapting)
-    scaled = _F32(peak_luminance) * _F32(adapting / _F32(ACES_REFERENCE_LUMINANCE))
-    return _J_SCALE * np.power(
-        _cone_compress(scaled) * (_F32(1.0) / white), gamma, dtype=np.float32
-    )
-
-
-def _cone_compress(value: np.float32) -> np.float32:
-    """Returns one channel's post-adaptation cone response, unsigned."""
-    compressed = np.power(value, _CONE_EXPONENT, dtype=np.float32)
-    return _F32(compressed / (_CONE_OFFSET + compressed))
+def _inlined_limit(text: str) -> float:
+    """Returns the limiting lightness a gamut-compressor shader compares
+    against. Raises ``RuntimeError`` when ``text`` holds no such comparison,
+    which means OCIO changed the shader it writes for the op."""
+    match = _LIMIT_TEST.search(text)
+    if match is None:
+        raise RuntimeError(
+            "OCIO's ACES 2.0 gamut compressor shader states no lightness limit"
+        )
+    return float(match.group(1))
 
 
 def _exposure_contrast(transform: Any) -> list[float]:
