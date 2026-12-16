@@ -698,11 +698,20 @@ def _property_of(name: str) -> tuple[str, str] | None:
     """Returns the kind of property a uniform named ``name`` belongs to and
     the name without its resource prefix, or ``None`` for a uniform no kind
     in `addressing.CONFIG_PROPERTIES` claims."""
-    for kind, recipe in CONFIG_PROPERTIES.items():
-        start = name.find(f"_{recipe.uniform}")
-        if start >= 0:
-            return kind, name[start + 1 :]
+    for kind in CONFIG_PROPERTIES:
+        suffix = _suffix(name, kind)
+        if suffix is not None:
+            return kind, suffix
     return None
+
+
+def _suffix(name: str, kind: str) -> str | None:
+    """Returns a uniform named ``name`` without its resource prefix where it
+    belongs to the property ``kind``, or ``None`` where it does not. The
+    suffix is what names one uniform alike in shaders extracted with
+    different prefixes."""
+    start = name.find(f"_{CONFIG_PROPERTIES[kind].uniform}")
+    return None if start < 0 else name[start + 1 :]
 
 
 def _property_arguments(desc, position: int) -> list[Argument]:
@@ -756,7 +765,7 @@ def launch_settings(
         if claimed is not None and uniform.type in _UNIFORM_TYPES:
             held[claimed[1]] = _UNIFORM_TYPES[uniform.type].read(uniform)
     return [
-        held[_property_of(a.name)[1]]
+        held[_suffix(a.name, a.step)]
         if a.from_config
         else kernel.steps[a.position].setting
         if setting is None
