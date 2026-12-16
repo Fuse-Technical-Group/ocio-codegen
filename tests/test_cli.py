@@ -17,6 +17,7 @@ actually consumes.
 """
 
 import importlib.metadata
+import json
 import pathlib
 import re
 
@@ -681,3 +682,128 @@ def test_the_leading_op_flags_are_retired(command, capsys):
     out = capsys.readouterr().out
     assert "--grade" not in out
     assert "--exposure" not in out
+
+
+#: The chain §road:chain-cli's Verify names: a CDL in the camera's log
+#: encoding, the conversion out of it, an exposure, and a view.
+CHAIN = [
+    {"cdl": "ASC"},
+    {"from": PAIR[0], "to": "ACEScg"},
+    {"exposure": 0},
+    {"from": "ACEScg", "display": ACES_VIEW[0], "view": ACES_VIEW[1]},
+]
+
+
+def chain_file(tmp_path, steps=CHAIN):
+    """Writes ``steps`` as a chain file and returns its path."""
+    path = tmp_path / "chain.json"
+    path.write_text(json.dumps(steps))
+    return str(path)
+
+
+def test_compile_verifies_a_chain_at_each_setting(tmp_path, capsys):
+    """The section's Verify: the chain compiles, and the kernel agrees with
+    OCIO at the chain's own settings and at each setting off them."""
+    needs_a_cuda_device()
+    from ocio_codegen.addressing import Chain
+    from ocio_codegen.oracle import checked_settings
+
+    kernel = tmp_path / "chain.cu"
+    argv = ["compile", "--chain", chain_file(tmp_path), "--cuda", str(kernel)]
+    assert main([*argv, "--verify"]) == OK
+    out = capsys.readouterr().out
+    assert "FAILED" not in out
+    verified = [line for line in out.splitlines() if line.startswith("kernel verified")]
+    assert len(verified) == len(checked_settings(Chain(_steps(CHAIN))))
+    assert "stops=2.5" in out
+    assert (
+        "// ocio_codegen.arguments: Grade g = 1 1 1 0 0 0 1 1 1 1 (cdl ASC), "
+        "float stops = 0 (exposure linear)\n"
+    ) in kernel.read_text()
+    assert "void apply_cdl_exp_f32(" in kernel.read_text()
+
+
+def _steps(raw):
+    """The chain file's steps, parsed the way the command parses them."""
+    from ocio_codegen.cli import parse_steps
+
+    return parse_steps(raw, "chain.json")
+
+
+def test_a_chain_file_authors_its_settings(tmp_path):
+    steps = [
+        {
+            "cdl": "ASC",
+            "slope": [1.1, 1, 0.9],
+            "offset": [0.01, 0, 0],
+            "power": [1, 1, 1.2],
+            "saturation": 0.8,
+        },
+        {"from": PAIR[0], "to": "ACEScg"},
+        {"exposure": 1.5},
+    ]
+    kernel = tmp_path / "chain.cu"
+    argv = ["compile", "--chain", chain_file(tmp_path, steps), "--cuda", str(kernel)]
+    assert main(argv) == OK
+    assert (
+        "Grade g = 1.1 1 0.9 0.01 0 0 1 1 1.2 0.8 (cdl ASC), "
+        "float stops = 1.5 (exposure linear)"
+    ) in kernel.read_text()
+
+
+def test_a_chain_whose_steps_meet_in_different_spaces_is_refused(tmp_path, capsys):
+    steps = [
+        {"from": PAIR[0], "to": "ACEScg"},
+        {"from": PAIR[1], "display": ACES_VIEW[0], "view": ACES_VIEW[1]},
+    ]
+    kernel = tmp_path / "chain.cu"
+    argv = ["compile", "--chain", chain_file(tmp_path, steps), "--cuda", str(kernel)]
+    assert main(argv) == CANNOT_RESOLVE
+    err = capsys.readouterr().err
+    assert f"'{PAIR[1]}'" in err
+    assert "'ACEScg'" in err
+    assert not kernel.exists()
+
+
+def test_the_graph_refuses_a_chain_with_a_live_step(tmp_path, graph, capsys):
+    argv = ["compile", "--chain", chain_file(tmp_path), "--onnx", graph]
+    assert main(argv) == WILL_NOT_EMIT
+    assert "CDL ASC, exposure linear" in capsys.readouterr().err
+    assert not pathlib.Path(graph).exists()
+
+
+@pytest.mark.parametrize(
+    ("steps", "complaint"),
+    [
+        ({"cdl": "ASC"}, "a list of steps"),
+        ([{"from": PAIR[0]}], "step 1"),
+        ([{"from": PAIR[0], "to": "ACEScg", "gain": 2}], "'gain'"),
+        ([{"exposure": "two"}], "step 1"),
+        ([{"cdl": "ASC", "slope": [1, 1]}], "slope"),
+    ],
+)
+def test_a_malformed_chain_file_is_refused_naming_the_step(
+    steps, complaint, tmp_path, capsys
+):
+    argv = ["compile", "--chain", chain_file(tmp_path, steps)]
+    assert main([*argv, "--cuda", str(tmp_path / "k.cu")]) == CANNOT_RESOLVE
+    err = capsys.readouterr().err
+    assert complaint in err
+    assert "Traceback" not in err
+
+
+def test_a_chain_file_that_is_not_json_is_refused(tmp_path, capsys):
+    path = tmp_path / "chain.json"
+    path.write_text("CDL then a view")
+    argv = ["compile", "--chain", str(path), "--cuda", str(tmp_path / "k.cu")]
+    assert main(argv) == CANNOT_RESOLVE
+    assert "chain.json" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("extra", [["--from", PAIR[0]], ["--view", ACES_VIEW[1]]])
+def test_a_chain_file_takes_no_short_form_names(extra, tmp_path, capsys):
+    argv = ["compile", "--chain", chain_file(tmp_path), *extra]
+    with pytest.raises(SystemExit) as caught:
+        main([*argv, "--cuda", str(tmp_path / "k.cu")])
+    assert caught.value.code == USAGE
+    assert "--chain" in capsys.readouterr().err

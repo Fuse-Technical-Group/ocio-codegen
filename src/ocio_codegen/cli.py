@@ -15,20 +15,30 @@ parsing text.
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from collections.abc import Sequence
+from typing import Any
 
 import onnx
 import PyOpenColorIO as OCIO
 
 from ocio_codegen import __version__, census, transpiler
 from ocio_codegen.addressing import (
+    CDL,
     DEFAULT_CONFIG,
     AddressError,
+    Chain,
+    Conversion,
+    DisplayView,
+    Exposure,
+    Grade,
     Resolved,
+    Step,
     enumerate_requests,
     load_config,
     reference_space,
+    resolve_chain,
     resolve_colorspaces,
     resolve_display_view,
 )
@@ -78,7 +88,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="emit one transform as a CUDA kernel, an ONNX graph, or both",
         description=(
             "Emit one transform as a fused CUDA kernel (--cuda), an ONNX graph "
-            "(--onnx), or both. Name either a color space pair or a display view."
+            "(--onnx), or both. Name a color space pair, a display view, or a "
+            "chain file."
         ),
     )
     _add_config(emit)
@@ -155,15 +166,22 @@ def _size(text: str) -> tuple[int, int]:
 
 
 def _add_form(parser: argparse.ArgumentParser, *, required: bool) -> None:
-    # A mutually exclusive group takes one argument at a time, so the two
-    # forms are told apart by their target: --to or --display. The source is
-    # shared — required by the first form, optional in the second.
+    # A mutually exclusive group takes one argument at a time, so the forms
+    # are told apart by their target: --to, --display, or a chain file. The
+    # source is shared by the two short forms — required by the first,
+    # optional in the second.
     form = parser.add_mutually_exclusive_group(required=required)
     form.add_argument(
         "--to", dest="dst", metavar="SPACE", help="target color space, with --from"
     )
     form.add_argument(
         "--display", metavar="DISPLAY", help="target display, with --view"
+    )
+    form.add_argument(
+        "--chain",
+        metavar="PATH",
+        help="a JSON file listing the chain's steps in order: conversions, "
+        "views, and live CDL and exposure steps (§spec:chain)",
     )
     parser.add_argument(
         "--from",
@@ -192,6 +210,11 @@ def _refuse(exc: Exception, code: int) -> int:
 
 def _resolve(parser: argparse.ArgumentParser, args: argparse.Namespace) -> Resolved:
     """Bind the named form to a processor, or say which half is missing."""
+    if args.chain is not None:
+        if args.src is not None or args.view is not None:
+            parser.error("--chain names every step; drop --from and --view")
+        steps = read_chain(args.chain)
+        return resolve_chain(load_config(args.config), steps, uri=args.config)
     config = load_config(args.config)
     if args.dst is not None:
         if args.src is None:
@@ -202,6 +225,101 @@ def _resolve(parser: argparse.ArgumentParser, args: argparse.Namespace) -> Resol
     return resolve_display_view(
         config, args.display, args.view, src=args.src, uri=args.config
     )
+
+
+def read_chain(path: str) -> Chain:
+    """Returns the chain a chain file lists, or raises ``AddressError`` naming
+    the file and what is wrong with it."""
+    with open(path) as file:
+        text = file.read()
+    try:
+        raw = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise AddressError(f"{path} is not a JSON chain file: {exc}") from exc
+    return Chain(parse_steps(raw, path))
+
+
+#: The keys each step of a chain file takes, by the key that names its kind,
+#: and the keys it needs. A key outside these is refused, so a misspelt
+#: setting fails rather than reading as its default.
+_STEP_KEYS = {
+    "to": ({"from", "to"}, {"from", "to"}),
+    "display": ({"from", "display", "view"}, {"from", "display", "view"}),
+    "cdl": ({"cdl", "slope", "offset", "power", "saturation"}, {"cdl"}),
+    "exposure": ({"exposure"}, {"exposure"}),
+}
+
+
+def parse_steps(raw: Any, path: str) -> tuple[Step, ...]:
+    """Returns the steps a chain file's decoded JSON lists, or raises
+    ``AddressError`` naming the step that is malformed."""
+    if not isinstance(raw, list):
+        raise AddressError(f"{path} holds a list of steps; found {type(raw).__name__}")
+    return tuple(
+        _parse_step(item, f"{path}: step {n}") for n, item in enumerate(raw, 1)
+    )
+
+
+def _parse_step(item: Any, where: str) -> Step:
+    """Returns one chain-file step as its typed step."""
+    if not isinstance(item, dict):
+        raise AddressError(f"{where} is an object; found {type(item).__name__}")
+    kinds = [kind for kind in _STEP_KEYS if kind in item]
+    if len(kinds) != 1:
+        raise AddressError(
+            f"{where} names one of 'to', 'display', 'cdl' or 'exposure'; "
+            f"found {sorted(item)}"
+        )
+    (kind,) = kinds
+    allowed, needed = _STEP_KEYS[kind]
+    if unknown := sorted(set(item) - allowed):
+        raise AddressError(
+            f"{where} takes {sorted(allowed)}; {', '.join(map(repr, unknown))} "
+            "is not one of them"
+        )
+    if missing := sorted(needed - set(item)):
+        raise AddressError(f"{where} needs {', '.join(map(repr, missing))}")
+    try:
+        if kind == "to":
+            return Conversion(_text(item["from"]), _text(item["to"]))
+        if kind == "display":
+            return DisplayView(
+                _text(item["from"]), _text(item["display"]), _text(item["view"])
+            )
+        if kind == "exposure":
+            return Exposure(_number(item["exposure"]))
+        identity = Grade()
+        grade = Grade(
+            slope=_triple(item.get("slope", identity.slope), "slope"),
+            offset=_triple(item.get("offset", identity.offset), "offset"),
+            power=_triple(item.get("power", identity.power), "power"),
+            saturation=_number(item.get("saturation", identity.saturation)),
+        )
+        return CDL(grade, _text(item["cdl"]))
+    except (TypeError, ValueError) as exc:
+        raise AddressError(f"{where}: {exc}") from exc
+
+
+def _text(value: Any) -> str:
+    """Returns ``value`` when it is a name, or raises ``TypeError``."""
+    if not isinstance(value, str):
+        raise TypeError(f"expected a name, found {value!r}")
+    return value
+
+
+def _number(value: Any) -> float:
+    """Returns ``value`` as a float when it is a JSON number."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"expected a number, found {value!r}")
+    return float(value)
+
+
+def _triple(value: Any, name: str) -> tuple[float, float, float]:
+    """Returns a per-channel setting as three floats."""
+    if not isinstance(value, (list, tuple)) or len(value) != 3:
+        raise TypeError(f"{name} takes three numbers, one per channel; found {value!r}")
+    red, green, blue = (_number(v) for v in value)
+    return red, green, blue
 
 
 def _compile(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
@@ -378,7 +496,7 @@ def _bench(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
     try:
         from ocio_codegen import bench, cuda, gpu_runtime
 
-        if args.dst is not None or args.display is not None:
+        if args.dst is not None or args.display is not None or args.chain:
             requests = [_resolve(parser, args)]
         else:
             requests = _every_transform(args.config)
