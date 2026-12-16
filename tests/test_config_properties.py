@@ -229,3 +229,12 @@ def test_a_property_left_unset_launches_at_its_default(built):
     kernel = transpiler.transpile(built(dynamic_primary()))
     unset = [None] * len(kernel.arguments)
     assert kernel.values(unset) == [a.default for a in kernel.arguments]
+
+
+def test_a_read_back_missing_from_the_reference_is_refused_by_name(built):
+    """The reference's shader is extracted apart from the kernel's segments,
+    so a uniform it lacks is named rather than raised as a bare key."""
+    kernel = transpiler.transpile(built(dynamic_primary()))
+    plain = OCIO.Config.CreateRaw().getProcessor(OCIO.MatrixTransform())
+    with pytest.raises(transpiler.UnsupportedShaderError, match="grading_primary"):
+        transpiler.launch_settings(kernel, [None] * len(kernel.arguments), plain)

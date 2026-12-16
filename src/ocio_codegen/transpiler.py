@@ -772,6 +772,16 @@ def launch_settings(
             if claimed is not None and uniform.type in _UNIFORM_TYPES:
                 held[claimed[1]] = _UNIFORM_TYPES[uniform.type].read(uniform)
 
+    if missing := [
+        a.name
+        for a in kernel.arguments
+        if read_back(a) and _suffix(a.name, a.step) not in held
+    ]:
+        raise UnsupportedShaderError(
+            "the reference's shader carries no uniform for "
+            f"{', '.join(missing)}, so its setting cannot be read back"
+        )
+
     def launched(argument: Argument, setting: Any) -> Any:
         if read_back(argument):
             return held[_suffix(argument.name, argument.step)]
