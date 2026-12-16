@@ -82,8 +82,6 @@ reads off their source. No baseline of known violations exists.
   startup.
 - The grade style is a string defined in two modules, so the two
   definitions can drift.
-- `census` prints from the library, so its report is unavailable without
-  standard output.
 - When a log decode overflows float32, OCIO answers 0 because its 4x4
   matrices multiply the infinite channel by zero in the alpha row, and the
   NaN alpha reaches the color through the next matrix (OpenColorIO issue

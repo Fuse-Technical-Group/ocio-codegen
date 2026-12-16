@@ -6,10 +6,6 @@ reports the compiler's own supported set rather than a second copy of it,
 because a second copy drifts the moment an emitter is added.
 """
 
-import pathlib
-import subprocess
-import sys
-
 import pytest
 
 from ocio_codegen import census
@@ -48,9 +44,6 @@ REFUSED_TRANSFORMS = 0
 #: compiler needs a table for: 40 carry a ``Lut1D``, and the other eight are
 #: closed-form ops OCIO's shader sampled anyway.
 NEEDS_LUT = 48
-
-#: The script SPEC.md §spec:op-coverage names by path.
-SHIM = pathlib.Path(__file__).parents[1] / "tools" / "census.py"
 
 
 @pytest.fixture(scope="module")
@@ -110,15 +103,10 @@ def test_refusals_group_by_op(taken):
     ]
 
 
-def test_the_report_prints_the_partition(capsys):
-    assert census.report(DEFAULT_CONFIG) == 0
-    printed = capsys.readouterr().out
-    assert f"transforms measured: {TOTAL_TRANSFORMS}" in printed
-    assert f"refused: {REFUSED_TRANSFORMS}/{TOTAL_TRANSFORMS}" in printed
-
-
-def test_the_script_spec_names_by_path_still_runs():
-    result = subprocess.run(
-        [sys.executable, str(SHIM)], capture_output=True, text=True, check=True
-    )
-    assert f"refused: {REFUSED_TRANSFORMS}/{TOTAL_TRANSFORMS}" in result.stdout
+def test_the_report_is_returned_rather_than_printed(taken, capsys):
+    """The library renders the report and the CLI prints it, so a caller
+    without standard output still reads it (§spec:architecture)."""
+    rendered = census.render(taken)
+    assert capsys.readouterr().out == ""
+    assert f"transforms measured: {TOTAL_TRANSFORMS}" in rendered
+    assert f"refused: {REFUSED_TRANSFORMS}/{TOTAL_TRANSFORMS}" in rendered

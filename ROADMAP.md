@@ -28,20 +28,14 @@ lists its brightness, contrast, gamma and saturation as arguments. A
 The compiler emits the kernel alone, and the ONNX graph, its executors and
 its workarounds are removed (§spec:execution-model).
 
-### Prepare verify and census §road:prepare-verify-census
-
-Make `census` return its report rather than print it, in `cli.py` and
-`census.py`; closes that gap in §spec:architecture (§spec:architecture).
-
 ### Verify and census the kernel alone §road:kernel-verification
 
 `verify` sweeps the kernel against the oracle, `census` reports the ops
 OCIO runs and the transpiler's verdict per transform, and the tests that
 hold a graph on the CPU or on a GPU provider move to the kernel, including
 `tests/test_log_views.py`, in `cli.py`, `census.py`, `oracle.py` and
-`tests/` (§spec:verification, §spec:op-coverage). Depends on
-§road:prepare-verify-census. Blocked — consumers still take the graph's
-metadata and its fallback for a config's dynamic properties. Unblocked when
+`tests/` (§spec:verification, §spec:op-coverage). Blocked — consumers
+still take the graph's metadata and its fallback for a config's dynamic properties. Unblocked when
 a release carrying the chain and a config's dynamic properties as kernel
 arguments has replaced the graph for them.
 

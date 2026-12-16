@@ -520,7 +520,8 @@ def _verify(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
 
 
 def _census(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
-    return census.report(args.config)
+    print(census.render(census.take(load_config(args.config), args.config)), end="")
+    return OK
 
 
 def _bench(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:

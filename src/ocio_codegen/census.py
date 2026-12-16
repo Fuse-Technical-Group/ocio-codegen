@@ -23,7 +23,7 @@ Run it against a new OCIO release to see what changed: a new op type shows up
 as a refusal rather than as silence. This is the measurement the specification
 quotes, not a separate estimate of it.
 
-Reachable as ``ocio_codegen census`` or as ``python tools/census.py``.
+Reachable as ``ocio-codegen census``, which prints what `render` returns.
 
 Note: this reports *coverage*, not correctness. Verifying an emitted graph
 against OCIO's CPU processor is ``ocio_codegen verify`` (§spec:verification).
@@ -33,14 +33,12 @@ from __future__ import annotations
 
 import collections
 import dataclasses
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable
 
 import PyOpenColorIO as OCIO
 
 from ocio_codegen.addressing import (
-    DEFAULT_CONFIG,
     enumerate_transforms,
-    load_config,
     reference_space,
 )
 from ocio_codegen.compiler import op_names, unsupported_ops
@@ -122,43 +120,35 @@ def group_by_op(
     return counts.most_common()
 
 
-def report(uri: str = DEFAULT_CONFIG) -> int:
-    """Print the census for one config."""
-    measured = take(load_config(uri), uri)
-
-    print(f"config:    {measured.uri}")
-    print(f"reference: {measured.reference}")
-    print(f"transforms measured: {measured.total}\n")
-
-    print(f"op census ({len(measured.ops)} distinct types)")
+def render(measured: Census) -> str:
+    """Returns the census as the report the CLI prints."""
+    lines = [
+        f"config:    {measured.uri}",
+        f"reference: {measured.reference}",
+        f"transforms measured: {measured.total}",
+        "",
+        f"op census ({len(measured.ops)} distinct types)",
+    ]
     for op, count in measured.ops.most_common():
         mark = " " if op in measured.supported else "*"
-        print(f"  {mark} {count:5d}  {op}")
-    print("  (* = no emitter registered; refused by name)\n")
+        lines.append(f"  {mark} {count:5d}  {op}")
+    lines += ["  (* = no emitter registered; refused by name)", ""]
 
     lut3d = sum(1 for _, _, n3d in measured.needs_lut if n3d)
-    print(
+    lines += [
         f"needs a sampled LUT: {len(measured.needs_lut)}/{measured.total}  "
-        f"(3D LUT: {lut3d})"
-    )
-
-    print(f"\nemits: {', '.join(sorted(measured.supported))}")
-    print(
+        f"(3D LUT: {lut3d})",
+        "",
+        f"emits: {', '.join(sorted(measured.supported))}",
         f"refused: {len(measured.refusals)}/{measured.total}, by op "
-        "(a transform may carry more than one)"
-    )
-    for op, count in group_by_op(measured.refusals):
-        print(f"  {count:5d}  {op}")
+        "(a transform may carry more than one)",
+    ]
+    lines += [f"  {count:5d}  {op}" for op, count in group_by_op(measured.refusals)]
 
-    print()
-    for label, ops in measured.refusals[:LISTED]:
-        print(f"  {label}: {', '.join(ops)}")
+    lines.append("")
+    lines += [
+        f"  {label}: {', '.join(ops)}" for label, ops in measured.refusals[:LISTED]
+    ]
     if len(measured.refusals) > LISTED:
-        print(f"  ... and {len(measured.refusals) - LISTED} more")
-
-    return 0
-
-
-def main(argv: Sequence[str] | None = None) -> int:
-    """``python tools/census.py [config-uri]``."""
-    return report(argv[0] if argv else DEFAULT_CONFIG)
+        lines.append(f"  ... and {len(measured.refusals) - LISTED} more")
+    return "\n".join(lines) + "\n"
