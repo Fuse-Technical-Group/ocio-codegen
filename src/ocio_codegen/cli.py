@@ -122,7 +122,10 @@ def build_parser() -> argparse.ArgumentParser:
     report = subcommands.add_parser(
         "census",
         help="report a config's op coverage",
-        description="Report which ops a config uses and which the compiler refuses.",
+        description=(
+            "Report which ops OCIO runs for each transform in a config, and "
+            "which transforms the kernel refuses, naming what blocks each."
+        ),
     )
     _add_config(report)
     report.set_defaults(run=_census)
@@ -503,7 +506,7 @@ def _verify(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
 
     if refusals:
         print("\nrefused, by op (a transform may carry more than one):")
-        for op, count in census.group_by_op(refusals):
+        for op, count in census.group_by_blocker(refusals):
             print(f"  {count:5d}  {op}")
 
     print(

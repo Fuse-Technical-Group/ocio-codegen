@@ -395,17 +395,28 @@ def test_a_grading_curve_is_refused_by_name_and_writes_nothing(
     assert not pathlib.Path(graph).exists()
 
 
-def test_the_census_counts_a_deferred_grading_family_as_refused(
+def test_the_census_names_the_grading_curves_a_config_runs(
     config_with_grading_curves, capsys
 ):
-    """The other reading of the same deferral: a consumer asks what a config
-    needs and the report names the ops rather than reporting silence
+    """The other reading of the same config: a consumer asks what it needs,
+    and the report names both curve families among the ops OCIO runs
     (§spec:op-coverage)."""
     assert main(["census", "--config", config_with_grading_curves]) == OK
     printed = capsys.readouterr().out
-    assert "refused: 2/2" in printed
+    assert "transforms measured: 2" in printed
     for op in GRADING_CURVES:
         assert op in printed
+
+
+def test_the_census_names_what_blocks_a_dynamic_curve(dynamic_config, capsys):
+    """A dynamic curve reaches the shader as arrays, which the transpiler
+    refuses, and the census names the uniform under each transform it
+    blocks."""
+    assert main(["census", "--config", dynamic_config]) == OK
+    printed = capsys.readouterr().out
+    assert "refused: 2/7" in printed
+    assert "curved -> ref: " in printed
+    assert "uniform 'ocio_grading_rgbcurve_knots' (an array" in printed
 
 
 #: A config whose transform is non-finite over the whole lattice. A NaN

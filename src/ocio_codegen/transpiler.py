@@ -66,7 +66,15 @@ class UnsupportedOpError(NotImplementedError):
     One type for every refusal, whichever part of the compiler raised it, so
     a caller catching "this compiler will not emit it" — the CLI's exit code,
     a consumer's fallback — needs no handling per cause (§spec:op-coverage).
+
+    ``blockers`` names each thing that blocks the transform, so a report
+    counts them without parsing the message. A refusal with one cause names
+    its message.
     """
+
+    def __init__(self, message: str, blockers: Sequence[str] = ()) -> None:
+        super().__init__(message)
+        self.blockers = tuple(blockers) or (message,)
 
 
 class UnsupportedShaderError(UnsupportedOpError):
@@ -1038,7 +1046,8 @@ def _refuse_unsupported(descs) -> None:
     if blocked:
         raise UnsupportedShaderError(
             f"{', '.join(blocked)} {'is' if len(blocked) == 1 else 'are'} not "
-            "transpiled by this compiler"
+            "transpiled by this compiler",
+            blocked,
         )
 
 
