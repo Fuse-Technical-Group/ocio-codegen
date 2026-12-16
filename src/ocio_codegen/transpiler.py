@@ -9,9 +9,10 @@ with NVRTC and launches on the stream its tensors already live on.
 
 The rewrite is textual and covers the dialect OCIO emits for closed-form
 transforms and for tables published as 1D or 2D textures, sampled with GL's
-arithmetic. A property the config declares dynamic arrives as a uniform, which
-the segment's function takes as a parameter and the entry points as a launch
-argument (§spec:dynamic-properties). What falls outside — a uniform holding an
+arithmetic. A dynamic property, which the config declares or a grading op
+step carries, arrives as a uniform, which the segment's function takes as a
+parameter and the entry points as a launch argument
+(§spec:dynamic-properties). What falls outside — a uniform holding an
 array, a static grading curve, and 3D textures — is refused by name before
 anything is emitted (§spec:op-coverage).
 
@@ -908,16 +909,18 @@ def _segment_names(index: int, count: int) -> tuple[str, str]:
 def transpile(resolved: Resolved) -> Kernel:
     """Returns the kernel record for a resolved chain, or refuses.
 
-    The chain is cut at each live step (§spec:chain): each run of definitions
-    is OCIO's shader for it, extracted at the same optimization level the
-    oracle runs (`addressing.OPTIMIZATION_FLAGS`), and each live step is
-    arithmetic of the transpiler's taking a launch argument
-    (§spec:graded-render, §spec:exposed-render). The device function calls
-    them in the chain's order.
+    The chain is cut at each grading step (§spec:chain): each run of
+    definitions, and each grading op, is OCIO's shader for it, extracted at
+    the same optimization level the oracle runs
+    (`addressing.OPTIMIZATION_FLAGS`), and each live step is arithmetic of
+    the transpiler's taking a launch argument (§spec:graded-render,
+    §spec:exposed-render). The device function calls them in the chain's
+    order.
 
-    A property the config declares dynamic is a uniform in its segment's
-    shader, which the segment's function takes as a parameter and the kernel
-    as an argument at the config's value (§spec:dynamic-properties).
+    A dynamic property, which the config declares or a grading op carries,
+    is a uniform in its segment's shader, which the segment's function takes
+    as a parameter and the kernel as an argument at the value the config or
+    the step authors (§spec:dynamic-properties).
 
     Raises `UnsupportedShaderError` naming every uniform and texture the
     transpiler has no path for, across every segment, before anything is
