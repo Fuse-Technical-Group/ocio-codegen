@@ -93,6 +93,15 @@ _UNSUFFIXED_FLOAT = re.compile(
     r"(?<![\w.])((?:\d+\.\d*|\.\d+)(?:[eE][+-]?\d+)?|\d+[eE][+-]?\d+)(?![\w.])"
 )
 
+#: OCIO's shader spells a non-finite coefficient as GLSL reads it, ``nan``
+#: and ``inf``, and CUDA C++ has no literal for either. Each becomes the
+#: float its bits spell; a leading ``-`` stays the negation it already is.
+_NON_FINITE = re.compile(r"(?<![\w.])(nan|inf)(?![\w.])")
+_NON_FINITE_BITS = {
+    "nan": "__int_as_float(0x7fc00000)",
+    "inf": "__int_as_float(0x7f800000)",
+}
+
 _UNIFORM_SAMPLER = re.compile(r"^uniform sampler\dD \w+Sampler;\n", re.M)
 
 #: ``const float name[N] = float[N](...);`` — GLSL's array constructor,
@@ -1142,7 +1151,8 @@ def _transpile(glsl: str) -> str:
 
     The prelude carries the types, so most of the shader is already valid;
     what remains is sampler plumbing, GLSL's array constructor, ``__device__``
-    marks, the two compound swizzles the dialect uses, and literal suffixes.
+    marks, the two compound swizzles the dialect uses, non-finite literals,
+    and literal suffixes.
     Order matters twice: swizzle writes before swizzle reads, so the
     assignment's own target is not first rewritten into an rvalue, and
     literals last, so no earlier pattern has to anticipate the suffix.
@@ -1169,4 +1179,5 @@ def _transpile(glsl: str) -> str:
     out = re.sub(r"\.rgb\.([rgb])\b", r".\1", out)
     out = re.sub(r"\.rgb\b", ".rgb()", out)
     out = re.sub(r"\.rg\b", ".rg()", out)
+    out = _NON_FINITE.sub(lambda m: _NON_FINITE_BITS[m.group(1)], out)
     return _UNSUFFIXED_FLOAT.sub(r"\1f", out)

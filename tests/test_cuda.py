@@ -270,6 +270,14 @@ def curved_lut1d(length=8):
     return transform
 
 
+def non_finite_matrix():
+    """A matrix carrying NaN, +inf and -inf, which OCIO's shader spells
+    ``nan``, ``inf`` and ``-inf``. Its red row stays finite, so the oracle
+    has finite samples to hold the kernel to."""
+    nan, inf = float("nan"), float("inf")
+    return OCIO.MatrixTransform([1, 0, 0, 0, 0, inf, 0, 0, -inf, 0, nan, 0, 0, 0, 0, 1])
+
+
 def curved_lut3d(size=3):
     transform = OCIO.Lut3DTransform(gridSize=size)
     for r in range(size):
@@ -342,6 +350,12 @@ class TestCompile:
         assert failures == []
         assert census == KERNEL_CENSUS
 
+    def test_a_non_finite_coefficient_compiles(self, built):
+        """NaN and infinity have no CUDA literal, so the kernel writes each
+        as the float its bits spell. OCIO's tables hold none: it publishes a
+        LUT's non-finite entries as finite ones."""
+        compiles(transpiler.transpile(built(non_finite_matrix())).code)
+
 
 #: The ELF magic a cubin opens with: native code for one architecture, which
 #: the driver loads without the JIT that PTX needs.
@@ -408,6 +422,13 @@ class TestKernel:
         src, dst = (space, reference) if direction == "decode" else (reference, space)
         result = verify_kernel(resolve_colorspaces(config, src, dst, uri=config_uri))
         assert result.ok, str(result)
+
+    def test_a_non_finite_coefficient_agrees(self, built):
+        """Each non-finite coefficient reaches the device as the value OCIO
+        computes with, so every sample lands on the reference's class."""
+        result = verify_kernel(built(non_finite_matrix()))
+        assert result.ok, str(result)
+        assert result.matched
 
     def test_f16_entry_point_tracks_f32(self, aces2_sdr, kernel):
         """The half kernel is the same arithmetic behind quantized edges, so

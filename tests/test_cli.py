@@ -383,6 +383,61 @@ def test_the_census_names_what_blocks_a_dynamic_curve(dynamic_config, capsys):
     assert "uniform 'ocio_grading_rgbcurve_knots' (an array" in printed
 
 
+#: A config whose transform is non-finite over the whole lattice. A NaN
+#: coefficient in a declared matrix is one step from an arbitrary config, and
+#: the kernel reproduces it faithfully, so every sample is matched by class
+#: and none is held against the tolerance.
+CONFIG_WITH_A_NON_FINITE_TRANSFORM = """ocio_profile_version: 2
+roles:
+  default: ref
+  reference: ref
+colorspaces:
+  - !<ColorSpace>
+    name: ref
+  - !<ColorSpace>
+    name: nonfinite
+    from_scene_reference: !<MatrixTransform>
+      matrix: [.nan, 0, 0, 0, 0, .nan, 0, 0, 0, 0, .nan, 0, 0, 0, 0, 1]
+"""
+
+
+@pytest.fixture
+def config_with_a_non_finite_transform(tmp_path):
+    path = tmp_path / "nonfinite.ocio"
+    path.write_text(CONFIG_WITH_A_NON_FINITE_TRANSFORM)
+    return str(path)
+
+
+@pytest.mark.usefixtures("cuda_runtime")
+def test_compile_verify_refuses_to_certify_a_kernel_on_no_evidence(
+    config_with_a_non_finite_transform, tmp_path, capsys
+):
+    """A verified kernel needs at least one finite sample compared, so a
+    reference that is non-finite across the whole lattice certifies nothing,
+    and the kernel does not land (§spec:evidence-floor)."""
+    kernel = tmp_path / "kernel.cu"
+    code = main(
+        [
+            "compile",
+            "--from",
+            "nonfinite",
+            "--to",
+            "ref",
+            "--cuda",
+            str(kernel),
+            "--config",
+            config_with_a_non_finite_transform,
+            "--verify",
+        ]
+    )
+    assert code == FAILED
+
+    printed = capsys.readouterr().out
+    assert printed.startswith("kernel FAILED:")
+    assert "no finite sample" in printed
+    assert not kernel.exists()
+
+
 #: A config that parses but names a LUT that is not there. OCIO resolves a
 #: `FileTransform` lazily, at getProcessor rather than at load, so this is the
 #: refusal that escapes if only load_config is guarded.
