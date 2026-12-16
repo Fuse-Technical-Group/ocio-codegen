@@ -198,3 +198,11 @@ def test_a_parameter_refusal_is_the_same_exception_type(bare):
     assert unsupported_ops(resolved.processor) == []
     with pytest.raises(UnsupportedOpError, match="zero offset"):
         compile_processor(resolved)
+
+
+def test_the_graphs_refusal_carries_each_op_as_a_blocker(crowded):
+    """The graph's refusal names its blockers as the transpiler's does, so a
+    report counts either without parsing the message."""
+    with pytest.raises(UnsupportedOpError) as caught:
+        compile_processor(crowded)
+    assert caught.value.blockers == tuple(CROWDED_OPS)

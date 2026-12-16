@@ -59,7 +59,8 @@ def compile_processor(resolved: Resolved) -> onnx.ModelProto:
         verb = "is" if len(refused) == 1 else "are"
         raise UnsupportedOpError(
             f"{', '.join(refused)} {verb} not emitted by this compiler, so "
-            f"{resolved.endpoints!r} is refused rather than approximated"
+            f"{resolved.endpoints!r} is refused rather than approximated",
+            refused,
         )
 
     builder = GraphBuilder()
