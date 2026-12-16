@@ -363,11 +363,13 @@ def test_the_census_names_the_grading_curves_a_config_runs(
     config_with_grading_curves, capsys
 ):
     """The other reading of the same config: a consumer asks what it needs,
-    and the report names both curve families among the ops OCIO runs
+    and the report names both curve families among the ops OCIO runs and
+    refuses each transform carrying them, as the compile does
     (§spec:op-coverage)."""
     assert main(["census", "--config", config_with_grading_curves]) == OK
     printed = capsys.readouterr().out
     assert "transforms measured: 2" in printed
+    assert "refused: 2/2" in printed
     for op in GRADING_CURVES:
         assert op in printed
 

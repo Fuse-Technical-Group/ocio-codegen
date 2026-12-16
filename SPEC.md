@@ -162,6 +162,8 @@ transpiler refuses by name:
 - a uniform holding an array, which is how OCIO passes the two curve
   families, `GradingRGBCurve` and `GradingHueCurve`
   (§spec:dynamic-properties);
+- a static `GradingRGBCurve` or `GradingHueCurve`, whose shader declares
+  int arrays the rewrite does not carry;
 - a dynamic property of one kind in two segments of a chain, which OCIO's
   processor for the whole chain drives as one (§spec:dynamic-properties);
 - a three-dimensional texture;

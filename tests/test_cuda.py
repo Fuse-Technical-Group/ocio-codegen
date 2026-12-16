@@ -250,6 +250,26 @@ class TestRefusal:
         ):
             transpiler.transpile(built(transform))
 
+    @pytest.mark.parametrize("curve", ["GradingRGBCurve", "GradingHueCurve"])
+    def test_static_curve_refused_by_name(self, built, curve):
+        """A static curve's shader declares int arrays and qualified
+        parameters the rewrite does not carry, so NVRTC would reject its
+        kernel. The transpiler refuses it by name instead, so a census
+        calling it transpiled agrees with the compile."""
+        transform = getattr(OCIO, f"{curve}Transform")(OCIO.GRADING_LOG)
+        values = transform.getValue()
+        if curve == "GradingRGBCurve":
+            values.red = OCIO.GradingBSplineCurve([0, 0, 0.5, 0.6, 1, 1])
+        else:
+            values.hue_hue = OCIO.GradingBSplineCurve(
+                [0, 0.1, 0.5, 0.5, 1, 1], OCIO.HUE_HUE
+            )
+        transform.setValue(values)
+        with pytest.raises(transpiler.UnsupportedShaderError) as caught:
+            transpiler.transpile(built(transform))
+        (blocker,) = caught.value.blockers
+        assert blocker.startswith(f"{curve} (static")
+
     def test_three_dimensional_texture_refused(self, built):
         """A 3D LUT has no sampler here, and the graph emits none either; the
         refusal names the texture. The lattice is non-identity because an

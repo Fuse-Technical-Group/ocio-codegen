@@ -106,8 +106,8 @@ any block size. A thread past `n` returns at once.
 
 If the compiler cannot carry a transform, it refuses it by name and exits
 non-zero. The kernel refuses a shader it cannot transpile, such as one that
-carries a 3D LUT or a dynamic curve, and names each blocking uniform or
-table. The graph refuses an op it does not emit, and names the op, the
+carries a 3D LUT or a grading curve, and names each blocking curve,
+uniform or table. The graph refuses an op it does not emit, and names the op, the
 transform, and its endpoints:
 
 ```text
@@ -318,9 +318,10 @@ pipeline means to drive has to be authored away from its identity.
 
 The graph emits none of the four `GRADING_*` families. The kernel takes a
 config's dynamic `GradingPrimary` and `GradingTone` as arguments. It
-refuses the two curve families, `GradingRGBCurve` and `GradingHueCurve`,
-because OCIO passes their control points as arrays, and the refusal names
-the array.
+refuses the two curve families, `GradingRGBCurve` and `GradingHueCurve`.
+OCIO passes a dynamic curve's control points as arrays, and the refusal
+names the array. A static curve's shader declares int arrays that the
+transpiler doesn't rewrite, and the refusal names the curve.
 
 ## How it works
 
@@ -334,8 +335,8 @@ self-contained, so NVRTC compiles it with `--use_fast_math` and no include
 paths.
 
 Kernel coverage is therefore OCIO's shader coverage, less what the
-transpiler refuses by name. It refuses a curve that OCIO's shader takes as
-an array uniform, and a 3D table. The pinned config holds neither, so each
+transpiler refuses by name. It refuses the two grading curve families, static
+or dynamic, and a 3D table. The pinned config holds neither, so each
 of its 159 transforms produces a kernel that compiles and verifies.
 
 ### Graph

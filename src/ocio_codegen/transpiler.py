@@ -12,8 +12,8 @@ transforms and for tables published as 1D or 2D textures, sampled with GL's
 arithmetic. A property the config declares dynamic arrives as a uniform, which
 the segment's function takes as a parameter and the entry points as a launch
 argument (§spec:dynamic-properties). What falls outside — a uniform holding an
-array, and 3D textures — is refused by name before anything is emitted
-(§spec:op-coverage).
+array, a static grading curve, and 3D textures — is refused by name before
+anything is emitted (§spec:op-coverage).
 
 Transpiling works on the text and tables OCIO hands over, as plain values. It
 needs neither NVRTC nor a device, so compiling and launching live apart, in
@@ -41,6 +41,7 @@ from ocio_codegen.addressing import (
     Resolved,
     Step,
 )
+from ocio_codegen.ops import op_name
 
 __all__ = [
     "CHANNELS",
@@ -101,6 +102,11 @@ _NON_FINITE_BITS = {
     "nan": "__int_as_float(0x7fc00000)",
     "inf": "__int_as_float(0x7f800000)",
 }
+
+#: Ops whose static shader declares int arrays and ``in``-qualified
+#: parameters, which the rewrite does not carry, so each is refused by name.
+#: A dynamic one is refused by the array uniforms it passes instead.
+_STATIC_CURVES = frozenset({"GradingRGBCurve", "GradingHueCurve"})
 
 _UNIFORM_SAMPLER = re.compile(r"^uniform sampler\dD \w+Sampler;\n", re.M)
 
@@ -916,7 +922,7 @@ def transpile(resolved: Resolved) -> Kernel:
             desc
         )
         descs.append(desc)
-    _refuse_unsupported(descs)
+    _refuse_unsupported(processors, descs)
 
     steps = resolved.chain.steps
     # Each segment's properties belong to the first step of its run.
@@ -1005,14 +1011,21 @@ def _signature(desc) -> str:
     return f"vec4 {desc.getFunctionName()}(vec4 inPixel)"
 
 
-def _refuse_unsupported(descs) -> None:
+def _refuse_unsupported(processors, descs) -> None:
     """Name everything the transpiler has no path for, across every
-    segment's shader, then refuse once.
+    segment's ops and shader, then refuse once.
 
     Refusing before emission names them all, as the compiler does for ops
     (§spec:op-coverage).
     """
     blocked: list[str] = []
+    for processor in processors:
+        for transform in processor.createGroupTransform():
+            name = op_name(transform)
+            if name in _STATIC_CURVES and not transform.isDynamic():
+                static = f"{name} (static, whose shader declares int arrays)"
+                if static not in blocked:
+                    blocked.append(static)
     segments: dict[str, int] = {}
     for desc in descs:
         uniforms = list(desc.getUniforms())
