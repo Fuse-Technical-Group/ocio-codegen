@@ -18,7 +18,7 @@ import argparse
 import json
 import math
 import sys
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from typing import Any
 
 import onnx
@@ -364,7 +364,7 @@ def _compile(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
     if args.verify:
         # The oracle executes a graph, which needs a runtime; compiling does
         # not, so the import stays inside the branch that uses it.
-        from ocio_codegen.oracle import checks, verify, verify_kernel
+        from ocio_codegen.oracle import verify
 
         if model is not None:
             result = verify(resolved, model)
@@ -373,20 +373,18 @@ def _compile(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
                 return FAILED
 
         if kernel is not None:
-            # Held at the settings the chain and the config author and at
-            # settings off them, so "verified" covers each knob rather than
-            # its default (§spec:chain, §spec:dynamic-properties).
-            for settings in checks(resolved, kernel):
-                # No device is not a quiet pass: a caller asking for a verified
-                # kernel on a machine that cannot execute one gets an answer.
-                try:
-                    result = verify_kernel(resolved, kernel, settings=settings)
-                except (ImportError, RuntimeError) as exc:
-                    return _refuse(exc, FAILED)
-                verdict = "kernel verified" if result.ok else "kernel FAILED"
-                print(f"{verdict}{_at(kernel, settings)}: {result}")
-                if not result.ok:
-                    return FAILED
+            if (absent := _without_device()) is not None:
+                return absent
+            try:
+                for settings, result in _held(resolved, kernel):
+                    verdict = "kernel verified" if result.ok else "kernel FAILED"
+                    print(f"{verdict}{_at(kernel, settings)}: {result}")
+                    if not result.ok:
+                        return FAILED
+            except RuntimeError as exc:
+                # NVRTC rejecting the kernel, or OCIO failing on the
+                # reference, is this kernel's failure, named.
+                return _refuse(exc, FAILED)
 
     if model is not None:
         onnx.save(model, args.onnx)
@@ -398,6 +396,37 @@ def _compile(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
     if model is not None:
         _report_parameters(model)
     return OK
+
+
+def _without_device() -> int | None:
+    """Returns the failure to exit with where no kernel can execute here,
+    having said why, or ``None`` where device zero answers.
+
+    No device is not a quiet pass: a caller asking for a verified kernel on
+    a machine that cannot execute one gets an answer, before any kernel is
+    transpiled for it.
+    """
+    try:
+        from ocio_codegen import cuda
+
+        cuda.device_arch()
+    except (ImportError, RuntimeError) as exc:
+        return _refuse(exc, FAILED)
+    return None
+
+
+def _held(resolved: Resolved, kernel: transpiler.Kernel) -> Iterator[tuple]:
+    """Yields each setting `oracle.checks` lists for ``kernel``, with the
+    oracle's comparison there.
+
+    The settings are the ones the chain and the config author and settings
+    off them, so "verified" covers each knob rather than its default
+    (§spec:chain, §spec:dynamic-properties).
+    """
+    from ocio_codegen.oracle import checks, verify_kernel
+
+    for settings in checks(resolved, kernel):
+        yield settings, verify_kernel(resolved, kernel, settings=settings)
 
 
 def _at(kernel: transpiler.Kernel, settings) -> str:
@@ -458,7 +487,8 @@ def _verify(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
     that none did: a transform quietly dropped from the sweep is the one
     failure the sweep cannot report any other way (§spec:verification).
     """
-    from ocio_codegen.oracle import GPU_TOLERANCE, checks, verify_kernel
+    if (absent := _without_device()) is not None:
+        return absent
 
     config = load_config(args.config)
     reference = reference_space(config)
@@ -466,7 +496,8 @@ def _verify(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
     verified: list[str] = []
     refusals: list[tuple[str, tuple[str, ...]]] = []
     failures: list[str] = []
-    worst_abs = worst_rel = 0.0
+    # The widest margin over every check, and where it fell.
+    worst: tuple[float, str] | None = None
     total = 0
 
     for label, request in enumerate_requests(config, reference, uri=args.config):
@@ -474,20 +505,20 @@ def _verify(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
         failure = None
         try:
             kernel = transpiler.transpile(request)
-            for settings in checks(request, kernel):
-                result = verify_kernel(request, kernel, settings=settings)
-                worst_abs = max(worst_abs, result.max_abs)
-                worst_rel = max(worst_rel, result.max_rel)
+            for settings, result in _held(request, kernel):
+                where = f"{label}{_at(kernel, settings)}"
+                if worst is None or result.margin > worst[0]:
+                    worst = (result.margin, where)
                 if not result.ok:
-                    failure = f"{label}{_at(kernel, settings)}: {result}"
+                    failure = f"{where}: {result}"
                     break
         except UnsupportedOpError as refusal:
             refusals.append((label, refusal.blockers))
             continue
-        except (ImportError, RuntimeError) as exc:
-            # No device is not a quiet pass: a sweep that cannot execute a
-            # kernel reports why rather than a partition it never measured.
-            return _refuse(exc, FAILED)
+        except RuntimeError as exc:
+            # NVRTC rejecting one kernel, or OCIO failing on one transform,
+            # fails that transform alone; the sweep measures the rest.
+            failure = f"{label}: {exc}"
         if failure is None:
             verified.append(label)
         else:
@@ -515,15 +546,9 @@ def _verify(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
         for blocker, count in census.group_by_blocker(refusals):
             print(f"  {count:5d}  {blocker}")
 
-    print(
-        f"\nworst deviation over the {compiled} compiled kernels: "
-        f"abs {worst_abs:.3g}, rel {worst_rel:.3g}"
-    )
-    print(
-        f"  every sample held the looser of abs {GPU_TOLERANCE.absolute:g} and "
-        f"rel {GPU_TOLERANCE.relative:g},\n  which is why neither figure above "
-        "is a bound on its own (§spec:verification)"
-    )
+    if worst is not None:
+        margin, where = worst
+        print(f"\nworst: {margin:.2g}x tolerance at {where}")
 
     return FAILED if failures or skipped else OK
 

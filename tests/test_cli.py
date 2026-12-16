@@ -163,6 +163,24 @@ def test_compile_verifies_the_kernel_alone(tmp_path, capsys):
     assert kernel.exists()
 
 
+def test_compile_verify_without_a_device_fails_and_writes_nothing(
+    tmp_path, monkeypatch, capsys
+):
+    """``--verify`` on a machine that cannot execute the kernel fails with
+    the reason, by the same rule the sweep reads."""
+    from ocio_codegen import cuda
+
+    def no_device(*args, **kwargs):
+        raise RuntimeError("no CUDA device here")
+
+    monkeypatch.setattr(cuda, "device_arch", no_device)
+    kernel = tmp_path / "kernel.cu"
+    argv = ["compile", "--from", PAIR[0], "--to", PAIR[1]]
+    assert main([*argv, "--cuda", str(kernel), "--verify"]) == FAILED
+    assert "no CUDA device here" in capsys.readouterr().err
+    assert not kernel.exists()
+
+
 def test_an_untranspilable_shader_refuses_the_kernel_and_writes_nothing(
     dynamic_config, tmp_path, capsys
 ):
@@ -641,9 +659,10 @@ def test_verify_partitions_the_whole_config_with_nothing_skipped(capsys):
     assert VERIFIED == TOTAL
 
     assert "refused, by blocker" not in printed
-    assert "worst deviation" in printed
-    # The kernel is held to the GPU band (§spec:verification).
-    assert "abs 0.0002 and rel 0.001" in printed
+    # One number the test reads: the widest deviation over its bound, at the
+    # transform and settings where it fell.
+    assert re.search(r"^worst: [0-9.e+-]+x tolerance at \S", printed, re.MULTILINE)
+    assert "max abs" not in printed
 
 
 @pytest.mark.usefixtures("cuda_runtime")
@@ -671,16 +690,50 @@ def test_verify_without_a_device_fails_with_the_reason(
     dynamic_config, monkeypatch, capsys
 ):
     """No device is not a quiet pass: a sweep that cannot execute a kernel
-    fails naming why, without a traceback."""
-    from ocio_codegen import cuda
+    fails naming why, without a traceback, before it transpiles anything."""
+    from ocio_codegen import cuda, transpiler
 
     def no_device(*args, **kwargs):
         raise RuntimeError("no CUDA device here")
 
-    monkeypatch.setattr(cuda, "run_kernel", no_device)
+    def transpile(*args, **kwargs):
+        raise AssertionError("the sweep transpiled without a device")
+
+    monkeypatch.setattr(cuda, "device_arch", no_device)
+    monkeypatch.setattr(transpiler, "transpile", transpile)
     assert main(["verify", "--config", dynamic_config]) == FAILED
-    err = capsys.readouterr().err
+    out, err = capsys.readouterr()
     assert "no CUDA device here" in err
+    assert "Traceback" not in err
+    assert "total:" not in out
+
+
+@pytest.mark.usefixtures("cuda_runtime")
+def test_verify_counts_a_kernel_that_errors_as_failed_and_sweeps_on(
+    dynamic_config, monkeypatch, capsys
+):
+    """One kernel NVRTC rejects, or one OCIO error, is a failure of that
+    transform: the sweep names it with the message and measures the rest."""
+    from ocio_codegen import cuda
+
+    run_kernel = cuda.run_kernel
+
+    def rejecting(kernel, *args, **kwargs):
+        if kernel.source == "exposed":
+            raise RuntimeError("NVRTC refused the generated kernel")
+        return run_kernel(kernel, *args, **kwargs)
+
+    monkeypatch.setattr(cuda, "run_kernel", rejecting)
+    assert main(["verify", "--config", dynamic_config]) == FAILED
+    out, err = capsys.readouterr()
+    assert buckets(out) == {
+        "verified": 4,
+        "refused": 2,
+        "failed": 1,
+        "skipped": 0,
+        "total": 7,
+    }
+    assert "exposed -> ref: NVRTC refused the generated kernel" in err
     assert "Traceback" not in err
 
 
