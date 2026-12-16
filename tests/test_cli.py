@@ -770,6 +770,13 @@ def test_a_chain_file_places_a_grading_primary(tmp_path):
     assert "void apply_primary_f32(" in kernel.read_text()
 
 
+def test_a_chain_file_sets_a_linear_primary_s_exposure():
+    """``exposure`` names the Exposure step and a knob of a primary; beside
+    ``primary`` it is the knob."""
+    (step,) = _steps([{"primary": "linear", "exposure": [0.5, 0, 0, 0]}])
+    assert step.exposure == (0.5, 0.0, 0.0, 0.0)
+
+
 @pytest.mark.usefixtures("cuda_runtime")
 def test_compile_verifies_a_grading_step_at_each_setting(tmp_path, capsys):
     kernel = tmp_path / "chain.cu"

@@ -288,7 +288,14 @@ def _parse_step(item: Any, where: str) -> Step:
     """Returns one chain-file step as its typed step."""
     if not isinstance(item, dict):
         raise AddressError(f"{where} is an object; found {type(item).__name__}")
-    kinds = [kind for kind in _STEP_KEYS if kind in item]
+    # A kind's key can also be a knob of another kind the step names, as
+    # ``exposure`` is of ``primary``; beside that kind it is the knob.
+    named = [kind for kind in _STEP_KEYS if kind in item]
+    kinds = [
+        kind
+        for kind in named
+        if not any(kind in _STEP_KEYS[other][0] for other in named if other != kind)
+    ]
     if len(kinds) != 1:
         raise AddressError(
             f"{where} names one of {', '.join(map(repr, _STEP_KEYS))}; "
