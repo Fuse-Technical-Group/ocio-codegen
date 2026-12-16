@@ -235,11 +235,11 @@ def _resolve(parser: argparse.ArgumentParser, args: argparse.Namespace) -> Resol
 def read_chain(path: str) -> Chain:
     """Returns the chain a chain file lists, or raises ``AddressError`` naming
     the file and what is wrong with it."""
-    with open(path) as file:
-        text = file.read()
+    with open(path, "rb") as file:
+        data = file.read()
     try:
-        raw = json.loads(text)
-    except json.JSONDecodeError as exc:
+        raw = json.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise AddressError(f"{path} is not a JSON chain file: {exc}") from exc
     return Chain(parse_steps(raw, path))
 

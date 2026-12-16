@@ -809,6 +809,17 @@ def test_a_chain_file_takes_no_short_form_names(extra, tmp_path, capsys):
     assert "--chain" in capsys.readouterr().err
 
 
+def test_a_chain_file_that_is_not_text_is_refused_without_a_traceback(tmp_path, capsys):
+    path = tmp_path / "chain.json"
+    path.write_bytes(b"\xff\xfe")
+    kernel = tmp_path / "chain.cu"
+    assert main(["compile", "--chain", str(path), "--cuda", str(kernel)]) == (
+        CANNOT_RESOLVE
+    )
+    assert "chain.json" in capsys.readouterr().err
+    assert not kernel.exists()
+
+
 @pytest.mark.parametrize("token", ["NaN", "Infinity", "-Infinity"])
 def test_a_chain_file_setting_a_non_finite_value_is_refused_by_name(
     tmp_path, capsys, token
