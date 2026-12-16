@@ -7,7 +7,7 @@ else. The tests below hold a coloured pixel rather than a grey one for that
 reason.
 
 It is also the first op whose emitter is chosen by a style rather than by a
-class, which is what ``addressing.DISTINGUISHING`` exists for.
+class, which is what ``ops.DISTINGUISHING`` exists for.
 """
 
 import numpy as np
@@ -16,13 +16,13 @@ import pytest
 
 from ocio_codegen import emitters
 from ocio_codegen.addressing import enumerate_transforms
-from ocio_codegen.compiler import op_names, unsupported_ops
+from ocio_codegen.compiler import unsupported_ops
 from ocio_codegen.emitters import (
     REC2100_LUMA,
     REC2100_MIN_LUM,
-    op_label,
     supported_ops,
 )
+from ocio_codegen.ops import op_label, op_names
 from ocio_codegen.oracle import lattice, run_graph
 
 #: The two styles that share the ``FixedFunction`` class, as a refusal and the

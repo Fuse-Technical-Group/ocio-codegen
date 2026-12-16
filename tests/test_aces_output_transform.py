@@ -18,7 +18,8 @@ import pytest
 from ocio_codegen import aces2, emitters
 from ocio_codegen.addressing import enumerate_transforms
 from ocio_codegen.compiler import unsupported_ops
-from ocio_codegen.emitters import op_label, supported_ops
+from ocio_codegen.emitters import supported_ops
+from ocio_codegen.ops import op_label
 from ocio_codegen.oracle import lattice, run_graph
 
 #: How the registry, the census, and a refusal all spell this op.

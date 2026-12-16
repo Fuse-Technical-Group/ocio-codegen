@@ -31,7 +31,8 @@ from collections.abc import Iterable
 import PyOpenColorIO as OCIO
 
 from ocio_codegen import transpiler
-from ocio_codegen.addressing import enumerate_requests, op_label, reference_space
+from ocio_codegen.addressing import enumerate_requests, reference_space
+from ocio_codegen.ops import op_names
 
 #: How many refusals the report lists before summarising the rest.
 LISTED = 10
@@ -78,7 +79,7 @@ def take(config, uri: str) -> Census:
     for label, resolved in enumerate_requests(config, reference, uri=uri):
         total += 1
         processor = resolved.processor
-        ops.update(op_label(t) for t in processor.createGroupTransform())
+        ops.update(op_names(processor))
 
         try:
             transpiler.transpile(resolved)

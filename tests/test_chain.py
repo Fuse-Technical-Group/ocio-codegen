@@ -24,7 +24,8 @@ from ocio_codegen.addressing import (
     Grade,
     resolve_chain,
 )
-from ocio_codegen.compiler import compile_processor, op_names
+from ocio_codegen.compiler import compile_processor
+from ocio_codegen.ops import op_names
 from ocio_codegen.oracle import checked_settings, verify_kernel
 
 CAMERA = "Log3G10 REDWideGamutRGB"

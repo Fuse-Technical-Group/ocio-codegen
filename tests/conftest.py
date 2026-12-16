@@ -20,7 +20,7 @@ from ocio_codegen.addressing import (
     load_config,
 )
 from ocio_codegen.compiler import compile_processor
-from ocio_codegen.emitters import op_label
+from ocio_codegen.ops import op_label
 from ocio_codegen.oracle import (
     compare,
     cpu_reference,

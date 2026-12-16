@@ -18,7 +18,7 @@ from ocio_codegen.addressing import (
     resolve_colorspaces,
     resolve_display_view,
 )
-from ocio_codegen.compiler import op_names
+from ocio_codegen.ops import op_names
 
 PINNED_NAME = "studio-config-v4.0.0_aces-v2.0_ocio-v2.5"
 DISPLAY = "sRGB - Display"

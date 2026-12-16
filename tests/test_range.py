@@ -13,7 +13,7 @@ import PyOpenColorIO as OCIO
 import pytest
 
 from ocio_codegen import emitters
-from ocio_codegen.compiler import op_names
+from ocio_codegen.ops import op_names
 from ocio_codegen.oracle import cpu_reference, lattice, run_graph
 
 #: Bound sets measured across the pinned config: an identity clamp, the two

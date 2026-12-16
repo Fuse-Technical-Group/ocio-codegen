@@ -22,7 +22,7 @@ from ocio_codegen.addressing import (
     Grade,
     resolve_chain,
 )
-from ocio_codegen.compiler import op_names
+from ocio_codegen.ops import op_names
 from ocio_codegen.oracle import cpu_reference, lattice, verify_kernel
 
 #: A camera's log encoding into the ACES 2.0 SDR render: the transform a graded

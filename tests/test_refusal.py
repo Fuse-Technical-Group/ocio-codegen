@@ -19,8 +19,9 @@ from ocio_codegen.addressing import (
     resolve_colorspaces,
     resolve_display_view,
 )
-from ocio_codegen.compiler import compile_processor, op_names, unsupported_ops
-from ocio_codegen.emitters import REGISTRY, UnsupportedOpError, op_label, supported_ops
+from ocio_codegen.compiler import compile_processor, unsupported_ops
+from ocio_codegen.emitters import REGISTRY, UnsupportedOpError, supported_ops
+from ocio_codegen.ops import op_label, op_names
 
 #: The pair the compiler emits.
 PAIR = ("Log3G10 REDWideGamutRGB", "ACES2065-1")

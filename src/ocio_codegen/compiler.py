@@ -14,21 +14,12 @@ import onnx
 from ocio_codegen import emitters
 from ocio_codegen.addressing import Resolved
 from ocio_codegen.builder import INPUT, GraphBuilder
+from ocio_codegen.ops import op_label
 from ocio_codegen.transpiler import UnsupportedOpError
 
 #: Re-exported: an emitter refuses a parameter it has no path for, and the
 #: refusal a caller catches is the same one whichever raised it.
-__all__ = ["UnsupportedOpError", "compile_processor", "op_names", "unsupported_ops"]
-
-
-def op_names(processor) -> list[str]:
-    """The ops a processor is built from, in order, as ``op_label`` names them.
-
-    That naming rather than the bare class name, so the census can mark every
-    name it counts emitted or refused against the set the compiler selects an
-    emitter from (§spec:op-coverage).
-    """
-    return [emitters.op_label(t) for t in processor.createGroupTransform()]
+__all__ = ["UnsupportedOpError", "compile_processor", "unsupported_ops"]
 
 
 def unsupported_ops(processor) -> list[str]:
@@ -45,7 +36,7 @@ def unsupported_ops(processor) -> list[str]:
     refused: list[str] = []
     for transform in processor.createGroupTransform():
         if emitters.emitter_for(transform) is None:
-            name = emitters.op_label(transform)
+            name = op_label(transform)
             if name not in refused:
                 refused.append(name)
     return refused
@@ -76,8 +67,6 @@ def compile_processor(resolved: Resolved) -> onnx.ModelProto:
     for transform in resolved.processor.createGroupTransform():
         # Every op has an emitter: the refusal above is what established it,
         # through this same key.
-        tensor = emitters.REGISTRY[emitters.op_label(transform)].emit(
-            builder, transform, tensor
-        )
+        tensor = emitters.REGISTRY[op_label(transform)].emit(builder, transform, tensor)
 
     return builder.build(tensor, resolved.endpoints, resolved.metadata)

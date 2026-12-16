@@ -23,13 +23,9 @@ from typing import Any
 import numpy as np
 
 from ocio_codegen import aces2
-from ocio_codegen.addressing import (
-    OCIO_ERRORS,
-    op_label,
-    op_name,
-)
-from ocio_codegen.addressing import enum_member as _enum_member
+from ocio_codegen.addressing import OCIO_ERRORS
 from ocio_codegen.builder import CHANNEL_AXIS, CHANNELS, GraphBuilder
+from ocio_codegen.ops import enum_member, op_label, op_name
 from ocio_codegen.transpiler import UnsupportedOpError
 
 #: A ``Range`` bound OCIO leaves unset arrives as NaN, and ``Clip`` needs a
@@ -277,7 +273,7 @@ def _negative_style(transform: Any, supported: tuple[str, ...]) -> str:
     """
     return _checked_style(
         transform,
-        _enum_member(transform.getNegativeStyle(), "NEGATIVE_"),
+        enum_member(transform.getNegativeStyle(), "NEGATIVE_"),
         supported,
         "negative style",
     )
@@ -292,7 +288,7 @@ def _style(transform: Any, supported: tuple[str, ...], prefix: str) -> str:
     (§spec:op-coverage).
     """
     return _checked_style(
-        transform, _enum_member(transform.getStyle(), prefix), supported, "style"
+        transform, enum_member(transform.getStyle(), prefix), supported, "style"
     )
 
 
@@ -860,13 +856,13 @@ def _refuse_unemitted_lut1d(transform: Any) -> None:
     ``_negative_style``, an unrecognised one is refused rather than
     approximated by the reading this emitter does implement.
     """
-    interpolation = _enum_member(transform.getInterpolation(), "INTERP_")
+    interpolation = enum_member(transform.getInterpolation(), "INTERP_")
     if interpolation not in LUT1D_INTERPOLATIONS:
         raise UnsupportedOpError(
             f"Lut1D interpolation {interpolation} is not emitted by this "
             f"compiler; it emits {', '.join(LUT1D_INTERPOLATIONS)}"
         )
-    hue_adjust = _enum_member(transform.getHueAdjust(), "HUE_")
+    hue_adjust = enum_member(transform.getHueAdjust(), "HUE_")
     if hue_adjust != HUE_NONE:
         raise UnsupportedOpError(
             f"Lut1D hue adjust {hue_adjust} is not emitted by this compiler; "
@@ -2275,7 +2271,7 @@ def exposure_contrast_breakpoints(transform: Any) -> list[float]:
     breakpoint does not move with the exposure knob: the gain multiplies the
     value the floor is applied to, so the input it engages at stays zero.
     """
-    style = _enum_member(transform.getStyle(), EXPOSURE_CONTRAST_PREFIX)
+    style = enum_member(transform.getStyle(), EXPOSURE_CONTRAST_PREFIX)
     return [] if style == EC_LOGARITHMIC else [0.0]
 
 
@@ -2399,7 +2395,7 @@ def cdl_breakpoints(transform: Any) -> list[float]:
     A collapsed channel — a slope of zero — puts a bound at infinity, and the
     lattice takes finite values, so nothing is offered for it.
     """
-    clamps = _enum_member(transform.getStyle(), CDL_PREFIX) == CDL_ASC
+    clamps = enum_member(transform.getStyle(), CDL_PREFIX) == CDL_ASC
     if _is_inverse(transform):
         return list(CDL_CLAMP) if clamps else [CDL_SIGN_BRANCH]
 

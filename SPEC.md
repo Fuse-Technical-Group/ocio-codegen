@@ -50,7 +50,7 @@ world.
 | Isolated side effects | transpiling works on the shader text and tables OCIO hands over, as plain values, in a module apart from compiling and launching | `test_package.py` |
 | Explicit domain | frozen dataclasses: `Resolved`, `Grade`, `Tolerance`, `Comparison`, `Census`, the chain and its steps (§spec:chain), and the kernel record (§spec:cuda-kernel) | review |
 | One source of truth | the transpiler's refusal alone decides what compiles (§spec:op-coverage) | review |
-| Grouped by reason to change | a module per concern: addressing, transpiler, CUDA, oracle, census, bench; the transpiler and `cuda` import neither the oracle nor the graph's modules | `test_package.py` |
+| Grouped by reason to change | a module per concern: addressing, op naming (`ops`), transpiler, CUDA, oracle, census, bench; the transpiler and `cuda` import neither the oracle nor the graph's modules | `test_package.py` |
 | Explicit wiring | the CLI and the public API resolve a request and pass it down | review |
 
 **Entry points**: the `ocio-codegen` command (`compile`, `verify`, `census`,

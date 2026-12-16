@@ -26,7 +26,8 @@ from ocio_codegen.builder import (
     PRECISION,
     GraphBuilder,
 )
-from ocio_codegen.compiler import UnsupportedOpError, compile_processor, op_names
+from ocio_codegen.compiler import UnsupportedOpError, compile_processor
+from ocio_codegen.ops import op_names
 from ocio_codegen.oracle import compare, cpu_reference, lattice, run_graph, verify
 
 PAIR = ("ACEScg", "ACES2065-1")
