@@ -40,7 +40,7 @@ ACES_REFERENCE_LUMINANCE = 100.0
 
 #: The early return of OCIO's gamut-compressor shader: a lightness above the
 #: limit passes uncompressed, and OCIO inlines the limit as a literal.
-_LIMIT_TEST = re.compile(r"\|\| J > ([-+0-9.eE]+)\)")
+_LIMIT_TEST = re.compile(r"\|\| J > ([-+0-9.eE]+)[fF]?\)")
 
 #: The styles named below, as their enums spell them without the prefix.
 EC_LOGARITHMIC = "LOGARITHMIC"

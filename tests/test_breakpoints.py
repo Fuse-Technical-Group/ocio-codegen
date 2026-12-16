@@ -353,3 +353,9 @@ def test_a_shader_with_no_lightness_limit_is_an_error():
     states it fails loudly rather than placing no breakpoint."""
     with pytest.raises(RuntimeError, match="limit"):
         breakpoints._inlined_limit("vec3 ocio_gamut_compress0(vec3 JMh) {}")
+
+
+def test_the_compressor_limit_reads_a_suffixed_literal():
+    """A shading language that spells its float literals with a suffix still
+    states the same limit."""
+    assert breakpoints._inlined_limit("if (J <= 0.0 || J > 283.249878f)") == 283.249878
