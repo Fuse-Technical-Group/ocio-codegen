@@ -32,7 +32,7 @@ import PyOpenColorIO as OCIO
 
 from ocio_codegen._version import __version__
 from ocio_codegen.addressing import (
-    CONFIG_PROPERTIES,
+    DYNAMIC_PROPERTIES,
     GRADE_STYLES,
     IDENTITY_GRADE,
     LIVE_STEPS,
@@ -450,12 +450,12 @@ class Argument:
     (§spec:dynamic-properties).
 
     ``step`` names what it drives: the kind of a live step, or the
-    `addressing.CONFIG_PROPERTIES` kind of a property the config declares
-    dynamic, such as ``EXPOSURE``. ``position`` is the index in `Kernel.steps`
-    of that step, or of the first step of the segment whose shader takes the
-    property. ``type`` is its C++ type in the source, and ``default`` the
-    setting the step authors or the config's value, laid out as the argument
-    is, a flag as 0 or 1. ``style`` is a step's style, which decides its
+    `addressing.DYNAMIC_PROPERTIES` kind of a dynamic property OCIO's shader
+    passes as uniforms, such as ``EXPOSURE``. ``position`` is the index in
+    `Kernel.steps` of that step, or of the first step of the segment whose
+    shader takes the property. ``type`` is its C++ type in the source, and
+    ``default`` the setting the step authors or the config's value, laid out
+    as the argument is, a flag as 0 or 1. ``style`` is a step's style, which decides its
     arithmetic: a CDL's in `GRADE_STYLES` clamps or does not. A property has
     none, so its style is empty.
     """
@@ -468,10 +468,10 @@ class Argument:
     position: int
 
     @property
-    def from_config(self) -> bool:
-        """Returns whether the argument is a property the config declares
-        dynamic, rather than a live step's."""
-        return self.step in CONFIG_PROPERTIES
+    def from_uniform(self) -> bool:
+        """Returns whether the argument is a uniform of OCIO's shader for a
+        dynamic property, rather than a live step's."""
+        return self.step in DYNAMIC_PROPERTIES
 
     @property
     def dtype(self) -> type:
@@ -581,8 +581,8 @@ def _entry_name(precision: str, arguments: tuple[Argument, ...]) -> str:
 def _tag(argument: Argument) -> str:
     """Returns the tag ``argument``'s live step kind, or its property's, adds
     to an entry point's name."""
-    if argument.from_config:
-        return CONFIG_PROPERTIES[argument.step].tag
+    if argument.from_uniform:
+        return DYNAMIC_PROPERTIES[argument.step].tag
     return _STEPS[argument.step].tag
 
 
@@ -674,7 +674,7 @@ def argument_values(argument: Argument, value: Any) -> tuple[float, ...]:
     exposure, a `Grade` for a CDL, and for a property a number, three numbers
     or a flag as its type is. Raises ``ValueError`` when a property's setting
     holds a different count."""
-    if not argument.from_config:
+    if not argument.from_uniform:
         return _STEPS[argument.step].values(value)
     values = tuple(float(v) for v in np.ravel(np.asarray(value, dtype=np.float64)))
     width = _ARGUMENT_TYPES[argument.type].width
@@ -733,8 +733,8 @@ _UNIFORM_VALUE = re.compile(rf"^uniform (?:{'|'.join(_ARGUMENT_TYPES)}) \w+;\n",
 def _property_of(name: str) -> tuple[str, str] | None:
     """Returns the kind of property a uniform named ``name`` belongs to and
     the name without its resource prefix, or ``None`` for a uniform no kind
-    in `addressing.CONFIG_PROPERTIES` claims."""
-    for kind in CONFIG_PROPERTIES:
+    in `addressing.DYNAMIC_PROPERTIES` claims."""
+    for kind in DYNAMIC_PROPERTIES:
         suffix = _suffix(name, kind)
         if suffix is not None:
             return kind, suffix
@@ -746,7 +746,7 @@ def _suffix(name: str, kind: str) -> str | None:
     belongs to the property ``kind``, or ``None`` where it does not. The
     suffix is what names one uniform alike in shaders extracted with
     different prefixes."""
-    start = name.find(f"_{CONFIG_PROPERTIES[kind].uniform}")
+    start = name.find(f"_{DYNAMIC_PROPERTIES[kind].uniform}")
     return None if start < 0 else name[start + 1 :]
 
 
@@ -775,7 +775,7 @@ def split_settings(
     steps = []
     properties = {}
     for argument, setting in zip(kernel.arguments, settings, strict=True):
-        if not argument.from_config:
+        if not argument.from_uniform:
             steps.append(setting)
         elif setting is not None:
             properties[argument.step] = setting
@@ -792,7 +792,7 @@ def launch_settings(
     as ``processor`` does where a property is set off the config's value."""
 
     def read_back(argument: Argument) -> bool:
-        return argument.from_config and CONFIG_PROPERTIES[argument.step].read_back
+        return argument.from_uniform and DYNAMIC_PROPERTIES[argument.step].read_back
 
     held = {}
     # Extracting a shader costs a GPU processor, which only a grading
@@ -823,7 +823,7 @@ def launch_settings(
             return held[_suffix(argument.name, argument.step)]
         if setting is not None:
             return setting
-        if argument.from_config:
+        if argument.from_uniform:
             return argument.default
         return kernel.steps[argument.position].setting
 

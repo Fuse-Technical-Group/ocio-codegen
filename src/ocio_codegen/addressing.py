@@ -90,9 +90,9 @@ EXPOSURE_STYLES = {"linear": OCIO.EXPOSURE_CONTRAST_LINEAR}
 
 
 @dataclasses.dataclass(frozen=True)
-class ConfigProperty:
-    """A property a config may declare dynamic, which the kernel takes as
-    arguments (§spec:dynamic-properties).
+class DynamicProperty:
+    """A dynamic property OCIO passes its shader as uniforms, which the
+    kernel takes as arguments (§spec:dynamic-properties).
 
     ``transform`` carries it, ``dynamic`` names the method asking whether it
     is dynamic there, and ``setter`` the one setting it. ``tag`` is what it
@@ -142,8 +142,8 @@ def _tone(style, *, midtones: float, contrast: float):
 #: the kernel refuses (§spec:op-coverage). Each is checked two stops either
 #: way, contrast and gamma either side of one, and a grade moving every knob
 #: a style reads.
-CONFIG_PROPERTIES = {
-    "EXPOSURE": ConfigProperty(
+DYNAMIC_PROPERTIES = {
+    "EXPOSURE": DynamicProperty(
         OCIO.ExposureContrastTransform,
         "isExposureDynamic",
         "setExposure",
@@ -152,7 +152,7 @@ CONFIG_PROPERTIES = {
         checks=(2.0, -2.0),
         read_back=False,
     ),
-    "CONTRAST": ConfigProperty(
+    "CONTRAST": DynamicProperty(
         OCIO.ExposureContrastTransform,
         "isContrastDynamic",
         "setContrast",
@@ -161,7 +161,7 @@ CONFIG_PROPERTIES = {
         checks=(1.25, 0.8),
         read_back=False,
     ),
-    "GAMMA": ConfigProperty(
+    "GAMMA": DynamicProperty(
         OCIO.ExposureContrastTransform,
         "isGammaDynamic",
         "setGamma",
@@ -170,7 +170,7 @@ CONFIG_PROPERTIES = {
         checks=(1.2, 0.85),
         read_back=False,
     ),
-    "GRADING_PRIMARY": ConfigProperty(
+    "GRADING_PRIMARY": DynamicProperty(
         OCIO.GradingPrimaryTransform,
         "isDynamic",
         "setValue",
@@ -182,7 +182,7 @@ CONFIG_PROPERTIES = {
         ),
         read_back=True,
     ),
-    "GRADING_TONE": ConfigProperty(
+    "GRADING_TONE": DynamicProperty(
         OCIO.GradingToneTransform,
         "isDynamic",
         "setValue",
@@ -207,7 +207,7 @@ def dynamic_transform(processor: OCIO.Processor, kind: str) -> OCIO.Transform | 
 def carrier(transforms: Iterable[OCIO.Transform], kind: str) -> OCIO.Transform | None:
     """Returns the first of ``transforms`` carrying ``kind`` dynamic, such as
     the ops of one ``createGroupTransform`` asked for several kinds."""
-    recipe = CONFIG_PROPERTIES[kind]
+    recipe = DYNAMIC_PROPERTIES[kind]
     for transform in transforms:
         if (
             isinstance(transform, recipe.transform)
@@ -508,7 +508,7 @@ class Resolved:
         setting it authors when ``settings`` is ``None`` (§spec:chain).
 
         ``properties`` sets each dynamic property it names, by
-        `CONFIG_PROPERTIES` kind, on the op carrying it; a kind no op carries
+        `DYNAMIC_PROPERTIES` kind, on the op carrying it; a kind no op carries
         dynamic changes nothing, and one left out stays at the config's value.
 
         The whole chain rather than its segments, so OCIO optimizes across
@@ -525,7 +525,7 @@ class Resolved:
         for kind, value in properties.items():
             transform = carrier(group, kind)
             if transform is not None:
-                getattr(transform, CONFIG_PROPERTIES[kind].setter)(value)
+                getattr(transform, DYNAMIC_PROPERTIES[kind].setter)(value)
         return _processor(
             self._uncached, [group], uri=self.config_uri, flags=self.optimization
         )

@@ -409,10 +409,12 @@ def _at(kernel: transpiler.Kernel, settings) -> str:
     held = [
         f"{a.name}={_numbers(transpiler.argument_values(a, setting))}"
         for a, setting in pairs
-        if not a.from_config
+        if not a.from_uniform
     ]
     properties = {
-        a.step: setting for a, setting in pairs if a.from_config and setting is not None
+        a.step: setting
+        for a, setting in pairs
+        if a.from_uniform and setting is not None
     }
     # A grading property's setting is an OCIO object, which names itself.
     held += [
