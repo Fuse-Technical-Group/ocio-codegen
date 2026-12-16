@@ -470,7 +470,7 @@ kernel's cost; and float literals carry suffixes because one unsuffixed
 literal drops an expression chain to double-precision arithmetic.
 
 ## Artifact cost §spec:artifact-cost
-*Status: in progress*
+*Status: complete*
 
 `ocio-codegen bench` measures what the kernel costs per frame on the
 consumer's device, for every transform in a config or for one request named

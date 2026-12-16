@@ -28,11 +28,6 @@ lists its brightness, contrast, gamma and saturation as arguments. A
 The compiler emits the kernel alone, and the ONNX graph, its executors and
 its workarounds are removed (§spec:execution-model).
 
-### Bench the kernel alone §road:kernel-bench
-
-`bench` times the kernel per transform and reports the CUDA driver, NVRTC
-and OCIO versions, in `bench.py` and `cli.py` (§spec:artifact-cost).
-
 ### Remove the graph §road:remove-graph
 
 Delete `emitters.py`, `aces2.py`, `builder.py`, `compiler.py` and
@@ -41,7 +36,7 @@ Delete `emitters.py`, `aces2.py`, `builder.py`, `compiler.py` and
 in `.github/workflows/gpu.yml`, and the README's graph sections and cost
 rows (§spec:execution-model). The oracle's op breakpoints and the public
 `verify`, which holds a graph, move to the kernel side first
-(§spec:architecture). Depends on §road:kernel-bench.
+(§spec:architecture).
 
 **Verify:** `ocio-codegen compile --onnx` is an unknown option.
 `ocio-codegen verify` on a GPU reports 159 verified, 0 refused, 0 failed
