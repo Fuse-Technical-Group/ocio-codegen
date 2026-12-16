@@ -141,11 +141,27 @@ class Conversion:
     """A chain step converting from one color space to another, as the config
     defines the two."""
 
+    #: A conversion ends in a color space, which has no view.
+    view: ClassVar[str | None] = None
+
     src: str
     dst: str
 
     def __str__(self) -> str:
         return f"{self.src} -> {self.dst}"
+
+    @property
+    def end(self) -> str:
+        """Returns the space the step ends in."""
+        return self.dst
+
+    def written(self, config: OCIO.Config) -> str:
+        """Returns the color space the step writes in ``config``."""
+        return self.dst
+
+    def require_end(self, config: OCIO.Config, *, uri: str, where: str) -> None:
+        """Raises ``AddressError`` when ``config`` lacks the step's target."""
+        _require_colorspace(config, self.dst, uri=uri, role=f"{where}target")
 
     def transform(self) -> OCIO.ColorSpaceTransform:
         """Returns the step as an OCIO transform, for a config to bind."""
@@ -166,6 +182,21 @@ class DisplayView:
 
     def __str__(self) -> str:
         return f"{self.src} -> {self.display} / {self.view}"
+
+    @property
+    def end(self) -> str:
+        """Returns the display the step ends on."""
+        return self.display
+
+    def written(self, config: OCIO.Config) -> str:
+        """Returns the color space the step's view renders into in ``config``."""
+        return _view_colorspace(config, self.display, self.view)
+
+    def require_end(self, config: OCIO.Config, *, uri: str, where: str) -> None:
+        """Raises ``AddressError`` when ``config`` lacks the display or its
+        view. Takes ``where`` as a conversion does, and ignores it because
+        the display's message names no step role."""
+        _require_display_view(config, self.display, self.view, uri=uri)
 
     def transform(self) -> OCIO.DisplayViewTransform:
         """Returns the step as an OCIO transform, for a config to bind."""
@@ -290,15 +321,13 @@ class Chain:
     @property
     def target(self) -> str:
         """Returns the space or display the chain ends in."""
-        last = self.definitions[-1]
-        return last.display if isinstance(last, DisplayView) else last.dst
+        return self.definitions[-1].end
 
     @property
     def view(self) -> str | None:
         """Returns the view the chain ends with, ``None`` when it ends in a
         color space."""
-        last = self.definitions[-1]
-        return last.view if isinstance(last, DisplayView) else None
+        return self.definitions[-1].view
 
 
 @dataclasses.dataclass(frozen=True)
@@ -337,12 +366,7 @@ class Resolved:
     def target_encoding(self) -> str:
         """Returns the target's OCIO ``encoding``, ``""`` when the config
         declares none."""
-        last = self.chain.definitions[-1]
-        if isinstance(last, DisplayView):
-            return _encoding(
-                self.config, _view_colorspace(self.config, last.display, last.view)
-            )
-        return _encoding(self.config, last.dst)
+        return _encoding(self.config, self.chain.definitions[-1].written(self.config))
 
     @property
     def endpoints(self) -> str:
@@ -469,12 +493,8 @@ def resolve_chain(config: OCIO.Config, chain: Chain, *, uri: str) -> Resolved:
                 f"step {number} ({step}) starts in {step.src!r}, but the chain is "
                 f"in {written!r} there; start it in {written!r}"
             )
-        if isinstance(step, Conversion):
-            _require_colorspace(config, step.dst, uri=uri, role=f"{where}target")
-            written = step.dst
-        else:
-            _require_display_view(config, step.display, step.view, uri=uri)
-            written = _view_colorspace(config, step.display, step.view)
+        step.require_end(config, uri=uri, where=where)
+        written = step.written(config)
         here = config.getCanonicalName(written) or written
     resolved = Resolved(chain=chain, config=config, config_uri=uri)
     # Built here, so a config naming a LUT it cannot read refuses at resolve
