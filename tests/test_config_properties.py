@@ -220,3 +220,12 @@ class TestKernel:
         for settings in checks(resolved, kernel):
             result = verify_kernel(resolved, kernel, settings=settings)
             assert result.ok, f"{settings}: {result}"
+
+
+def test_a_property_left_unset_launches_at_its_default(built):
+    """``checks`` leaves a property at the config's value as ``None``, and a
+    launch handed that must not lay ``None`` out as a number: a float would
+    run as NaN and a flag as set."""
+    kernel = transpiler.transpile(built(dynamic_primary()))
+    unset = [None] * len(kernel.arguments)
+    assert kernel.values(unset) == [a.default for a in kernel.arguments]
