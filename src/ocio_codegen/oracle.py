@@ -245,8 +245,16 @@ def lattice(processor: OCIO.Processor | None = None) -> np.ndarray:
     return np.ascontiguousarray(rolled.reshape(1, CHANNELS, 1, -1))
 
 
-def cpu_reference(processor: OCIO.Processor, samples: np.ndarray) -> np.ndarray:
+def cpu_reference(
+    processor: OCIO.Processor,
+    samples: np.ndarray,
+    *,
+    cpu: OCIO.CPUProcessor | None = None,
+) -> np.ndarray:
     """Run ``samples`` through OCIO's CPU processor.
+
+    ``cpu`` is `cpu_processor`'s answer for ``processor``, for a caller
+    running the same processor many times; it is built here when not given.
 
     ``applyRGB`` wants a contiguous ``(N, 3)`` float32 array and mutates it in
     place, so the channels-first lattice is transposed in and back out.
@@ -261,15 +269,23 @@ def cpu_reference(processor: OCIO.Processor, samples: np.ndarray) -> np.ndarray:
     pixels = np.array(
         planes.transpose(0, 2, 1).reshape(-1, CHANNELS), dtype=np.float32, order="C"
     )
-    processor.getOptimizedCPUProcessor(OPTIMIZATION_FLAGS).applyRGB(pixels)
+    (cpu if cpu is not None else cpu_processor(processor)).applyRGB(pixels)
     return np.reshape(
         pixels.reshape(planes.shape[0], planes.shape[2], CHANNELS).transpose(0, 2, 1),
         shape,
     )
 
 
+def cpu_processor(processor: OCIO.Processor) -> OCIO.CPUProcessor:
+    """Returns OCIO's CPU renderer for ``processor``, at `OPTIMIZATION_FLAGS`."""
+    return processor.getOptimizedCPUProcessor(OPTIMIZATION_FLAGS)
+
+
 def reference_band(
-    processor: OCIO.Processor, samples: np.ndarray
+    processor: OCIO.Processor,
+    samples: np.ndarray,
+    *,
+    cpu: OCIO.CPUProcessor | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """The lowest and highest finite answers OCIO gives within one float32 ulp
     of each sample (§spec:verification).
@@ -278,10 +294,12 @@ def reference_band(
     spans seven evaluations: the sample itself and its six neighbours. A
     neighbour whose answer is not finite is left out, and the sample's own
     answer is always in, so the band holds the reference wherever the
-    reference is finite.
+    reference is finite. ``cpu`` is as `cpu_reference` takes it.
     """
     samples = np.asarray(samples, dtype=np.float32)
-    want = cpu_reference(processor, samples)
+    # Built once for all seven evaluations rather than once per evaluation.
+    cpu = cpu if cpu is not None else cpu_processor(processor)
+    want = cpu_reference(processor, samples, cpu=cpu)
     low = np.where(np.isfinite(want), want, np.inf)
     high = np.where(np.isfinite(want), want, -np.inf)
     planes = np.reshape(samples, (np.shape(samples)[0], CHANNELS, -1))
@@ -289,7 +307,9 @@ def reference_band(
         for direction in (-np.inf, np.inf):
             nudged = planes.copy()
             nudged[:, channel] = np.nextafter(nudged[:, channel], np.float32(direction))
-            answer = cpu_reference(processor, nudged.reshape(np.shape(samples)))
+            answer = cpu_reference(
+                processor, nudged.reshape(np.shape(samples)), cpu=cpu
+            )
             finite = np.isfinite(answer)
             low = np.where(finite, np.minimum(low, answer), low)
             high = np.where(finite, np.maximum(high, answer), high)
@@ -442,11 +462,12 @@ def verify(resolved: Resolved, model: onnx.ModelProto | None = None) -> Comparis
     """
     reference = resolved.processor
     samples = lattice(reference)
+    cpu = cpu_processor(reference)
     return compare(
-        cpu_reference(reference, samples),
+        cpu_reference(reference, samples, cpu=cpu),
         run_graph(compile_processor(resolved) if model is None else model, samples),
         samples,
-        band=reference_band(reference, samples),
+        band=reference_band(reference, samples, cpu=cpu),
     )
 
 
@@ -502,9 +523,12 @@ def verify_kernel(
     (§spec:chain); ``None`` holds both at the settings the steps author.
     """
     reference = resolved.processor if settings is None else resolved.reference(settings)
+    # Per setting, not per chain: a CDL's breakpoints move with its grade
+    # (`emitters.cdl_breakpoints`), so the lattice does too.
     samples = lattice(reference)
+    cpu = cpu_processor(reference)
     return compare(
-        cpu_reference(reference, samples),
+        cpu_reference(reference, samples, cpu=cpu),
         cuda.run_kernel(
             transpiler.transpile(resolved) if kernel is None else kernel,
             samples,
@@ -512,5 +536,5 @@ def verify_kernel(
         ),
         samples,
         tolerance=GPU_TOLERANCE,
-        band=reference_band(reference, samples),
+        band=reference_band(reference, samples, cpu=cpu),
     )
