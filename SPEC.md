@@ -50,7 +50,7 @@ world.
 | Isolated side effects | transpiling works on the shader text and tables OCIO hands over, as plain values, in a module apart from compiling and launching | `test_package.py` |
 | Explicit domain | frozen dataclasses: `Resolved`, `Grade`, `Tolerance`, `Comparison`, `Census`, the chain and its steps (§spec:chain), and the kernel record (§spec:cuda-kernel) | review |
 | One source of truth | the transpiler's refusal alone decides what compiles (§spec:op-coverage) | review |
-| Grouped by reason to change | a module per concern: addressing, op naming (`ops`), transpiler, CUDA, oracle, census, bench; the transpiler and `cuda` import neither the oracle nor the graph's modules | `test_package.py` |
+| Grouped by reason to change | a module per concern: addressing, op naming (`ops`), transpiler, CUDA, oracle, op breakpoints (`breakpoints`), census, bench; the transpiler and `cuda` import none of the modules that verify or measure a kernel | `test_package.py` |
 | Explicit wiring | the CLI and the public API resolve a request and pass it down | review |
 
 **Entry points**: the `ocio-codegen` command (`compile`, `verify`, `census`,
@@ -70,19 +70,10 @@ reads off their source. No baseline of known violations exists.
 
 **Recorded gaps**:
 
-- The ONNX graph, its emitters, its ONNX Runtime executors and their
-  workarounds remain in the code until §spec:execution-model lands. Gaps
-  that live only in that code — the emitter registry filled by decorators
-  at import, `emitters` at 2,500 lines, and the TensorRT providers running
-  a live parameter at its stored default (issue #46) — retire with it.
-- The oracle's lattice reads each op's breakpoints off the graph's
-  emitters, so verifying a kernel still imports the graph's modules, and
-  removing them means moving the breakpoints first.
 - OCIO is called from several modules, so no test runs the transpiler or
-  the ACES 2.0 table reader without OCIO.
+  the breakpoint readings without OCIO.
 - `__version__` is set in the package root before its imports because
-  `addressing` and `transpiler` read it, so reordering those imports breaks
-  startup.
+  `transpiler` reads it, so reordering those imports breaks startup.
 - The grade style is a string defined in two modules, so the two
   definitions can drift.
 - When a log decode overflows float32, OCIO answers 0 because its 4x4
@@ -98,7 +89,7 @@ reads off their source. No baseline of known violations exists.
   reach the compiler from their operator, so no outside party reaches it.
 
 ## Execution model §spec:execution-model
-*Status: not started*
+*Status: complete*
 
 Three execution environments meet an OCIO transform, and the compiler
 serves one of them.
@@ -116,10 +107,10 @@ serves one of them.
 The compiler emits one artifact, the kernel, from one resolved request
 (§spec:cuda-kernel).
 
-*Why not an inference graph*: the compiler emitted an ONNX graph beside
-the kernel, for portability and to merge color into a model's graph. On
-every executor measured the graph cost more, and the merge bought nothing
-the boundary does not:
+*Why not an inference graph*: an ONNX graph beside the kernel would carry
+color to other executors and into a model's graph. It was built and
+measured, and on every executor it cost more, while the merge bought
+nothing the boundary does not:
 
 - ONNX Runtime's CUDA provider pays a frame pass per node: a median of
   3 ms and up to 63 ms at 4K. It has no `Atan` kernel, so it cannot place
@@ -131,7 +122,7 @@ the boundary does not:
 - ONNX Runtime's CoreML executor, the graph's path onto an Apple GPU,
   places none of the 159 graphs with CPU fallback off.
 
-The graph also cost the larger half of the code: an emitter per op family,
+The graph also took the larger half of the code: an emitter per op family,
 a second implementation of the ACES 2.0 render, and a test matrix per
 executor. Color at the boundary costs one kernel launch.
 
