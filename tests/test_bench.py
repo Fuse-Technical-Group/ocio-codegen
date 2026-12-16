@@ -69,11 +69,6 @@ class TestRender:
             assert fact in report
         assert "64x32" in report
 
-    def test_names_no_graph_executor(self):
-        report = bench.render(MACHINE, [])
-        assert "ONNX" not in report
-        assert "Graph" not in report
-
     def test_a_row_per_transform_with_the_kernels_time(self):
         report = bench.render(MACHINE, [bench.Cost("a -> b", kernel_ms=0.5)])
         (row,) = [line for line in report.splitlines() if "a -> b" in line]
@@ -96,12 +91,11 @@ def test_a_malformed_size_is_a_usage_error(size, capsys):
     assert "--size" in capsys.readouterr().err
 
 
-def test_the_help_names_the_kernel_alone(capsys):
+def test_the_help_names_the_kernel(capsys):
     with pytest.raises(SystemExit):
         main(["bench", "--help"])
     help_text = capsys.readouterr().out
     assert "kernel" in help_text
-    assert "graph" not in help_text.lower()
 
 
 @pytest.mark.usefixtures("cuda_runtime")

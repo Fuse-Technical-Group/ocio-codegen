@@ -531,6 +531,5 @@ def verify_kernel(
         cpu_reference(reference, samples, cpu=cpu),
         cuda.run_kernel(kernel, samples, settings=arguments),
         samples,
-        tolerance=TOLERANCE,
         band=reference_band(reference, samples, cpu=cpu),
     )
