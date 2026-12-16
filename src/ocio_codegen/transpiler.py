@@ -70,12 +70,21 @@ class UnsupportedOpError(NotImplementedError):
 
     ``blockers`` names each thing that blocks the transform, so a report
     counts them without parsing the message. A refusal with one cause names
-    its message.
+    its message. ``textures`` counts the ``(1D, 3D)`` textures of the shader
+    the refusal read, as `Kernel.textures` does, and is ``None`` where it
+    read none.
     """
 
-    def __init__(self, message: str, blockers: Sequence[str] = ()) -> None:
+    def __init__(
+        self,
+        message: str,
+        blockers: Sequence[str] = (),
+        *,
+        textures: tuple[int, int] | None = None,
+    ) -> None:
         super().__init__(message)
         self.blockers = tuple(blockers) or (message,)
+        self.textures = textures
 
 
 class UnsupportedShaderError(UnsupportedOpError):
@@ -496,7 +505,9 @@ class Kernel:
     ``code`` is the source. ``source`` and ``target`` are the chain's first
     space and its last space or display, and ``steps`` the chain itself
     (§spec:chain). ``encoding`` is the target's OCIO encoding, ``""`` when the
-    config declares none.
+    config declares none. ``textures`` counts the ``(1D, 3D)`` textures
+    OCIO's shader published across every segment: where OCIO could not
+    express an op analytically and baked it into a table.
     """
 
     code: str
@@ -509,6 +520,7 @@ class Kernel:
     ocio_version: str
     #: The live arguments every entry point takes, in launch order.
     arguments: tuple[Argument, ...]
+    textures: tuple[int, int]
 
     @property
     def device_function(self) -> str:
@@ -802,7 +814,8 @@ def launch_settings(
     ]:
         raise UnsupportedShaderError(
             "the reference's shader carries no uniform for "
-            f"{', '.join(missing)}, so its setting cannot be read back"
+            f"{', '.join(missing)}, so its setting cannot be read back",
+            textures=_textures([desc]),
         )
 
     def launched(argument: Argument, setting: Any) -> Any:
@@ -987,6 +1000,16 @@ def transpile(resolved: Resolved) -> Kernel:
         encoding=resolved.target_encoding,
         ocio_version=OCIO.GetVersion(),
         arguments=arguments,
+        textures=_textures(descs),
+    )
+
+
+def _textures(descs) -> tuple[int, int]:
+    """Returns the ``(1D, 3D)`` texture counts across every segment's
+    shader."""
+    return (
+        sum(len(list(d.getTextures())) for d in descs),
+        sum(len(list(d.get3DTextures())) for d in descs),
     )
 
 
@@ -1070,6 +1093,7 @@ def _refuse_unsupported(processors, descs) -> None:
             f"{', '.join(blocked)} {'is' if len(blocked) == 1 else 'are'} not "
             "transpiled by this compiler",
             blocked,
+            textures=_textures(descs),
         )
 
 

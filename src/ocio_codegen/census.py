@@ -28,10 +28,8 @@ import collections
 import dataclasses
 from collections.abc import Iterable
 
-import PyOpenColorIO as OCIO
-
 from ocio_codegen import transpiler
-from ocio_codegen.addressing import enumerate_requests, reference_space
+from ocio_codegen.addressing import OCIO_ERRORS, enumerate_requests, reference_space
 from ocio_codegen.ops import op_names
 
 #: How many refusals the report lists before summarising the rest.
@@ -54,20 +52,6 @@ class Census:
     needs_lut: list[tuple[str, int, int]]
 
 
-def sampled_textures(processor) -> tuple[int, int]:
-    """Returns the ``(1D, 3D)`` texture counts OCIO itself needs for this
-    transform.
-
-    Non-zero means OCIO could not express those ops analytically and baked
-    them into a lattice — the honest measure of where a LUT is unavoidable,
-    taken from OCIO's own GPU partition rather than assumed.
-    """
-    gpu = processor.getDefaultGPUProcessor()
-    desc = OCIO.GpuShaderDesc.CreateShaderDesc(language=OCIO.GPU_LANGUAGE_GLSL_4_0)
-    gpu.extractGpuShaderInfo(desc)
-    return len(list(desc.getTextures())), len(list(desc.get3DTextures()))
-
-
 def take(config, uri: str) -> Census:
     """Returns the census of one config."""
     reference = reference_space(config)
@@ -78,15 +62,23 @@ def take(config, uri: str) -> Census:
 
     for label, resolved in enumerate_requests(config, reference, uri=uri):
         total += 1
-        processor = resolved.processor
-        ops.update(op_names(processor))
+        ops.update(op_names(resolved.processor))
 
+        # The texture count is read off the shader the transpiler extracts,
+        # so the partition and the verdict come from one extraction at the
+        # oracle's optimization level.
+        textures = None
         try:
-            transpiler.transpile(resolved)
+            textures = transpiler.transpile(resolved).textures
         except transpiler.UnsupportedOpError as refusal:
             refusals.append((label, refusal.blockers))
+            textures = refusal.textures
+        except OCIO_ERRORS as error:
+            # OCIO refused to build the GPU processor or its shader, which is
+            # a verdict on this transform rather than on the config.
+            refusals.append((label, (str(error),)))
 
-        n1d, n3d = sampled_textures(processor)
+        n1d, n3d = textures or (0, 0)
         if n1d or n3d:
             needs_lut.append((label, n1d, n3d))
 

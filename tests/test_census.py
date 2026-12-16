@@ -6,9 +6,10 @@ Its verdict per transform is the transpiler's own refusal rather than a list
 of supported ops kept beside it, because a second list drifts.
 """
 
+import PyOpenColorIO as OCIO
 import pytest
 
-from ocio_codegen import census
+from ocio_codegen import census, transpiler
 from ocio_codegen.addressing import DEFAULT_CONFIG, load_config
 
 #: Measured across the pinned config (§spec:op-coverage). ``FixedFunction``
@@ -118,3 +119,48 @@ def test_the_report_names_each_refused_transform_and_its_blocker(dynamic):
     assert f"refused: 2/{DYNAMIC_TRANSFORMS}" in rendered
     (line,) = [line for line in rendered.splitlines() if "curved -> ref:" in line]
     assert CURVE_UNIFORM in line
+
+
+def test_an_ocio_error_refuses_the_transform_naming_it(dynamic_config, monkeypatch):
+    """OCIO can fail building a GPU processor or extracting its shader. The
+    census records that transform refused, with OCIO's message as its
+    blocker, and measures the rest."""
+    transpile = transpiler.transpile
+
+    def failing(resolved):
+        if resolved.source == "exposed":
+            raise OCIO.Exception("shader extraction failed")
+        return transpile(resolved)
+
+    monkeypatch.setattr(transpiler, "transpile", failing)
+    taken = census.take(load_config(dynamic_config), dynamic_config)
+    assert taken.total == DYNAMIC_TRANSFORMS
+    assert ("exposed -> ref", ("shader extraction failed",)) in taken.refusals
+
+
+def lut3d_config():
+    """Returns a config whose ``lut`` space carries a non-identity 3D LUT,
+    which the transpiler refuses and OCIO publishes as a 3D texture."""
+    lut = OCIO.Lut3DTransform(gridSize=2)
+    for r in range(2):
+        for g in range(2):
+            for b in range(2):
+                lut.setValue(r, g, b, g, b, r)
+    config = OCIO.Config.CreateRaw()
+    for name, transform in (("ref", None), ("lut", lut)):
+        space = OCIO.ColorSpace(OCIO.REFERENCE_SPACE_SCENE)
+        space.setName(name)
+        if transform is not None:
+            space.setTransform(transform, OCIO.COLORSPACE_DIR_FROM_REFERENCE)
+        config.addColorSpace(space)
+    config.setRole(OCIO.ROLE_REFERENCE, "ref")
+    return config
+
+
+def test_a_refused_transform_still_counts_its_textures():
+    """The texture count comes from the shader the transpiler extracted, so
+    a transform it refuses still lands in the LUT partition."""
+    taken = census.take(lut3d_config(), "lut3d")
+    assert ("ref -> lut", 0, 1) in taken.needs_lut
+    (blockers,) = [b for label, b in taken.refusals if label == "ref -> lut"]
+    assert any("three-dimensional" in blocker for blocker in blockers)

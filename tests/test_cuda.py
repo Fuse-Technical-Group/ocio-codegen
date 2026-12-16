@@ -276,8 +276,9 @@ class TestRefusal:
         identity ``Lut3D`` optimizes away before any texture is published."""
         with pytest.raises(
             transpiler.UnsupportedShaderError, match="three-dimensional"
-        ):
+        ) as caught:
             transpiler.transpile(built(curved_lut3d()))
+        assert caught.value.textures == (0, 1)
 
 
 def curved_lut1d(length=8):
@@ -316,6 +317,11 @@ class TestTables:
         source = transpiler.transpile(built(curved_lut1d())).code
         assert "texture(" not in source
         assert "ocio_lut1d_0_data[8]" in source
+
+    def test_kernel_counts_its_textures(self, built):
+        """The kernel records the ``(1D, 3D)`` textures OCIO's shader
+        published, which the census reads as the LUT partition."""
+        assert transpiler.transpile(built(curved_lut1d())).textures == (1, 0)
 
     def test_half_domain_table_is_one_array(self, config, config_uri):
         """The 2D texture's rows land as one array of width x height texels."""
