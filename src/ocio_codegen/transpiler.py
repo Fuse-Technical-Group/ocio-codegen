@@ -22,6 +22,8 @@ from __future__ import annotations
 
 import dataclasses
 import re
+from collections.abc import Callable
+from typing import Any
 
 import numpy as np
 import PyOpenColorIO as OCIO
@@ -42,7 +44,7 @@ __all__ = [
     "Kernel",
     "UnsupportedOpError",
     "UnsupportedShaderError",
-    "grade_argument",
+    "argument_values",
     "transpile",
 ]
 
@@ -464,32 +466,23 @@ class Kernel:
 
     def entry(self, precision: str) -> str:
         """Returns the name of the entry point for ``precision``."""
-        if precision not in PRECISIONS:
-            raise ValueError(f"no {precision!r} entry point; name one of {PRECISIONS}")
-        return _entry_name(precision, self.arguments)
-
-
-#: How a live step marks the entry points' names, in launch order. Each live
-#: argument changes the name, so a consumer launching an entry with an
-#: argument missing fails to find it.
-_ENTRY_TAG = {"exposure": "exp", "cdl": "cdl"}
+        for entry in self.entry_points:
+            if entry.precision == precision:
+                return entry.name
+        raise ValueError(f"no {precision!r} entry point; name one of {PRECISIONS}")
 
 
 def _entry_name(precision: str, arguments: tuple[Argument, ...]) -> str:
-    """Returns ``apply``, a tag per live argument, then ``precision``."""
-    return "_".join(["apply", *(_ENTRY_TAG[a.step] for a in arguments), precision])
+    """Returns ``apply``, a tag per live argument, then ``precision``. Each
+    live argument changes the name, so a consumer launching an entry with an
+    argument missing fails to find it."""
+    return "_".join(["apply", *(_STEPS[a.step].tag for a in arguments), precision])
 
 
 def _grade_values(grade: Grade) -> tuple[float, ...]:
     """Returns ``grade`` as the kernel's ``Grade`` lays it out: slope, offset
     and power per channel, then saturation."""
     return (*grade.slope, *grade.offset, *grade.power, grade.saturation)
-
-
-def grade_argument(grade: Grade) -> np.ndarray:
-    """Returns ``grade`` laid out as the kernel's ``Grade`` argument: ten
-    float32s."""
-    return np.array(_grade_values(grade), dtype=np.float32)
 
 
 #: The live arguments a request can carry, in the order they lead the render
@@ -517,8 +510,28 @@ def _grade_code(style: str) -> str:
     return code
 
 
-#: How each live argument applies to the pixel ``@P@``, in launch order.
-_APPLY = {"exposure": "expose(@P@, stops)", "cdl": "grade_cdl(@P@, g)"}
+@dataclasses.dataclass(frozen=True)
+class _Step:
+    """How one live step reaches the source: the tag it adds to the entry
+    points' names, how it applies to the pixel ``@P@``, and how a value a
+    caller gives it is laid out as its argument."""
+
+    tag: str
+    apply: str
+    values: Callable[[Any], tuple[float, ...]]
+
+
+#: Every live step the transpiler emits, keyed by `Argument.step`.
+_STEPS = {
+    "exposure": _Step("exp", "expose(@P@, stops)", lambda stops: (float(stops),)),
+    "cdl": _Step("cdl", "grade_cdl(@P@, g)", _grade_values),
+}
+
+
+def argument_values(argument: Argument, value: Any) -> tuple[float, ...]:
+    """Returns ``value`` laid out as ``argument`` is: stops for an exposure,
+    a `Grade` for a CDL."""
+    return _STEPS[argument.step].values(value)
 
 
 def _functions(function: str, arguments: tuple[Argument, ...]) -> str:
@@ -528,7 +541,7 @@ def _functions(function: str, arguments: tuple[Argument, ...]) -> str:
     passed = "".join(f", {a.name}" for a in arguments)
     pixel = "p"
     for argument in arguments:
-        pixel = _APPLY[argument.step].replace("@P@", pixel)
+        pixel = _STEPS[argument.step].apply.replace("@P@", pixel)
     code = (
         _PIXEL.replace("@NAME@", DEVICE_FUNCTION)
         .replace("@ARGS@", declared)
@@ -544,22 +557,22 @@ def _functions(function: str, arguments: tuple[Argument, ...]) -> str:
     return code
 
 
-def _header(kernel: Kernel) -> str:
+def _header(resolved: Resolved, arguments: tuple[Argument, ...]) -> str:
     """Returns the comment that heads the source: how to compile it, then the
     record's facts under `HEADER_PREFIX`, so a file stored long before it runs
     still says what it was compiled from."""
     facts = {
         "version": __version__,
-        "ocio.version": kernel.ocio_version,
-        "config.name": kernel.config_name,
-        "config.uri": kernel.config_uri,
-        "source": kernel.source,
-        "target": kernel.target,
-        "view": kernel.view,
-        "target.encoding": kernel.encoding,
-        **{f"entry.{e.precision}": e.name for e in kernel.entry_points},
-        "arguments": ", ".join(str(a) for a in kernel.arguments) or None,
-        "device_function": kernel.device_function,
+        "ocio.version": OCIO.GetVersion(),
+        "config.name": resolved.config_name,
+        "config.uri": resolved.config_uri,
+        "source": resolved.source,
+        "target": resolved.target,
+        "view": resolved.view,
+        "target.encoding": resolved.target_encoding,
+        **{f"entry.{p}": _entry_name(p, arguments) for p in PRECISIONS},
+        "arguments": ", ".join(str(a) for a in arguments) or None,
+        "device_function": DEVICE_FUNCTION,
     }
     return "\n".join(
         [
@@ -594,8 +607,21 @@ def transpile(resolved: Resolved) -> Kernel:
     _refuse_unsupported(desc)
 
     arguments = _arguments(resolved)
-    record = Kernel(
-        code="",
+    leading = [_EXPOSE] if resolved.exposure else []
+    if resolved.grade is not None:
+        leading.append(_grade_code(resolved.grade))
+    code = "\n".join(
+        [
+            _header(resolved, arguments),
+            _PRELUDE,
+            "".join(_table(texture) for texture in desc.getTextures()),
+            _transpile(desc.getShaderText()),
+            *leading,
+            _functions(desc.getFunctionName(), arguments),
+        ]
+    )
+    return Kernel(
+        code=code,
         source=resolved.source,
         target=resolved.target,
         view=resolved.view,
@@ -605,21 +631,6 @@ def transpile(resolved: Resolved) -> Kernel:
         ocio_version=OCIO.GetVersion(),
         arguments=arguments,
     )
-    leading = [_EXPOSE] if resolved.exposure else []
-    if resolved.grade is not None:
-        leading.append(_grade_code(resolved.grade))
-    code = "\n".join(
-        [
-            _header(record),
-            _PRELUDE,
-            "".join(_table(texture) for texture in desc.getTextures()),
-            _transpile(desc.getShaderText()),
-            *leading,
-            _functions(desc.getFunctionName(), arguments),
-        ]
-    )
-    # The header reads the record's other facts, so the source is set last.
-    return dataclasses.replace(record, code=code)
 
 
 def _refuse_unsupported(desc) -> None:

@@ -433,22 +433,12 @@ def enumerate_requests(
     view."""
     reference = reference if reference is not None else reference_space(config)
 
-    def conversion(src: str, dst: str) -> Resolved:
-        return Resolved(
-            processor=_processor(config, src, dst, uri=uri),
-            config_name=config.getName(),
-            config_uri=uri,
-            source=src,
-            target=dst,
-            target_encoding=_encoding(config, dst),
-        )
-
     for space in config.getColorSpaces():
         name = space.getName()
         if name == reference:
             continue
-        yield f"{name} -> ref", conversion(name, reference)
-        yield f"ref -> {name}", conversion(reference, name)
+        yield f"{name} -> ref", resolve_colorspaces(config, name, reference, uri=uri)
+        yield f"ref -> {name}", resolve_colorspaces(config, reference, name, uri=uri)
 
     for display in config.getDisplays():
         for view in config.getViews(display):

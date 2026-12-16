@@ -145,15 +145,17 @@ class KernelTimer:
         self._planes = np.ascontiguousarray(np.reshape(image, (CHANNELS, -1)))
 
     def __call__(self, kernel: transpiler.Kernel) -> float:
-        """Returns the kernel's median frame time in milliseconds."""
+        """Returns the kernel's median frame time in milliseconds, with each
+        live argument at its default."""
         count = self._planes.shape[1]
+        values = [argument.default for argument in kernel.arguments]
         with (
             cuda.loaded(kernel.code, kernel.entry("f32")) as function,
             cuda.device_planes(self._planes) as (d_in, d_out),
         ):
 
             def run() -> None:
-                cuda.launch(function, d_in, d_out, count)
+                cuda.launch(function, d_in, d_out, count, values)
                 cuda.synchronize()
 
             return median_ms(run)

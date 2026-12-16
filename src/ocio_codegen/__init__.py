@@ -29,7 +29,6 @@ from ocio_codegen.addressing import (
     resolve_colorspaces,
     resolve_display_view,
 )
-from ocio_codegen.builder import parameters
 from ocio_codegen.transpiler import Kernel, UnsupportedOpError, transpile
 
 __all__ = [
@@ -100,15 +99,19 @@ def compile_display_view(
 
 
 def __getattr__(name: str) -> Any:
-    """Serves ``verify`` lazily.
+    """Serves ``verify`` and ``parameters`` lazily.
 
-    The oracle executes an emitted graph, which needs an ONNX runtime.
-    Compiling does not need one, and this package is not an executor
-    (§spec:non-goals), so the runtime stays an optional extra and importing
-    this module does not require it.
+    The oracle executes an emitted graph, which needs an ONNX runtime, and
+    ``parameters`` reads one with ``onnx``. Compiling a kernel needs neither,
+    and this package is not an executor (§spec:non-goals), so importing this
+    module loads neither.
     """
     if name == "verify":
         from ocio_codegen.oracle import verify
 
         return verify
+    if name == "parameters":
+        from ocio_codegen.builder import parameters
+
+        return parameters
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

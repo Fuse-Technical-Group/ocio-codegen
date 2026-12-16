@@ -10,12 +10,13 @@ no toolkit and no device (§spec:architecture).
 from __future__ import annotations
 
 import contextlib
-from collections.abc import Iterator
+import functools
+from collections.abc import Iterator, Sequence
 
 import numpy as np
 
 from ocio_codegen.addressing import Grade
-from ocio_codegen.transpiler import CHANNELS, Kernel, grade_argument
+from ocio_codegen.transpiler import CHANNELS, Kernel, argument_values
 
 __all__ = [
     "compile_cubin",
@@ -71,6 +72,7 @@ def compile_ptx(source: str, arch: str | None = None) -> bytes:
     return _compile(source, arch or device_arch(), cubin=False)
 
 
+@functools.lru_cache(maxsize=8)
 def compile_cubin(source: str, arch: str | None = None) -> bytes:
     """Compile a generated kernel to a cubin for one real architecture
     (``sm_89``; the device's by default), or fail with NVRTC's own log.
@@ -80,6 +82,9 @@ def compile_cubin(source: str, arch: str | None = None) -> bytes:
     one CUDA major (minor-version compatibility covers binaries, not the
     JIT), so verifying through PTX fails wherever the driver trails the
     toolkit. A cubin needs no JIT.
+
+    Cached, because verifying one kernel at several live settings loads the
+    same source once per setting.
     """
     return _compile(
         source, arch or device_arch().replace("compute_", "sm_"), cubin=True
@@ -119,6 +124,10 @@ def _compile(source: str, arch: str, *, cubin: bool) -> bytes:
     return code
 
 
+#: The `run_kernel` keyword that carries each live step's value.
+_KEYWORD = {"exposure": "exposure", "cdl": "grade"}
+
+
 def run_kernel(
     kernel: Kernel,
     samples: np.ndarray,
@@ -135,17 +144,19 @@ def run_kernel(
     ``grade``, which it needs, and a plain one refuses one it cannot take; an
     exposed kernel runs at ``exposure``, in stops, the same way.
     """
-    steps = {argument.step for argument in kernel.arguments}
-    exposed = "exposure" in steps
-    graded = "cdl" in steps
-    if graded and grade is None:
-        raise ValueError("a graded kernel needs the grade it runs at")
-    if grade is not None and not graded:
-        raise ValueError("this kernel takes no grade")
-    if exposed and exposure is None:
-        raise ValueError("an exposed kernel needs the exposure it runs at")
-    if exposure is not None and not exposed:
-        raise ValueError("this kernel takes no exposure")
+    given = {
+        step: value
+        for step, value in (("exposure", exposure), ("cdl", grade))
+        if value is not None
+    }
+    takes = {argument.step for argument in kernel.arguments}
+    if missing := takes - given.keys():
+        names = ", ".join(_KEYWORD[step] for step in sorted(missing))
+        raise ValueError(f"this kernel needs the {names} it runs at")
+    if extra := given.keys() - takes:
+        names = ", ".join(_KEYWORD[step] for step in sorted(extra))
+        raise ValueError(f"this kernel takes no {names}")
+    values = [argument_values(a, given[a.step]) for a in kernel.arguments]
     from cuda.bindings import driver as cu
 
     shape = np.shape(samples)
@@ -156,7 +167,7 @@ def run_kernel(
         loaded(kernel.code, kernel.entry(precision)) as function,
         device_planes(host_in) as (d_in, d_out),
     ):
-        launch(function, d_in, d_out, planes.shape[1], exposure=exposure, grade=grade)
+        launch(function, d_in, d_out, planes.shape[1], values)
         host_out = np.empty_like(host_in)
         _check(cu.cuMemcpyDtoH(host_out.ctypes.data, d_out, host_out.nbytes))
     return np.reshape(host_out.astype(np.float32), shape)
@@ -199,12 +210,11 @@ def launch(
     d_in,
     d_out,
     count: int,
-    *,
-    exposure: float | None = None,
-    grade: Grade | None = None,
+    values: Sequence[tuple[float, ...]] = (),
 ) -> None:
     """Launches ``kernel`` over ``count`` planar pixels on the default stream,
-    one thread per pixel, with the by-value arguments its entry point takes."""
+    one thread per pixel, with ``values`` as the by-value arguments its entry
+    point takes, in `Kernel.arguments` order."""
     from cuda.bindings import driver as cu
 
     arguments = [
@@ -212,10 +222,7 @@ def launch(
         np.array([int(d_out)], dtype=np.uint64),
         np.array([count], dtype=np.int32),
     ]
-    if exposure is not None:
-        arguments.append(np.array([exposure], dtype=np.float32))
-    if grade is not None:
-        arguments.append(grade_argument(grade))
+    arguments += [np.array(value, dtype=np.float32) for value in values]
     pointers = np.array([a.ctypes.data for a in arguments], dtype=np.uint64)
     blocks = (count + BLOCK - 1) // BLOCK
     _check(
