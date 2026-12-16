@@ -939,20 +939,22 @@ def transpile(resolved: Resolved) -> Kernel:
 def _bind_uniforms(desc, arguments: list[Argument]) -> str:
     """Returns the segment's shader with its uniforms as parameters of its
     function, so each is a launch argument passed down by value rather than
-    file-scope state a launch would have to upload."""
+    file-scope state a launch would have to upload. `_refuse_unsupported`
+    has refused a shader with uniforms whose function `_signature` does not
+    declare."""
     text = desc.getShaderText()
     if not arguments:
         return text
-    function = desc.getFunctionName()
-    signature = f"vec4 {function}(vec4 inPixel)"
-    if signature not in text:
-        raise UnsupportedShaderError(
-            f"the shader's function is not declared as {signature!r}, so its "
-            "uniforms have no parameters to become"
-        )
     declared = "".join(f", {a.type} {a.name}" for a in arguments)
-    text = text.replace(signature, f"vec4 {function}(vec4 inPixel{declared})")
+    signature = _signature(desc)
+    text = text.replace(signature, signature.replace(")", f"{declared})"))
     return _UNIFORM_VALUE.sub("", text)
+
+
+def _signature(desc) -> str:
+    """Returns the declaration of the segment's function as OCIO's shader
+    spells it, which `_bind_uniforms` extends with the uniforms' parameters."""
+    return f"vec4 {desc.getFunctionName()}(vec4 inPixel)"
 
 
 def _refuse_unsupported(descs) -> None:
@@ -965,11 +967,18 @@ def _refuse_unsupported(descs) -> None:
     blocked: list[str] = []
     segments: dict[str, int] = {}
     for desc in descs:
+        uniforms = list(desc.getUniforms())
         # Helpers precede the function and take no parameters for uniforms.
-        helpers = desc.getShaderText().split(f" {desc.getFunctionName()}(vec4", 1)[0]
-        helpers = _UNIFORM_VALUE.sub("", helpers)
+        helpers, found, _ = desc.getShaderText().partition(_signature(desc))
+        if uniforms and not found:
+            blocked.append(
+                f"function {desc.getFunctionName()!r} (not declared as "
+                f"{_signature(desc)!r}, so its uniforms have no parameters to "
+                "become)"
+            )
+        helpers = _UNIFORM_VALUE.sub("", helpers) if found else ""
         kinds = set()
-        for name, uniform in desc.getUniforms():
+        for name, uniform in uniforms:
             claimed = _property_of(name)
             if uniform.type not in _UNIFORM_TYPES:
                 blocked.append(f"uniform {name!r} (an array, which a curve passes)")
