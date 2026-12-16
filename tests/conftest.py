@@ -51,9 +51,9 @@ def resolve_built(built, source="bare", target=None, *, optimize=True, uri=""):
 
     A raw config carries ``source`` as a reference space and ``target`` as
     the space ``built`` reaches from it, so the chain names two spaces the
-    config defines and the transpiler cuts it as it cuts any other. The
-    resolved processor is ``built`` itself, optimized at ``OPTIMIZATION_FLAGS``
-    unless ``optimize`` is false, so a test reaches an op the optimizer would
+    config defines and the transpiler cuts it as it cuts any other. Its
+    processors are built at ``OPTIMIZATION_FLAGS``, or unoptimized when
+    ``optimize`` is false, so a test reaches an op the optimizer would
     rewrite.
     """
     processor = built if isinstance(built, OCIO.Processor) else None
@@ -67,15 +67,12 @@ def resolve_built(built, source="bare", target=None, *, optimize=True, uri=""):
         if defined is not None:
             space.setTransform(defined, OCIO.COLORSPACE_DIR_FROM_REFERENCE)
         config.addColorSpace(space)
-    resolved = Resolved(Chain((Conversion(source, target),)), config, uri)
-    unoptimized = config.getProcessor(transform)
-    # Fills the cached property, so `processor` is the one the test built.
-    resolved.__dict__["processor"] = (
-        unoptimized.getOptimizedProcessor(OPTIMIZATION_FLAGS)
-        if optimize
-        else unoptimized
+    return Resolved(
+        Chain((Conversion(source, target),)),
+        config,
+        uri,
+        OPTIMIZATION_FLAGS if optimize else OCIO.OPTIMIZATION_NONE,
     )
-    return resolved
 
 
 @pytest.fixture(scope="session")

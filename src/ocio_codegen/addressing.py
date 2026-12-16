@@ -336,11 +336,16 @@ class Resolved:
 
     Built by `resolve_chain`, which checks every name and where the steps
     meet, so a `Resolved` holds a chain the config can serve.
+
+    ``optimization`` is the level its processors are built at. Only a test
+    reading an op list as the config declares it lowers it from
+    `OPTIMIZATION_FLAGS`.
     """
 
     chain: Chain
     config: OCIO.Config
     config_uri: str
+    optimization: OCIO.OptimizationFlags = OPTIMIZATION_FLAGS
 
     @property
     def config_name(self) -> str:
@@ -423,7 +428,15 @@ class Resolved:
             else step.transform()
             for step in self.chain.steps
         ]
-        return _processor(self.config, transforms, uri=self.config_uri)
+        return _processor(
+            self.config, transforms, uri=self.config_uri, flags=self.optimization
+        )
+
+    def _run(self, transforms: list[OCIO.Transform]) -> OCIO.Processor:
+        """Returns the processor for one run of definitions."""
+        return _processor(
+            self.config, transforms, uri=self.config_uri, flags=self.optimization
+        )
 
     def segments(self) -> tuple[OCIO.Processor | LiveStep, ...]:
         """Returns the chain cut at each live step: OCIO's processor for each
@@ -443,13 +456,13 @@ class Resolved:
         for step in self.chain.steps:
             if isinstance(step, LIVE_STEPS):
                 if run:
-                    segments.append(_processor(self.config, run, uri=self.config_uri))
+                    segments.append(self._run(run))
                     run = []
                 segments.append(step)
             else:
                 run.append(step.transform())
         if run:
-            segments.append(_processor(self.config, run, uri=self.config_uri))
+            segments.append(self._run(run))
         return tuple(segments)
 
 
@@ -598,15 +611,20 @@ def enumerate_transforms(
 
 
 def _processor(
-    config: OCIO.Config, transforms: Sequence[OCIO.Transform], *, uri: str
+    config: OCIO.Config,
+    transforms: Sequence[OCIO.Transform],
+    *,
+    uri: str,
+    flags: OCIO.OptimizationFlags = OPTIMIZATION_FLAGS,
 ) -> OCIO.Processor:
     """Build the processor for ``transforms`` in order, reporting OCIO's own
     refusal as an ``AddressError``.
 
-    Optimized at `OPTIMIZATION_FLAGS` before it leaves, so every caller — the
-    compiler, the census, the oracle — walks the op list OCIO's own renderer
-    runs rather than the one the config declares. One transform is handed
-    over bare, and several as one group, so OCIO optimizes across them.
+    Optimized at ``flags``, `OPTIMIZATION_FLAGS` by default, before it
+    leaves, so every caller — the compiler, the census, the oracle — walks
+    the op list OCIO's own renderer runs rather than the one the config
+    declares. One transform is handed over bare, and several as one group,
+    so OCIO optimizes across them.
 
     A config parses long before its `FileTransform` references resolve, so a
     config naming a LUT that is missing or unreadable fails here rather than
@@ -620,7 +638,7 @@ def _processor(
         for each in transforms:
             transform.appendTransform(each)
     try:
-        return config.getProcessor(transform).getOptimizedProcessor(OPTIMIZATION_FLAGS)
+        return config.getProcessor(transform).getOptimizedProcessor(flags)
     except OCIO_ERRORS as exc:
         raise AddressError(
             f"{_label(config, uri)} cannot build a processor: {exc}"
