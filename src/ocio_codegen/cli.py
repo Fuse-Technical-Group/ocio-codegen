@@ -21,7 +21,7 @@ from collections.abc import Sequence
 import onnx
 import PyOpenColorIO as OCIO
 
-from ocio_codegen import __version__, census
+from ocio_codegen import __version__, census, transpiler
 from ocio_codegen.addressing import (
     DEFAULT_CONFIG,
     GRADE_STYLES,
@@ -35,7 +35,7 @@ from ocio_codegen.addressing import (
 )
 from ocio_codegen.builder import parameters
 from ocio_codegen.compiler import compile_processor, unsupported_ops
-from ocio_codegen.emitters import UnsupportedOpError
+from ocio_codegen.transpiler import UnsupportedOpError
 
 #: Exit codes. The two refusals are distinct because they call for different
 #: responses: one is a typo, the other is a workstream.
@@ -249,16 +249,12 @@ def _compile(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
 
     # Generated before anything verifies or writes, so a shader the
     # transpiler refuses leaves both paths unwritten (§spec:cuda-kernel).
-    source = None
-    if args.cuda:
-        from ocio_codegen import cuda
-
-        source = cuda.kernel_source(resolved)
+    source = transpiler.kernel_source(resolved) if args.cuda else None
 
     if args.verify:
         # The oracle executes a graph, which needs a runtime; compiling does
         # not, so the import stays inside the branch that uses it.
-        from ocio_codegen.oracle import verify
+        from ocio_codegen.oracle import verify, verify_kernel
 
         if model is not None:
             for result in _held(verify, resolved, model):
@@ -270,7 +266,7 @@ def _compile(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
             # No device is not a quiet pass: a caller asking for a verified
             # kernel on a machine that cannot execute one gets an answer.
             try:
-                kernels = _held(cuda.verify, resolved, source)
+                kernels = _held(verify_kernel, resolved, source)
             except (ImportError, RuntimeError) as exc:
                 return _refuse(exc, FAILED)
             for kernel in kernels:

@@ -30,7 +30,8 @@ from ocio_codegen.addressing import (
     resolve_display_view,
 )
 from ocio_codegen.builder import parameters
-from ocio_codegen.compiler import UnsupportedOpError, compile_processor
+from ocio_codegen.compiler import compile_processor
+from ocio_codegen.transpiler import UnsupportedOpError
 
 if TYPE_CHECKING:
     import onnx

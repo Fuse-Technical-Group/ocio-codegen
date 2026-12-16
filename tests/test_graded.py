@@ -14,7 +14,7 @@ import numpy as np
 import PyOpenColorIO as OCIO
 import pytest
 
-from ocio_codegen import compile_display_view, cuda
+from ocio_codegen import compile_display_view, cuda, transpiler
 from ocio_codegen.addressing import (
     GRADE_KEY,
     IDENTITY_GRADE,
@@ -30,7 +30,7 @@ from ocio_codegen.emitters import (
     CDL_SATURATION,
     CDL_SLOPE,
 )
-from ocio_codegen.oracle import verify
+from ocio_codegen.oracle import verify, verify_kernel
 
 #: A camera's log encoding into the ACES 2.0 SDR render: the transform a graded
 #: camera feed is put on a monitor with.
@@ -134,30 +134,30 @@ class TestKernelSource:
     def test_graded_entry_points_replace_the_plain_ones(self, graded):
         """A consumer launching the plain entry on a graded kernel fails to
         find it, rather than running it with an argument missing."""
-        source = cuda.kernel_source(graded)
+        source = transpiler.kernel_source(graded)
         assert "apply_cdl_f32" in source
         assert "apply_cdl_f16" in source
         assert "void apply_f32(" not in source
 
     def test_the_grade_style_is_in_the_header(self, graded):
-        source = cuda.kernel_source(graded)
+        source = transpiler.kernel_source(graded)
         assert f"// {GRADE_KEY}: {graded.grade}" in source
 
     def test_compiles_without_a_device(self, graded):
-        cuda.compile_ptx(cuda.kernel_source(graded), "compute_75")
+        cuda.compile_ptx(transpiler.kernel_source(graded), "compute_75")
 
 
 @pytest.mark.usefixtures("cuda_runtime")
 class TestKernel:
     @pytest.mark.parametrize("grade", GRADES, ids=range(len(GRADES)))
     def test_the_kernel_tracks_ocio_across_grades(self, graded, grade):
-        result = cuda.verify(graded, grade=grade)
+        result = verify_kernel(graded, grade=grade)
         assert result.ok, str(result)
 
     def test_the_half_entry_tracks_the_float_one(self, graded):
         from ocio_codegen.oracle import lattice
 
-        source = cuda.kernel_source(graded)
+        source = transpiler.kernel_source(graded)
         samples = lattice(graded.processor)
         grade = GRADES[2]
         f32 = cuda.run_kernel(source, samples, grade=grade)
@@ -169,7 +169,7 @@ class TestKernel:
         from ocio_codegen.oracle import lattice
 
         with pytest.raises(ValueError, match="grade"):
-            cuda.run_kernel(cuda.kernel_source(graded), lattice())
+            cuda.run_kernel(transpiler.kernel_source(graded), lattice())
 
 
 def test_grade_values_match_ocio_setters():

@@ -22,12 +22,12 @@ from collections.abc import Callable, Iterable
 import numpy as np
 import onnx
 
-from ocio_codegen import cuda
+from ocio_codegen import cuda, transpiler
 from ocio_codegen.addressing import Resolved
-from ocio_codegen.builder import CHANNELS, IMAGE_SHAPE
+from ocio_codegen.builder import IMAGE_SHAPE
 from ocio_codegen.compiler import compile_processor
-from ocio_codegen.emitters import UnsupportedOpError
 from ocio_codegen.gpu_runtime import GpuRuntime
+from ocio_codegen.transpiler import CHANNELS, UnsupportedOpError
 
 #: The frame a consumer's real-time pipeline most often carries: UHD.
 DEFAULT_SIZE = (3840, 2160)
@@ -148,7 +148,7 @@ class KernelTimer:
         """Returns the kernel's median frame time in milliseconds."""
         count = self._planes.shape[1]
         with (
-            cuda.loaded(source, cuda.entry_name("f32")) as kernel,
+            cuda.loaded(source, transpiler.entry_name("f32")) as kernel,
             cuda.device_planes(self._planes) as (d_in, d_out),
         ):
 
@@ -173,7 +173,7 @@ def measure(
     except UnsupportedOpError as exc:
         refusals["graph"] = str(exc)
     try:
-        times["kernel"] = kernel(cuda.kernel_source(resolved))
+        times["kernel"] = kernel(transpiler.kernel_source(resolved))
     except UnsupportedOpError as exc:
         refusals["kernel"] = str(exc)
     return Cost(

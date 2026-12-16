@@ -17,7 +17,7 @@ import numpy as np
 import PyOpenColorIO as OCIO
 import pytest
 
-from ocio_codegen import cuda
+from ocio_codegen import cuda, transpiler
 from ocio_codegen.addressing import (
     DEFAULT_CONFIG,
     OPTIMIZATION_FLAGS,
@@ -27,6 +27,7 @@ from ocio_codegen.addressing import (
     resolve_colorspaces,
     resolve_display_view,
 )
+from ocio_codegen.oracle import verify_kernel
 
 #: The transform the kernel exists for: the heaviest display render in the
 #: pinned config, and the one §spec:cuda-kernel names.
@@ -142,8 +143,8 @@ def kernel_census(config):
             endpoints=label,
         )
         try:
-            source = cuda.kernel_source(resolved)
-        except cuda.UnsupportedShaderError as refusal:
+            source = transpiler.kernel_source(resolved)
+        except transpiler.UnsupportedShaderError as refusal:
             yield label, resolved, None, refusal
         else:
             yield label, resolved, source, None
@@ -189,7 +190,7 @@ def red_log_camera(config, config_uri):
 
 @pytest.fixture(scope="module")
 def source(aces2_sdr):
-    return cuda.kernel_source(aces2_sdr)
+    return transpiler.kernel_source(aces2_sdr)
 
 
 def bare(config, config_uri, transform, label="bare"):
@@ -244,7 +245,7 @@ class TestSource:
 
     def test_closed_form_shader_transpiles(self, untonemapped):
         """A shader with no tables at all comes through the same path."""
-        source = cuda.kernel_source(untonemapped)
+        source = transpiler.kernel_source(untonemapped)
         assert 'extern "C"' in source
         assert "apply_f32" in source
 
@@ -255,15 +256,17 @@ class TestRefusal:
         the refusal names the mechanism rather than emitting a stale value."""
         transform = OCIO.ExposureContrastTransform()
         transform.makeExposureDynamic()
-        with pytest.raises(cuda.UnsupportedShaderError, match="uniform"):
-            cuda.kernel_source(bare(config, config_uri, transform))
+        with pytest.raises(transpiler.UnsupportedShaderError, match="uniform"):
+            transpiler.kernel_source(bare(config, config_uri, transform))
 
     def test_three_dimensional_texture_refused(self, config, config_uri):
         """A 3D LUT has no sampler here, and the graph emits none either; the
         refusal names the texture. The lattice is non-identity because an
         identity ``Lut3D`` optimizes away before any texture is published."""
-        with pytest.raises(cuda.UnsupportedShaderError, match="three-dimensional"):
-            cuda.kernel_source(bare(config, config_uri, curved_lut3d()))
+        with pytest.raises(
+            transpiler.UnsupportedShaderError, match="three-dimensional"
+        ):
+            transpiler.kernel_source(bare(config, config_uri, curved_lut3d()))
 
 
 def curved_lut1d(length=8):
@@ -291,13 +294,13 @@ class TestTables:
     a global array behind a sampler with GL's arithmetic (§spec:cuda-kernel)."""
 
     def test_linear_1d_texture_transpiles(self, config, config_uri):
-        source = cuda.kernel_source(bare(config, config_uri, curved_lut1d()))
+        source = transpiler.kernel_source(bare(config, config_uri, curved_lut1d()))
         assert "texture(" not in source
         assert "ocio_lut1d_0_data[8]" in source
 
     def test_half_domain_table_is_one_array(self, config, config_uri):
         """The 2D texture's rows land as one array of width x height texels."""
-        source = cuda.kernel_source(
+        source = transpiler.kernel_source(
             resolve_display_view(config, *HALF_DOMAIN, src="ACES2065-1", uri=config_uri)
         )
         assert "texture(" not in source
@@ -305,7 +308,7 @@ class TestTables:
 
     def test_uniform_domain_table_is_one_array(self, config, config_uri):
         reference = reference_space(config)
-        source = cuda.kernel_source(
+        source = transpiler.kernel_source(
             resolve_colorspaces(config, UNIFORM_DOMAIN, reference, uri=config_uri)
         )
         assert "ocio_lut1d_0_data[8192]" in source
@@ -321,7 +324,7 @@ class TestCompile:
     def test_prelude_carries_builtin_form(self, form, width):
         expression = form.replace("V(", f"{width}(")
         compiles(
-            cuda._PRELUDE
+            transpiler._PRELUDE
             + f"__device__ {width} probe({width} v, float s) {{\n"
             + f"    {width} r = v;\n"
             + f"    r = {width}({expression});\n"
@@ -360,36 +363,36 @@ def test_the_verified_kernel_is_native_code(untonemapped):
     within one CUDA major, so verifying through PTX fails on a host whose
     driver trails the toolkit (§spec:cuda-kernel). NVRTC builds a cubin for
     a named architecture with no device present."""
-    cubin = cuda.compile_cubin(cuda.kernel_source(untonemapped), "sm_75")
+    cubin = cuda.compile_cubin(transpiler.kernel_source(untonemapped), "sm_75")
     assert cubin.startswith(ELF_MAGIC)
 
 
 @pytest.mark.usefixtures("cuda_runtime")
 class TestKernel:
     def test_kernel_agrees_with_oracle(self, aces2_sdr):
-        result = cuda.verify(aces2_sdr)
+        result = verify_kernel(aces2_sdr)
         assert result.ok, str(result)
 
     def test_closed_form_kernel_agrees(self, untonemapped):
-        result = cuda.verify(untonemapped)
+        result = verify_kernel(untonemapped)
         assert result.ok, str(result)
 
     def test_camera_log_source_compiles_and_agrees(self, red_log_camera):
         """A camera log curve's shader compares vec3s; the kernel compiles and
         agrees with the oracle from that source too."""
-        result = cuda.verify(red_log_camera)
+        result = verify_kernel(red_log_camera)
         assert result.ok, str(result)
 
     def test_linear_1d_table_agrees(self, config, config_uri):
         """Bilinear weights at float32, texel centres at half-integers: a
         short table interpolates between its entries as the CPU does."""
-        result = cuda.verify(bare(config, config_uri, curved_lut1d()))
+        result = verify_kernel(bare(config, config_uri, curved_lut1d()))
         assert result.ok, str(result)
 
     def test_half_domain_table_agrees(self, config, config_uri):
         """OCIO's float16 decomposition addresses the wrapped rows, both
         signs, denormals and the top of the half range included."""
-        result = cuda.verify(
+        result = verify_kernel(
             resolve_display_view(config, *HALF_DOMAIN, src="ACES2065-1", uri=config_uri)
         )
         assert result.ok, str(result)
@@ -402,7 +405,7 @@ class TestKernel:
             if direction == "decode"
             else (reference, UNIFORM_DOMAIN)
         )
-        result = cuda.verify(resolve_colorspaces(config, src, dst, uri=config_uri))
+        result = verify_kernel(resolve_colorspaces(config, src, dst, uri=config_uri))
         assert result.ok, str(result)
 
     @pytest.mark.parametrize("direction", ["decode", "encode"])
@@ -412,7 +415,7 @@ class TestKernel:
         direction takes vector ``log`` and scalar-first ``max``."""
         reference = reference_space(config)
         src, dst = (space, reference) if direction == "decode" else (reference, space)
-        result = cuda.verify(resolve_colorspaces(config, src, dst, uri=config_uri))
+        result = verify_kernel(resolve_colorspaces(config, src, dst, uri=config_uri))
         assert result.ok, str(result)
 
     def test_every_compiled_transform_agrees(self, config):
@@ -422,7 +425,7 @@ class TestKernel:
         for label, resolved, source, refusal in kernel_census(config):
             if refusal is not None:
                 continue
-            result = cuda.verify(resolved, source)
+            result = verify_kernel(resolved, source)
             if not result.ok:
                 disagreements.append((label, str(result)))
         assert disagreements == []

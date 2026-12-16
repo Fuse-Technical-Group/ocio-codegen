@@ -25,6 +25,7 @@ import numpy as np
 from ocio_codegen import aces2
 from ocio_codegen.addressing import OCIO_ERRORS
 from ocio_codegen.builder import CHANNEL_AXIS, CHANNELS, GraphBuilder
+from ocio_codegen.transpiler import UnsupportedOpError
 
 #: A ``Range`` bound OCIO leaves unset arrives as NaN, and ``Clip`` needs a
 #: number. This stands in for "no bound": float16's finite limit is 65504, so
@@ -181,15 +182,6 @@ CDL_SIGN_BRANCH = 0.0
 #: slope of zero, a fully desaturated grade — would invert to an infinity and
 #: take the whole picture with it.
 CDL_MIN_INVERTIBLE = 0.01
-
-
-class UnsupportedOpError(NotImplementedError):
-    """An op, or a parameter of one, the compiler does not emit.
-
-    One type for both: ``compiler.unsupported_ops`` refuses an op type before
-    emission, an emitter refuses a parameter it has no path for during it, and
-    a caller catching a refusal should not have to care which raised it.
-    """
 
 
 #: An emitter appends nodes for one transform and returns its output tensor.

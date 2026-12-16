@@ -21,15 +21,24 @@ import numpy as np
 import onnx
 import PyOpenColorIO as OCIO
 
-from ocio_codegen import emitters
+from ocio_codegen import cuda, emitters, transpiler
 from ocio_codegen.addressing import OPTIMIZATION_FLAGS, Grade, Resolved
-from ocio_codegen.builder import CHANNELS, INPUT
+from ocio_codegen.builder import INPUT
 from ocio_codegen.compiler import compile_processor
+from ocio_codegen.transpiler import CHANNELS
 
 #: Re-exported: the reference is OCIO's CPU processor at the same optimization
 #: level the compiler read its op list at, and reading them from one place is
 #: what makes that so (`addressing.OPTIMIZATION_FLAGS`).
-__all__ = ["OPTIMIZATION_FLAGS", "Comparison", "compare", "lattice", "verify"]
+__all__ = [
+    "GPU_TOLERANCE",
+    "OPTIMIZATION_FLAGS",
+    "Comparison",
+    "compare",
+    "lattice",
+    "verify",
+    "verify_kernel",
+]
 
 #: A dense sweep across and beyond the unit interval.
 SWEEP = (-1.0, 2.0, 401)
@@ -72,6 +81,15 @@ class Tolerance:
 
 
 TOLERANCE = Tolerance(absolute=2e-5, relative=1e-4)
+
+#: What the kernel is held to (§spec:verification). Wider than the graph's
+#: `TOLERANCE` because GPU transcendentals are not libm: OCIO's own GPU
+#: renderer lands ~3e-5 from its CPU renderer on these transforms, and the
+#: kernel was measured at 5.8e-5 worst-case over two million stress samples
+#: (1.2e-6 across the verification lattice). The band still catches what
+#: verification exists to catch — a transposed matrix, an off-by-one table
+#: index — which miss by orders of magnitude.
+GPU_TOLERANCE = Tolerance(absolute=2e-4, relative=1e-3)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -288,7 +306,7 @@ def run_graph(
     module exists to prevent (§spec:verification).
     """
     # Executing a graph is the one thing here that needs the runtime; a
-    # caller verifying a different executor (`cuda.verify`) compares against
+    # caller verifying a different executor (`verify_kernel`) compares against
     # the same reference without it.
     import onnxruntime as ort
 
@@ -341,7 +359,7 @@ def compare(
     across the whole lattice otherwise certifies a graph on no evidence.
 
     ``tolerance`` defaults to the graph's bound; an executor whose arithmetic
-    is legitimately different hands over its own (`cuda.GPU_TOLERANCE`).
+    is legitimately different hands over its own (`GPU_TOLERANCE`).
     """
     want = np.asarray(want, dtype=np.float64)
     got = np.asarray(got, dtype=np.float64)
@@ -452,3 +470,38 @@ def grade_parameters(grade: Grade) -> dict[str, Any]:
         emitters.CDL_POWER: grade.power,
         emitters.CDL_SATURATION: [grade.saturation],
     }
+
+
+def verify_kernel(
+    resolved: Resolved,
+    source: str | None = None,
+    *,
+    grade: Grade | None = None,
+    exposure: float | None = None,
+) -> Comparison:
+    """Hold a kernel against the oracle at `GPU_TOLERANCE`, on device zero.
+
+    The same lattice and the same reference as the graph's verification
+    (§spec:verification); only the tolerance differs, for the reason it
+    documents. A caller holding the source it is about to write hands it
+    over, so what is verified is the artifact. A graded request is held at
+    ``grade``, its identity when none is given, against OCIO's processor led by
+    the same CDL (§spec:graded-render), and an exposed one at ``exposure``, its
+    identity when none is given, against the processor led by the same gain
+    (§spec:exposed-render).
+    """
+    reference = resolved.led(grade=grade, exposure=exposure)
+    grade, exposure = resolved.settings(grade=grade, exposure=exposure)
+    samples = lattice(reference)
+    return compare(
+        cpu_reference(reference, samples),
+        cuda.run_kernel(
+            transpiler.kernel_source(resolved) if source is None else source,
+            samples,
+            grade=grade,
+            exposure=exposure,
+        ),
+        samples,
+        tolerance=GPU_TOLERANCE,
+        band=reference_band(reference, samples),
+    )

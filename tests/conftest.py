@@ -18,7 +18,6 @@ from ocio_codegen.addressing import (
     enumerate_transforms,
     load_config,
 )
-from ocio_codegen.builder import CHANNELS
 from ocio_codegen.compiler import compile_processor
 from ocio_codegen.emitters import op_label
 from ocio_codegen.oracle import (
@@ -28,6 +27,7 @@ from ocio_codegen.oracle import (
     reference_band,
     run_graph,
 )
+from ocio_codegen.transpiler import CHANNELS
 
 
 @pytest.fixture(scope="session")
@@ -195,7 +195,7 @@ def gpu_graph():
     the provider, or the session raises `gpu_runtime.CpuFallbackError`.
     """
     from ocio_codegen import gpu_runtime
-    from ocio_codegen.cuda import GPU_TOLERANCE
+    from ocio_codegen.oracle import GPU_TOLERANCE
 
     provider = os.environ.get(GPU_PROVIDER_VARIABLE) or None
     try:

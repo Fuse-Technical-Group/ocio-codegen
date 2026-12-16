@@ -23,11 +23,10 @@ that has to be acknowledged rather than as silence.
 
 import pytest
 
-from ocio_codegen import cuda
 from ocio_codegen.addressing import resolve_display_view
 from ocio_codegen.compiler import compile_processor
 from ocio_codegen.gpu_runtime import CpuFallbackError
-from ocio_codegen.oracle import verify
+from ocio_codegen.oracle import verify, verify_kernel
 
 VIEW = ("sRGB - Display", "ACES 2.0 - SDR 100 nits (Rec.709)")
 
@@ -125,5 +124,5 @@ def test_the_graph_agrees_on_the_gpu(space, rendered, gpu_graph):
 @pytest.mark.usefixtures("cuda_runtime")
 @pytest.mark.parametrize("space", LOG_SPACES)
 def test_the_kernel_agrees(space, rendered):
-    result = cuda.verify(rendered(space))
+    result = verify_kernel(rendered(space))
     assert result.ok, str(result)

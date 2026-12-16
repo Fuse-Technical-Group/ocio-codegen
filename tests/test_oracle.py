@@ -15,7 +15,6 @@ import pytest
 
 from ocio_codegen import emitters
 from ocio_codegen.addressing import resolve_colorspaces
-from ocio_codegen.builder import CHANNELS
 from ocio_codegen.oracle import (
     OPTIMIZATION_FLAGS,
     TOLERANCE,
@@ -24,6 +23,7 @@ from ocio_codegen.oracle import (
     lattice,
     reference_band,
 )
+from ocio_codegen.transpiler import CHANNELS
 
 EXTREMES = [-65504.0, -100.0, 100.0, 1000.0, 65504.0]
 NEAR_ZERO = [-1e-3, -1e-6, 0.0, 1e-9, 1e-6, 1e-3]

@@ -13,7 +13,7 @@ import numpy as np
 import PyOpenColorIO as OCIO
 import pytest
 
-from ocio_codegen import compile_colorspaces, compile_display_view, cuda
+from ocio_codegen import compile_colorspaces, compile_display_view, cuda, transpiler
 from ocio_codegen.addressing import (
     EXPOSURE_KEY,
     resolve_colorspaces,
@@ -22,7 +22,7 @@ from ocio_codegen.addressing import (
 from ocio_codegen.builder import parameters
 from ocio_codegen.compiler import compile_processor, op_names
 from ocio_codegen.emitters import CONTRAST, EXPOSURE, GAMMA
-from ocio_codegen.oracle import cpu_reference, lattice, run_graph, verify
+from ocio_codegen.oracle import cpu_reference, lattice, run_graph, verify, verify_kernel
 
 #: Scene-linear into the ACES 2.0 SDR render: the transform an exposed picture
 #: is put on a monitor with.
@@ -189,13 +189,13 @@ class TestKernelSource:
         """The exposure arrives by value, so a consumer launching the plain
         entry on an exposed kernel fails to find it rather than running it
         with an argument missing."""
-        source = cuda.kernel_source(exposed)
+        source = transpiler.kernel_source(exposed)
         assert "apply_exp_f32" in source
         assert "apply_exp_f16" in source
         assert "void apply_f32(" not in source
 
     def test_the_exposure_is_in_the_header(self, exposed):
-        assert f"// {EXPOSURE_KEY}: " in cuda.kernel_source(exposed)
+        assert f"// {EXPOSURE_KEY}: " in transpiler.kernel_source(exposed)
 
     def test_an_exposed_grade_takes_both_arguments(self, config, config_uri):
         """The exposure leads the grade, so the kernel names both."""
@@ -208,23 +208,23 @@ class TestKernelSource:
             grade="ASC",
             exposure=True,
         )
-        source = cuda.kernel_source(both)
+        source = transpiler.kernel_source(both)
         assert "apply_exp_cdl_f32" in source
         assert "void apply_cdl_f32(" not in source
 
     def test_compiles_without_a_device(self, exposed):
-        cuda.compile_ptx(cuda.kernel_source(exposed), "compute_75")
+        cuda.compile_ptx(transpiler.kernel_source(exposed), "compute_75")
 
 
 @pytest.mark.usefixtures("cuda_runtime")
 class TestKernel:
     @pytest.mark.parametrize("stops", SETTINGS)
     def test_the_kernel_tracks_ocio_across_the_exposure(self, exposed, stops):
-        result = cuda.verify(exposed, exposure=stops)
+        result = verify_kernel(exposed, exposure=stops)
         assert result.ok, str(result)
 
     def test_an_exposure_moves_the_picture(self, exposed_pair):
-        source = cuda.kernel_source(exposed_pair)
+        source = transpiler.kernel_source(exposed_pair)
         samples = lattice(exposed_pair.processor)
         identity = cuda.run_kernel(source, samples, exposure=0.0)
         brighter = cuda.run_kernel(source, samples, exposure=1.0)
@@ -245,7 +245,7 @@ class TestKernel:
         grade = Grade(
             slope=(1.1, 1.0, 0.9), offset=(0.01, 0.0, -0.01), power=(1.0, 1.0, 1.0)
         )
-        result = cuda.verify(both, grade=grade, exposure=-1.5)
+        result = verify_kernel(both, grade=grade, exposure=-1.5)
         assert result.ok, str(result)
 
     def test_the_half_entry_tracks_the_float_one(self, config, config_uri):
@@ -255,7 +255,7 @@ class TestKernel:
         view = resolve_display_view(
             config, DISPLAY, VIEW, src=SOURCE, uri=config_uri, exposure=True
         )
-        source = cuda.kernel_source(view)
+        source = transpiler.kernel_source(view)
         samples = lattice(view.processor)
         f32 = cuda.run_kernel(source, samples, exposure=1.0)
         f16 = cuda.run_kernel(source, samples, precision="f16", exposure=1.0)
@@ -265,12 +265,12 @@ class TestKernel:
     def test_an_exposed_kernel_needs_its_exposure(self, exposed_pair):
         with pytest.raises(ValueError, match="exposure"):
             cuda.run_kernel(
-                cuda.kernel_source(exposed_pair), lattice(exposed_pair.processor)
+                transpiler.kernel_source(exposed_pair), lattice(exposed_pair.processor)
             )
 
     def test_a_plain_kernel_takes_no_exposure(self, config, config_uri):
         plain = resolve_colorspaces(config, SOURCE, LINEAR, uri=config_uri)
         with pytest.raises(ValueError, match="exposure"):
             cuda.run_kernel(
-                cuda.kernel_source(plain), lattice(plain.processor), exposure=1.0
+                transpiler.kernel_source(plain), lattice(plain.processor), exposure=1.0
             )
