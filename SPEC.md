@@ -161,6 +161,8 @@ transpiler refuses by name:
 - a uniform holding an array, which is how OCIO passes the two curve
   families, `GradingRGBCurve` and `GradingHueCurve`
   (§spec:dynamic-properties);
+- a dynamic property of one kind in two segments of a chain, which OCIO's
+  processor for the whole chain drives as one (§spec:dynamic-properties);
 - a three-dimensional texture;
 - a texture filter other than nearest or linear, which the kernel's
   sampling does not reproduce (§spec:cuda-kernel).
@@ -335,6 +337,33 @@ apart from OCIO's optimizer (§spec:chain).
   and flags, and each becomes an argument of its own type. The two curve
   families pass arrays of control points, and are refused by name
   (§spec:op-coverage) until a consumer needs curve-based grading.
+
+**A config's property is a parameter of its segment's function.** The
+segment's shader reads the uniform only in its function, which takes it as
+a parameter, and the kernel passes the launch argument down. The argument
+keeps the uniform's name, which the segment's resource prefix keeps apart
+from every other segment's, and its place in launch order is the place of
+the conversion or view that carries it. A shader whose helper functions read
+a uniform refuses naming it, because a helper takes no parameter to pass it
+through. *Why a parameter rather than a global*: a value the consumer writes
+to device memory before a launch is an upload, and a by-value argument is
+not.
+
+**One property of a kind per chain.** OCIO drives one dynamic property of
+each kind per processor and makes any later one static. The kernel cuts the
+chain at each live step, so two segments could each carry the kind while
+the reference, the whole chain, drives one. The kernel refuses that chain
+naming the kind, rather than verify an argument the reference ignores.
+
+**Verification sets the property on a copy of the reference.** OCIO's
+processor cache shares a dynamic property between every processor it hands
+out for the same transform, so setting one on the cached reference moves it
+for every later caller. The reference at a setting is rebuilt from the
+whole chain's ops with the property's value changed, through a config with
+the processor cache off, and the kernel's arguments are read off the
+uniforms OCIO's shader for that reference carries. A grading property's
+uniforms are values OCIO derives from the grade, so reading them back holds
+the kernel to OCIO's derivation rather than to one written here.
 
 **The reference bounds what a sweep can establish.** OCIO's
 `ExposureContrast` renderer uses an approximate power that
