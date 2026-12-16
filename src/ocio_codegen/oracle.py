@@ -24,6 +24,7 @@ import PyOpenColorIO as OCIO
 from ocio_codegen import cuda, emitters, transpiler
 from ocio_codegen.addressing import (
     CDL,
+    CONFIG_PROPERTIES,
     OPTIMIZATION_FLAGS,
     Chain,
     Exposure,
@@ -505,47 +506,6 @@ def checked_settings(chain: Chain) -> list[tuple | None]:
     ]
 
 
-#: The settings each config property is held at beside the config's value
-#: (§spec:dynamic-properties): two stops either way, contrast and gamma either
-#: side of one, and a grade moving every knob a style reads. A grading
-#: property's setting depends on the op's style, so it is built from it.
-PROPERTY_CHECKS: dict[str, tuple] = {
-    "EXPOSURE": (2.0, -2.0),
-    "CONTRAST": (1.25, 0.8),
-    "GAMMA": (1.2, 0.85),
-    "GRADING_PRIMARY": (
-        lambda style: _primary(style, contrast=1.1, gamma=0.9, saturation=1.2),
-        lambda style: _primary(style, contrast=0.9, gamma=1.15, saturation=0.8),
-    ),
-    "GRADING_TONE": (
-        lambda style: _tone(style, midtones=1.2, contrast=1.1),
-        lambda style: _tone(style, midtones=0.85, contrast=0.9),
-    ),
-}
-
-
-def _primary(style, *, contrast: float, gamma: float, saturation: float):
-    """Returns a `GradingPrimary` in ``style`` off its identity, with every
-    channel different."""
-    value = OCIO.GradingPrimary(style)
-    value.contrast = OCIO.GradingRGBM(contrast, 1.0, 1.0 / contrast, 1.0)
-    value.gamma = OCIO.GradingRGBM(gamma, 1.0, 1.0 / gamma, 1.0)
-    value.saturation = saturation
-    return value
-
-
-def _tone(style, *, midtones: float, contrast: float):
-    """Returns a `GradingTone` in ``style`` with its midtones moved per
-    channel and its s-contrast off one."""
-    value = OCIO.GradingTone(style)
-    middle = value.midtones
-    value.midtones = OCIO.GradingRGBMSW(
-        midtones, 1.0, 2.0 - midtones, 1.0, middle.start, middle.width
-    )
-    value.scontrast = contrast
-    return value
-
-
 def _cycled(values: Sequence, k: int):
     """Returns the ``k``-th of ``values``, cycling, so a knob with fewer
     checks than another repeats its own rather than running out."""
@@ -557,8 +517,9 @@ def checks(resolved: Resolved, kernel: transpiler.Kernel) -> list[tuple | None]:
     them. The first, ``None``, holds the live steps and the properties where
     the chain and the config author them. Each after it holds one setting per
     argument of ``kernel``, moving every live step, as `checked_settings`
-    does, and every property the processor carries dynamic off it at once; a
-    property no op carries dynamic stays at the config's value, ``None``."""
+    does, and every property the processor carries dynamic off it at once,
+    as `addressing.ConfigProperty.checks` lists them; a property no op
+    carries dynamic stays at the config's value, ``None``."""
     steps = checked_settings(resolved.chain)
     held = {}
     for kind in dict.fromkeys(a.step for a in kernel.arguments if a.from_config):
@@ -566,7 +527,7 @@ def checks(resolved: Resolved, kernel: transpiler.Kernel) -> list[tuple | None]:
         if carrier is not None:
             held[kind] = [
                 value(carrier.getStyle()) if callable(value) else value
-                for value in PROPERTY_CHECKS[kind]
+                for value in CONFIG_PROPERTIES[kind].checks
             ]
     # `checked_settings` lists a live step's setting at its place among the
     # chain's live steps, which is its argument's among the steps' arguments.

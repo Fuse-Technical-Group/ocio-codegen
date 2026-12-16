@@ -19,7 +19,6 @@ import pytest
 from ocio_codegen import compile_chain, compile_colorspaces, cuda, transpiler
 from ocio_codegen.addressing import (
     CDL,
-    CONFIG_PROPERTIES,
     Chain,
     Conversion,
     Exposure,
@@ -88,9 +87,6 @@ class TestRecord:
         kernel = compile_colorspaces("linear", "neutral", config=config_path)
         (argument,) = kernel.arguments
         assert (argument.step, argument.default) == ("EXPOSURE", (0.0,))
-
-    def test_every_config_property_has_a_path_in_the_kernel(self):
-        assert set(transpiler._PROPERTIES) == set(CONFIG_PROPERTIES)
 
     def test_the_entry_points_are_named_apart(self, exposed):
         assert exposed.entry("f32") == "apply_exposure_f32"

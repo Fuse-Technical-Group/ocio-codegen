@@ -101,31 +101,99 @@ EXPOSURE_STYLES = {"linear": OCIO.EXPOSURE_CONTRAST_LINEAR}
 @dataclasses.dataclass(frozen=True)
 class ConfigProperty:
     """A property a config may declare dynamic, which the kernel takes as
-    arguments (§spec:dynamic-properties): the transform that carries it, the
-    method asking whether it is dynamic there, and the one setting it."""
+    arguments (§spec:dynamic-properties).
+
+    ``transform`` carries it, ``dynamic`` names the method asking whether it
+    is dynamic there, and ``setter`` the one setting it. ``tag`` is what it
+    adds to a kernel's entry point names, and ``uniform`` the start of its
+    uniforms' names after the resource prefix, which is how a uniform is
+    told to belong to it. ``checks`` are the settings verification holds it
+    at beside the config's value, each a value or, where the setting depends
+    on the op's style, a function of the style.
+    """
 
     transform: type
     dynamic: str
     setter: str
+    tag: str
+    uniform: str
+    checks: tuple
+
+
+def _primary(style, *, contrast: float, gamma: float, saturation: float):
+    """Returns a `GradingPrimary` in ``style`` off its identity, with every
+    channel different."""
+    value = OCIO.GradingPrimary(style)
+    value.contrast = OCIO.GradingRGBM(contrast, 1.0, 1.0 / contrast, 1.0)
+    value.gamma = OCIO.GradingRGBM(gamma, 1.0, 1.0 / gamma, 1.0)
+    value.saturation = saturation
+    return value
+
+
+def _tone(style, *, midtones: float, contrast: float):
+    """Returns a `GradingTone` in ``style`` with its midtones moved per
+    channel and its s-contrast off one."""
+    value = OCIO.GradingTone(style)
+    middle = value.midtones
+    value.midtones = OCIO.GradingRGBMSW(
+        midtones, 1.0, 2.0 - midtones, 1.0, middle.start, middle.width
+    )
+    value.scontrast = contrast
+    return value
 
 
 #: The dynamic properties the kernel takes, by OCIO's ``DynamicPropertyType``
 #: name. The two curve families are absent: OCIO passes them as arrays, which
-#: the kernel refuses (§spec:op-coverage).
+#: the kernel refuses (§spec:op-coverage). Each is checked two stops either
+#: way, contrast and gamma either side of one, and a grade moving every knob
+#: a style reads.
 CONFIG_PROPERTIES = {
     "EXPOSURE": ConfigProperty(
-        OCIO.ExposureContrastTransform, "isExposureDynamic", "setExposure"
+        OCIO.ExposureContrastTransform,
+        "isExposureDynamic",
+        "setExposure",
+        tag="exposure",
+        uniform="exposure_contrast_exposureVal",
+        checks=(2.0, -2.0),
     ),
     "CONTRAST": ConfigProperty(
-        OCIO.ExposureContrastTransform, "isContrastDynamic", "setContrast"
+        OCIO.ExposureContrastTransform,
+        "isContrastDynamic",
+        "setContrast",
+        tag="contrast",
+        uniform="exposure_contrast_contrastVal",
+        checks=(1.25, 0.8),
     ),
     "GAMMA": ConfigProperty(
-        OCIO.ExposureContrastTransform, "isGammaDynamic", "setGamma"
+        OCIO.ExposureContrastTransform,
+        "isGammaDynamic",
+        "setGamma",
+        tag="gamma",
+        uniform="exposure_contrast_gammaVal",
+        checks=(1.2, 0.85),
     ),
     "GRADING_PRIMARY": ConfigProperty(
-        OCIO.GradingPrimaryTransform, "isDynamic", "setValue"
+        OCIO.GradingPrimaryTransform,
+        "isDynamic",
+        "setValue",
+        tag="primary",
+        uniform="grading_primary_",
+        checks=(
+            lambda style: _primary(style, contrast=1.1, gamma=0.9, saturation=1.2),
+            lambda style: _primary(style, contrast=0.9, gamma=1.15, saturation=0.8),
+        ),
     ),
-    "GRADING_TONE": ConfigProperty(OCIO.GradingToneTransform, "isDynamic", "setValue"),
+    "GRADING_TONE": ConfigProperty(
+        OCIO.GradingToneTransform,
+        "isDynamic",
+        "setValue",
+        tag="tone",
+        uniform="grading_tone_",
+        checks=(
+            lambda style: _tone(style, midtones=1.2, contrast=1.1),
+            lambda style: _tone(style, midtones=0.85, contrast=0.9),
+        ),
+    ),
 }
 
 

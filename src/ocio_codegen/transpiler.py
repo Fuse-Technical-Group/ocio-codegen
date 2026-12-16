@@ -32,6 +32,7 @@ import PyOpenColorIO as OCIO
 
 from ocio_codegen import __version__
 from ocio_codegen.addressing import (
+    CONFIG_PROPERTIES,
     GRADE_STYLES,
     IDENTITY_GRADE,
     LIVE_STEPS,
@@ -442,7 +443,7 @@ class Argument:
     def from_config(self) -> bool:
         """Returns whether the argument is a property the config declares
         dynamic, rather than a live step's."""
-        return self.step not in _STEPS
+        return self.step in CONFIG_PROPERTIES
 
     def __str__(self) -> str:
         """Returns the argument as a header line lists it."""
@@ -534,14 +535,16 @@ def _entry_name(precision: str, arguments: tuple[Argument, ...]) -> str:
     ``precision``. Each changes the name, so a consumer launching an entry
     with its arguments missing fails to find it. A property passes several
     uniforms, and tags the name once."""
-    sources = dict.fromkeys((a.step, a.position) for a in arguments)
-    return "_".join(["apply", *(_tag(step) for step, _ in sources), precision])
+    sources = {(a.step, a.position): a for a in arguments}
+    return "_".join(["apply", *(_tag(a) for a in sources.values()), precision])
 
 
-def _tag(step: str) -> str:
-    """Returns the tag a live step's kind, or a property's, adds to an entry
-    point's name."""
-    return _PROPERTIES[step].tag if step in _PROPERTIES else _STEPS[step].tag
+def _tag(argument: Argument) -> str:
+    """Returns the tag ``argument``'s live step kind, or its property's, adds
+    to an entry point's name."""
+    if argument.from_config:
+        return CONFIG_PROPERTIES[argument.step].tag
+    return _STEPS[argument.step].tag
 
 
 def _grade_values(grade: Grade) -> tuple[float, ...]:
@@ -644,27 +647,6 @@ def argument_values(argument: Argument, value: Any) -> tuple[float, ...]:
     return tuple(float(v != 0.0) for v in values) if argument.type == "bool" else values
 
 
-@dataclasses.dataclass(frozen=True)
-class _Property:
-    """How one kind of config property reaches the source: the tag it adds to
-    the entry points' names, and the start of its uniforms' names after the
-    resource prefix, which is how a uniform is told to belong to it."""
-
-    tag: str
-    uniform: str
-
-
-#: Every property a config may declare dynamic that the kernel takes, keyed by
-#: `Argument.step`, which is its `addressing.CONFIG_PROPERTIES` kind.
-_PROPERTIES = {
-    "EXPOSURE": _Property("exposure", "exposure_contrast_exposureVal"),
-    "CONTRAST": _Property("contrast", "exposure_contrast_contrastVal"),
-    "GAMMA": _Property("gamma", "exposure_contrast_gammaVal"),
-    "GRADING_PRIMARY": _Property("primary", "grading_primary_"),
-    "GRADING_TONE": _Property("tone", "grading_tone_"),
-}
-
-
 def _float32(value: float) -> float:
     """Returns ``value`` as the float32 a uniform carries. OCIO passes an
     unbounded clamp as the largest double, which float32 holds as infinity,
@@ -688,8 +670,8 @@ _WIDTHS = {"float": 1, "vec3": 3, "bool": 1}
 def _property_of(name: str) -> tuple[str, str] | None:
     """Returns the kind of property a uniform named ``name`` belongs to and
     the name without its resource prefix, or ``None`` for a uniform no kind
-    in `_PROPERTIES` claims."""
-    for kind, recipe in _PROPERTIES.items():
+    in `addressing.CONFIG_PROPERTIES` claims."""
+    for kind, recipe in CONFIG_PROPERTIES.items():
         start = name.find(f"_{recipe.uniform}")
         if start >= 0:
             return kind, name[start + 1 :]
