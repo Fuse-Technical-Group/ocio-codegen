@@ -23,28 +23,6 @@ setting. A chain with a `GradingPrimary` step compiles, verifies, and
 lists its brightness, contrast, gamma and saturation as arguments. A
 `GradingRGBCurve` step is refused, naming its array uniform.
 
-## Kernel-only compiler §road:kernel-only
-
-The compiler emits the kernel alone, and the ONNX graph, its executors and
-its workarounds are removed (§spec:execution-model).
-
-### Remove the graph §road:remove-graph
-
-Delete `emitters.py`, `aces2.py`, `builder.py`, `compiler.py` and
-`gpu_runtime.py`, their tests, the `onnx`, `onnxruntime`, `bench` and
-`bench-rtx` dependencies and extras in `pyproject.toml`, the provider jobs
-in `.github/workflows/gpu.yml`, and the README's graph sections and cost
-rows (§spec:execution-model). The oracle's op breakpoints and the public
-`verify`, which holds a graph, move to the kernel side first
-(§spec:architecture).
-
-**Verify:** `ocio-codegen compile --onnx` is an unknown option.
-`ocio-codegen verify` on a GPU reports 159 verified, 0 refused, 0 failed
-against the pinned config, and `census` names no refused transform.
-`ocio-codegen bench --output cost.md` writes one kernel row per transform.
-`uv tree` shows no `onnx` or `onnxruntime`. The `gpu` workflow runs one
-job, and the CPU-only `quality` job compiles all 159 kernels.
-
 ## Unclamped CDL step §road:unclamped-grade
 
 The `NO_CLAMP` style for a CDL step (§spec:graded-render): hold the kernel
@@ -64,8 +42,7 @@ runnable by anyone (§spec:problem-statement).
 
 Package for PyPI with `opencolorio` as the one runtime dependency and the
 CUDA bindings as an extra, and pin the OCIO version range the coverage was
-measured against, in `pyproject.toml` (§spec:op-coverage). Depends on
-§road:remove-graph.
+measured against, in `pyproject.toml` (§spec:op-coverage).
 
 ### Coverage report §road:coverage-report
 
