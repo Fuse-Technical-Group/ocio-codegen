@@ -48,14 +48,14 @@ world.
 | Dependencies point inward | core modules never import the CLI | review |
 | Replaceable boundaries | one lazy import site per execution API | review |
 | Isolated side effects | transpiling works on the shader text and tables OCIO hands over, as plain values | review |
-| Explicit domain | frozen dataclasses: `Resolved`, `Grade`, `Tolerance`, `Comparison`, `Census`, and the kernel record (§spec:cuda-kernel) | review |
+| Explicit domain | frozen dataclasses: `Resolved`, `Grade`, `Tolerance`, `Comparison`, `Census`, the chain and its steps (§spec:chain), and the kernel record (§spec:cuda-kernel) | review |
 | One source of truth | the transpiler's refusal alone decides what compiles (§spec:op-coverage) | review |
 | Grouped by reason to change | a module per concern: addressing, oracle, CUDA, census, bench | review |
 | Explicit wiring | the CLI and the public API resolve a request and pass it down | review |
 
 **Entry points**: the `ocio-codegen` command (`compile`, `verify`, `census`,
-`bench`) and the public API (`compile_colorspaces`, `compile_display_view`,
-`verify`).
+`bench`) and the public API (`compile_chain`, `compile_colorspaces`,
+`compile_display_view`, `verify`).
 
 **External systems**: OCIO, read through `addressing` for configs and
 processors; the CUDA driver and NVRTC, through `cuda`; the filesystem,
@@ -162,8 +162,9 @@ channel turn it into NaN (§spec:architecture, OpenColorIO issue #166).
 The kernel covers what OCIO's GPU renderer covers, less what the
 transpiler refuses by name:
 
-- a uniform that is not a scalar, which is how OCIO passes the four
-  curve-shaped `GRADING_*` families (§spec:dynamic-properties);
+- a uniform holding an array, which is how OCIO passes the two curve
+  families, `GradingRGBCurve` and `GradingHueCurve`
+  (§spec:dynamic-properties);
 - a three-dimensional texture;
 - a texture filter other than nearest or linear, which the kernel's
   sampling does not reproduce (§spec:cuda-kernel).
@@ -305,37 +306,39 @@ asserting is that the finite kind occurred at all.
 ## Dynamic properties §spec:dynamic-properties
 *Status: not started*
 
-A property the config declares dynamic varies per frame without
-recompiling. This is what a baked LUT cannot do.
+A live property varies per frame without recompiling, which a baked LUT
+cannot do. The kernel takes each one as a by-value launch argument, so a
+consumer changes it between launches with nothing to upload and nothing to
+recompile. Properties are live from two sources:
 
-- OCIO passes a declared-dynamic `EXPOSURE`, `CONTRAST` or `GAMMA` to its
-  shader as a scalar uniform. The kernel takes each one as a by-value
-  float argument, so a consumer changes it between launches with nothing
-  to upload and nothing to recompile.
-- The kernel record lists those arguments in launch order, each with its
-  property name and the config's value as its default (§spec:cuda-kernel).
-- A kernel taking a config's properties publishes entry points named apart
-  from the plain ones, so a consumer launching it without the arguments
-  fails to find the entry rather than reading arguments it never passed.
-- The four curve-shaped `GRADING_*` families arrive as uniforms that are
-  not scalars, and are refused by name (§spec:op-coverage) until a consumer
-  needs curve-based grading rather than CDL.
+- **A grading step in the chain.** A step the consumer places as a CDL, an
+  `ExposureContrast`, a `GradingPrimary` or a `GradingTone` is live, every
+  property of it, at the value the step authors (§spec:chain).
+- **A property the config declares dynamic.** OCIO passes it to its shader
+  as a uniform, and the kernel takes the uniform as an argument at the
+  config's value. This is OCIO's own rule: at most one of each type per
+  processor, and a property the config leaves static is a literal in the
+  shader and in the kernel.
 
-**OCIO's declaration decides what is live.** A property is live exactly
-when OCIO's renderer makes it a uniform, which is when the config declares
-it dynamic, at most one of each type per processor. A property the config
-leaves static is a literal in the shader, and in the kernel. A CDL in the
-config is always static, because OCIO defines no dynamic property for one,
-so a live CDL is the graded render's argument (§spec:graded-render). *Why
-the declaration rather than the value*: the kernel is OCIO's shader, and a
-knob OCIO did not make a uniform has no place in it to attach. Deciding
-liveness by value meant emitting each op independently of OCIO's renderer,
-which is the graph this compiler no longer emits (§spec:execution-model).
+A CDL inside a config's definitions is always a literal, because OCIO
+defines no dynamic property for one. A consumer who wants it live places it
+as a step instead. *Why steps decide rather than every grading op in the
+config*: the config's definitions are OCIO's to optimize, and OCIO removes
+an op at its identity before the compiler sees it, so a rule reaching into
+them would lose exactly the neutral template grade a consumer means to
+drive. A step stays live at its identity, because the compiler holds it
+apart from OCIO's optimizer (§spec:chain).
 
-A declared property at its identity survives OCIO's optimizer, because OCIO
-keeps a declared-dynamic op through the identity removal. So a template
-config whose exposure starts at 0 stays live when its author declared it
-dynamic, which OCIO's config syntax spells by *omitting* the value.
+- The kernel record lists the live arguments in launch order, each with
+  the step or property it belongs to, its name, and its default
+  (§spec:cuda-kernel).
+- A kernel with live arguments publishes entry points named apart from a
+  plain kernel's, so a consumer launching it without the arguments fails
+  to find the entry rather than reading arguments it never passed.
+- `GradingPrimary` and `GradingTone` pass scalars, three-component values
+  and flags, and each becomes an argument of its own type. The two curve
+  families pass arrays of control points, and are refused by name
+  (§spec:op-coverage) until a consumer needs curve-based grading.
 
 **The reference bounds what a sweep can establish.** OCIO's
 `ExposureContrast` renderer uses an approximate power that
@@ -379,17 +382,16 @@ launches it on the stream its tensors already occupy; execution in
 production stays the consumer's concern (§spec:non-goals), and the compiler
 executes a kernel only to verify or measure it.
 
-**The kernel record is the compiled transform.** `compile_colorspaces` and
-`compile_display_view` return it, and `compile --cuda` writes its source.
-It carries:
+**The kernel record is the compiled chain.** `compile_chain` returns it,
+as do `compile_colorspaces` and `compile_display_view` for a one-step
+chain, and `compile --cuda` writes its source. It carries:
 
 - the `.cu` source;
-- the source and target the request resolved to, as separate names;
+- the chain's source and target, as separate names;
+- the chain's steps;
 - the config's name and URI, the target's encoding, and the OCIO version;
-- the grade style and the exposure, where the request leads with them;
 - each entry point's name, by precision, and its live arguments in launch
-  order, each with its name and default (§spec:graded-render,
-  §spec:exposed-render, §spec:dynamic-properties);
+  order (§spec:dynamic-properties);
 - the name of the per-pixel device function, so a consumer compiling the
   source into a kernel of its own calls the transform per pixel, without a
   launch of its own.
@@ -397,11 +399,11 @@ It carries:
 *Why a record*: a consumer stores the source and launches it, and needs the
 rest to place it — what it converts between, which entry to launch and with
 what. Reading those off the source text would make a comment an interface.
-The source's header comment carries the same keys, under the `ocio2onnx.`
-prefix, so a file stored long before it runs still says what it was
-compiled from. The prefix is an artifact format rather than the package
-name, and changes only with a format version, so a file emitted before a
-rename stays readable.
+The source's header comment carries the same facts under keys prefixed
+`ocio_codegen.`, so a file stored long before it runs still says what it
+was compiled from. *Why the package name*: the record, not the comment, is
+the interface a consumer reads, so nothing parses the prefix, and the
+artifact's provenance names the tool that wrote it.
 
 **Entry points are planar.** `apply_f32` and `apply_f16` take the input
 plane, the output plane and the pixel count, with the frame laid out as all
@@ -464,82 +466,96 @@ The command reproduces the measurement wherever the consumer runs; the
 README quotes one run and names its machine. *Why not timed in CI*: the
 hosted runners have no GPU (§spec:verification).
 
-## Graded render §spec:graded-render
-*Status: complete*
+## Chain §spec:chain
+*Status: not started*
+
+A pipeline's color is rarely one conversion. A camera's look is graded in
+the camera's log encoding, an operator trims exposure in scene-linear
+light, and a display view renders the result. A request is therefore an
+ordered chain of steps, compiled into one kernel:
+
+```text
+CDL (live)                                  the camera's look, in its log encoding
+Log3G10 REDWideGamutRGB -> ACEScg           a conversion the config defines
+exposure (live)                             a trim in scene-linear light
+ACEScg -> sRGB - Display / ACES 2.0 SDR     a view the config defines
+```
+
+- A step is a conversion between two color spaces, a display and view
+  rendered from a color space, or a grading op (§spec:dynamic-properties).
+- Each step meets the next in one color space. A conversion or view that
+  starts in a space other than the one the chain is in refuses, naming
+  both. A grading step runs in the space the chain is in where it stands.
+- The chain's source is its first space, and its target its last space or
+  display.
+- A conversion and a view are a one-step chain, so `--from`/`--to` and
+  `--display`/`--view` keep their short form, and a chain file names
+  anything longer.
+- The config is not changed. Each step names its definitions, so the
+  config stays the authority for what each conversion and view is.
+
+**The kernel is cut at each live step.** The definitions between two
+grading steps run as one segment, and each segment is OCIO's shader for
+it, so OCIO optimizes within a segment and never across a live step. The
+kernel calls the segments and the grading steps in the chain's order, in
+one launch and one pass over the frame. *Why cut rather than hand OCIO the
+whole chain*: OCIO folds a grading op at its identity into nothing, and
+bakes any other setting into the op, so a step handed to OCIO leaves no
+knob to attach. Cut out, the step keeps its arguments at every setting.
+The cost of the cut is a few arithmetic operations per pixel, which OCIO
+would otherwise have merged across the step, beside a frame's memory
+traffic.
+
+**Verification holds the kernel across every knob's range.** The reference
+is OCIO's processor for the whole chain as a group transform, with each
+grading step at the same setting the kernel is launched with. The kernel
+is held at each step's default and at settings off it, at the tolerance
+§spec:verification states. *Why the whole chain as the reference*: the
+kernel's cuts are the compiler's choice, so they are what verification
+has to catch, and a reference cut the same way would share their mistakes.
+
+*Why a chain rather than flags that lead a transform with a grade*: a flag
+can only place its op at the front, in the source's encoding. An exposure
+there multiplies a camera's log code values, which is not an exposure, so
+a consumer needing one in scene-linear light ran a second transform, at a
+second pass over the frame. A chain places each step where its arithmetic
+means what it says. *Rejected*: editing or layering the config to place
+the grade, which works with OCIO's own tools but makes every pipeline
+author a config to get a knob the request can state.
+
+### CDL step §spec:graded-render
 
 A camera's look travels beside its pictures as an ASC CDL that changes while
-the camera rolls, and the consumer applies it in the camera's log encoding
-ahead of the display render. A render request may therefore name a grade
-style, and the kernel leads the render with a live CDL in the request's
-source space, taken as one by-value argument.
+the camera rolls, and belongs in the camera's log encoding, ahead of the
+conversion out of it. A CDL step takes ten floats — slope, offset, and power
+per channel, then saturation — with the saturation weights OCIO's own CDL
+carries, so a consumer changes the grade between frames with nothing to
+upload and nothing to recompile.
 
-**The grade is not part of the processor.** OCIO folds a CDL at its identity
-into nothing, or into a `Range` for the clamping style, and bakes any other
-setting into the op. Neither leaves a knob to attach. So the request names the
-style rather than a transform, the resolved processor carries the render
-alone, and the kernel applies the CDL ahead of it with the saturation
-weights OCIO's own CDL carries.
-
-**The kernel takes the grade by value.** Ten floats — slope, offset, and power
-per channel, then saturation — ride the launch, so a consumer changes the
-grade between frames with nothing to upload and nothing to recompile. The
-graded entry points are named apart from the plain ones (`apply_cdl_f32`,
-`apply_cdl_f16`), so a consumer launching a graded kernel as a plain one fails
-to find the entry rather than reading an argument it never passed. The kernel
-records the style under the `grade` metadata key.
-
-**Verification holds the kernel across the knob's range.** A graded kernel
-agrees with OCIO's processor led by the same CDL at the same setting, for
-several settings including the identity (§spec:verification).
-
-**`ASC` is the one style offered.** It holds the graded picture in the unit
+`ASC` is the one style offered. It holds the graded picture in the unit
 interval, which keeps the render inside its finite range. At its identity
 OCIO removes an unclamped CDL outright, while the kernel's saturation step
 `luma + 1 * (x - luma)` rounds wherever channels differ by orders of
 magnitude, so the unclamped style waits on holding the kernel against OCIO
 there (§road:unclamped-grade).
 
-## Exposed render §spec:exposed-render
-*Status: complete*
+### Exposure step §spec:exposed-render
 
 An operator adjusting a picture's brightness for the room, or a show placing
 scene white at a chosen luminance on a display it photographs, scales
-scene-linear light ahead of the render while the picture plays. A request
-names an exposure, and the kernel leads the requested transform with OCIO's
-`ExposureContrast` in its linear style, taking the exposure in stops as a
-by-value argument.
+scene-linear light while the picture plays. An exposure step is OCIO's
+`ExposureContrast` in its linear style, taking the exposure in stops, with
+its contrast and gamma at their identity.
 
-- A request for any pair of spaces names an exposure, a same-space request
-  included, so a consumer places one gain ahead of several renders.
-- At an exposure of 0 the exposed kernel agrees with the unexposed
-  transform, and at `e` stops it agrees with OCIO's processor led by the same
-  exposure, at the verification tolerance (§spec:verification).
+- At an exposure of 0 the step is the identity, and at `e` stops it agrees
+  with OCIO's processor led by the same exposure.
 - Scene-linear values above 1.0 pass through the gain unclamped.
-- The exposed entry points are named apart (`apply_exp_*`, and
-  `apply_exp_cdl_*` led by both), so a consumer changes the exposure
-  between launches with nothing to upload, and a launch missing the
-  argument fails to find the entry.
-- The kernel records the exposure under the `exposure` metadata key.
-- A transform already carrying its own `ExposureContrast` refuses an
-  exposure, because the two would contend for one property.
-- The exposure leads any grade as well as the render, so a graded render
-  takes both.
-
-`compile --exposure` holds the kernel at 0 and at ±2.5 stops before writing
-it, and `verify --exposure` holds every transform in the config at the same
-settings.
-
-**The exposure is not part of the processor.** OCIO folds an exposure at its
-identity into nothing and bakes any other setting into the op, as it does a
-CDL (§spec:graded-render). So the request names the exposure rather than a
-transform, and the resolved processor carries the render alone.
 
 *Why the linear style*: the gain applies to scene-linear light, where 2^e
 stops is the photometric meaning of exposure, and only the linear style
-multiplies by it with no curve. *Rejected*: the graded render's CDL slope,
-which carries the same gain but in the `ASC` style clamps to the unit
-interval and discards every highlight above scene white
-(§road:unclamped-grade).
+multiplies by it with no curve. *Rejected*: the CDL step's slope, which
+carries the same gain but in the `ASC` style clamps to the unit interval
+and discards every highlight above scene white (§road:unclamped-grade).
 
 ## Further compute targets §spec:compute-targets
 *Status: not started*
