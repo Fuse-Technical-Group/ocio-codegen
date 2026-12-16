@@ -28,22 +28,10 @@ lists its brightness, contrast, gamma and saturation as arguments. A
 The compiler emits the kernel alone, and the ONNX graph, its executors and
 its workarounds are removed (§spec:execution-model).
 
-### Verify and census the kernel alone §road:kernel-verification
-
-`verify` sweeps the kernel against the oracle, `census` reports the ops
-OCIO runs and the transpiler's verdict per transform, and the tests that
-hold a graph on the CPU or on a GPU provider move to the kernel, including
-`tests/test_log_views.py`, in `cli.py`, `census.py`, `oracle.py` and
-`tests/` (§spec:verification, §spec:op-coverage). Blocked — consumers
-still take the graph's metadata and its fallback for a config's dynamic properties. Unblocked when
-a release carrying the chain and a config's dynamic properties as kernel
-arguments has replaced the graph for them.
-
 ### Bench the kernel alone §road:kernel-bench
 
 `bench` times the kernel per transform and reports the CUDA driver, NVRTC
 and OCIO versions, in `bench.py` and `cli.py` (§spec:artifact-cost).
-Depends on §road:kernel-verification.
 
 ### Remove the graph §road:remove-graph
 
@@ -51,7 +39,9 @@ Delete `emitters.py`, `aces2.py`, `builder.py`, `compiler.py` and
 `gpu_runtime.py`, their tests, the `onnx`, `onnxruntime`, `bench` and
 `bench-rtx` dependencies and extras in `pyproject.toml`, the provider jobs
 in `.github/workflows/gpu.yml`, and the README's graph sections and cost
-rows (§spec:execution-model). Depends on §road:kernel-bench.
+rows (§spec:execution-model). The oracle's op breakpoints and the public
+`verify`, which holds a graph, move to the kernel side first
+(§spec:architecture). Depends on §road:kernel-bench.
 
 **Verify:** `ocio-codegen compile --onnx` is an unknown option.
 `ocio-codegen verify` on a GPU reports 159 verified, 0 refused, 0 failed

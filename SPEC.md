@@ -75,6 +75,9 @@ reads off their source. No baseline of known violations exists.
   that live only in that code — the emitter registry filled by decorators
   at import, `emitters` at 2,500 lines, and the TensorRT providers running
   a live parameter at its stored default (issue #46) — retire with it.
+- The oracle's lattice reads each op's breakpoints off the graph's
+  emitters, so verifying a kernel still imports the graph's modules, and
+  removing them means moving the breakpoints first.
 - OCIO is called from several modules, so no test runs the transpiler or
   the ACES 2.0 table reader without OCIO.
 - `__version__` is set in the package root before its imports because
