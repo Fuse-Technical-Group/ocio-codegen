@@ -143,6 +143,11 @@ class Comparison:
 
     Each of the two ways to fail names a sample: ``worst`` the widest miss of
     the tolerance, ``inverted`` the first class disagreement.
+
+    ``margin`` is the widest deviation as a multiple of the tolerance at its
+    sample, the number the tolerance test reads: below one agrees.
+    ``max_abs`` and ``max_rel`` may come from different samples, so neither
+    alone says how near the bound a comparison came.
     """
 
     compared: int
@@ -153,6 +158,7 @@ class Comparison:
     max_rel: float
     worst: Worst | None
     inverted: Inverted | None = None
+    margin: float = 0.0
 
     @property
     def ok(self) -> bool:
@@ -416,13 +422,14 @@ def compare(
     relative = np.divide(deviation, np.abs(w), out=np.zeros_like(w), where=w != 0)
     bound = tolerance.bound(w)
     over = deviation > bound
+    ratio = deviation / bound
 
     def input_at(index):
         return float(samples.ravel()[index]) if samples is not None else np.nan
 
     worst = None
     if over.any():
-        k = int(np.argmax(deviation / bound))
+        k = int(np.argmax(ratio))
         worst = Worst(
             channel=channel_of(usable[k], want.shape),
             index=int(usable[k]),
@@ -454,6 +461,7 @@ def compare(
         max_rel=float(relative.max()) if relative.size else 0.0,
         worst=worst,
         inverted=inverted,
+        margin=float(ratio.max()) if ratio.size else 0.0,
     )
 
 

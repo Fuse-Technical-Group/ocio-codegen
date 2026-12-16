@@ -171,6 +171,19 @@ def test_a_failure_names_the_channel_the_input_and_both_values():
     assert "0.5" in report
 
 
+def test_the_margin_is_the_widest_deviation_over_its_bound():
+    """One number says how near the tolerance the worst sample came: its
+    deviation over the bound at that sample, which is what the test reads.
+    A large absolute miss on a large value and a large relative miss on a
+    small one are different samples, and neither maximum alone is it."""
+    want = np.array([1000.0, 1e-6, 1.0])
+    got = want + np.array([0.05, 1e-5, 2e-5])
+    result = compare(want, got)
+    # Bounds: 0.1 (relative), 2e-5 (absolute), 1e-4 (relative).
+    assert result.margin == pytest.approx(0.5)
+    assert result.ok
+
+
 def test_a_matching_pair_reports_no_failures():
     samples = lattice()
     want = np.asarray(samples, dtype=np.float64)
