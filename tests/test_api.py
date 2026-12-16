@@ -242,3 +242,4 @@ def test_a_conversion_records_the_targets_encoding(pair, encoding):
 )
 def test_a_display_view_records_the_displays_encoding(display_view, encoding):
     assert compile_display_view(*display_view).encoding == encoding
+

@@ -141,8 +141,17 @@ class TestKernelSource:
 
     def test_the_grade_is_in_the_header(self, graded):
         source = transpiler.transpile(graded).code
-        header = "// ocio_codegen.arguments: Grade g = 1 1 1 0 0 0 1 1 1 1 (cdl)\n"
+        header = (
+            "// ocio_codegen.arguments: "
+            f"Grade g = 1 1 1 0 0 0 1 1 1 1 (cdl {graded.grade})\n"
+        )
         assert header in source
+
+    def test_the_record_names_the_grade_style(self, graded):
+        """Two CDL styles clamp differently, so a stored kernel says which it
+        applies."""
+        (argument,) = transpiler.transpile(graded).arguments
+        assert argument.style == graded.grade
 
     def test_compiles_without_a_device(self, graded):
         cuda.compile_ptx(transpiler.transpile(graded).code, "compute_75")

@@ -196,7 +196,7 @@ class TestKernelSource:
         assert "void apply_f32(" not in source
 
     def test_the_exposure_is_in_the_header(self, exposed):
-        header = "// ocio_codegen.arguments: float stops = 0 (exposure)\n"
+        header = "// ocio_codegen.arguments: float stops = 0 (exposure linear)\n"
         assert header in transpiler.transpile(exposed).code
 
     def test_an_exposed_grade_takes_both_arguments(self, config, config_uri):

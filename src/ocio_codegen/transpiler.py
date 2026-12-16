@@ -30,6 +30,7 @@ import PyOpenColorIO as OCIO
 
 from ocio_codegen import __version__
 from ocio_codegen.addressing import (
+    EXPOSURE_STYLE,
     GRADE_STYLES,
     IDENTITY_GRADE,
     OPTIMIZATION_FLAGS,
@@ -403,18 +404,20 @@ class Argument:
 
     ``step`` names the live op it drives, ``type`` its C++ type in the source,
     and ``default`` the values at which the op is its identity, laid out as
-    the argument is.
+    the argument is. ``style`` is the op's style, which decides its
+    arithmetic: a CDL's in `GRADE_STYLES` clamps or does not.
     """
 
     step: str
     name: str
     type: str
     default: tuple[float, ...]
+    style: str
 
     def __str__(self) -> str:
         """Returns the argument as a header line lists it."""
         default = " ".join(f"{value:g}" for value in self.default)
-        return f"{self.type} {self.name} = {default} ({self.step})"
+        return f"{self.type} {self.name} = {default} ({self.step} {self.style})"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -485,17 +488,16 @@ def _grade_values(grade: Grade) -> tuple[float, ...]:
     return (*grade.slope, *grade.offset, *grade.power, grade.saturation)
 
 
-#: The live arguments a request can carry, in the order they lead the render
-#: (§spec:exposed-render, §spec:graded-render).
-EXPOSURE_ARGUMENT = Argument("exposure", "stops", "float", (0.0,))
-GRADE_ARGUMENT = Argument("cdl", "g", "Grade", _grade_values(IDENTITY_GRADE))
-
-
 def _arguments(resolved: Resolved) -> tuple[Argument, ...]:
-    """Returns the live arguments ``resolved`` carries, in launch order."""
-    return (EXPOSURE_ARGUMENT,) * resolved.exposure + (GRADE_ARGUMENT,) * (
-        resolved.grade is not None
-    )
+    """Returns the live arguments ``resolved`` carries, in the order they
+    lead the render (§spec:exposed-render, §spec:graded-render)."""
+    arguments = []
+    if resolved.exposure:
+        arguments.append(Argument("exposure", "stops", "float", (0.0,), EXPOSURE_STYLE))
+    if resolved.grade is not None:
+        identity = _grade_values(IDENTITY_GRADE)
+        arguments.append(Argument("cdl", "g", "Grade", identity, resolved.grade))
+    return tuple(arguments)
 
 
 def _grade_code(style: str) -> str:
@@ -585,6 +587,7 @@ def _header(resolved: Resolved, arguments: tuple[Argument, ...]) -> str:
             ),
         ]
     )
+
 
 
 def transpile(resolved: Resolved) -> Kernel:
