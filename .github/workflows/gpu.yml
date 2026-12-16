@@ -105,8 +105,8 @@ jobs:
     name: device (${{ matrix.provider || matrix.runtime }})
     env:
       RUN: uv run --locked --python 3.12 --extra ${{ matrix.runtime }} --extra dev
-      # Read by the GPU tests' fixture and the probe below; empty means the
-      # environment's preferred provider.
+      # Read by the device probe below; empty means the environment's
+      # preferred provider.
       OCIO_CODEGEN_GPU_PROVIDER: ${{ matrix.provider }}
     steps:
       - uses: actions/checkout@v7
