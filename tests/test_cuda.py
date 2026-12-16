@@ -17,7 +17,7 @@ import numpy as np
 import PyOpenColorIO as OCIO
 import pytest
 
-from ocio_codegen import cuda, transpiler
+from ocio_codegen import CDL, Conversion, Exposure, compile_chain, cuda, transpiler
 from ocio_codegen.addressing import (
     DEFAULT_CONFIG,
     enumerate_requests,
@@ -396,6 +396,34 @@ def test_the_verified_kernel_is_native_code(untonemapped):
     a named architecture with no device present."""
     cubin = cuda.compile_cubin(transpiler.transpile(untonemapped).code, "sm_75")
     assert cubin.startswith(ELF_MAGIC)
+
+
+class TestPack:
+    def test_one_block_covers_a_partial_tail(self):
+        packed = cuda.pack(1, 2, cuda.BLOCK + 1, [], [])
+        assert packed.blocks == 2
+
+    def test_lays_out_the_buffers_the_count_and_each_argument(self):
+        live = compile_chain([Exposure(), CDL(), Conversion("ACEScg", "ACES2065-1")])
+        packed = cuda.pack(1, 2, 10, live.values(), live.arguments)
+        assert len(packed.pointers) == 3 + len(live.arguments)
+
+    def test_a_value_count_other_than_the_arguments_is_an_error(self):
+        with pytest.raises(ValueError):
+            cuda.pack(1, 2, 10, [(1.0,)], [])
+
+
+@pytest.mark.usefixtures("cuda_runtime")
+def test_the_event_timer_times_a_launch_on_the_device(kernel):
+    planes = np.zeros((transpiler.CHANNELS, 4096), dtype=np.float32)
+    with (
+        cuda.loaded(kernel.code, kernel.entry("f32")) as function,
+        cuda.device_planes(planes) as (d_in, d_out),
+        cuda.event_timer() as timed,
+    ):
+        packed = cuda.pack(d_in, d_out, planes.shape[1], [], [])
+        elapsed = timed(lambda: cuda.launch_packed(function, packed))
+    assert elapsed > 0
 
 
 @pytest.mark.usefixtures("cuda_runtime")

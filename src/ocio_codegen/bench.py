@@ -2,8 +2,9 @@
 
 What a kernel costs depends on the device, the driver and the transform, so
 this module measures rather than quotes. The kernel runs under the CUDA
-driver over one frame resident on the device, and each figure is the median
-wall time of a synchronized run after warm-up.
+driver over one frame resident on the device. Its arguments are packed once,
+and CUDA events recorded either side of each launch time it on the device,
+so the figure is the median GPU time of a run after warm-up.
 
 The arithmetic of a report — the median, the table — works on plain values.
 The timer is the only part that touches a device, and it reaches the driver
@@ -14,7 +15,6 @@ from __future__ import annotations
 
 import dataclasses
 import statistics
-import time
 from collections.abc import Callable, Iterable
 
 import numpy as np
@@ -60,23 +60,17 @@ class Cost:
 
 
 def median_ms(
-    run: Callable[[], object],
+    timed: Callable[[], float],
     *,
     warmup: int = WARMUP,
     repeats: int = REPEATS,
-    clock: Callable[[], float] = time.perf_counter,
 ) -> float:
-    """Returns the median wall time of ``run`` in milliseconds, over
-    ``repeats`` timed calls after ``warmup`` untimed ones. ``run`` returns
-    only once its work has finished on the device."""
+    """Returns the median of ``repeats`` calls to ``timed``, after ``warmup``
+    calls whose figures are dropped. Each call runs the work once and returns
+    its duration in milliseconds."""
     for _ in range(warmup):
-        run()
-    durations = []
-    for _ in range(repeats):
-        start = clock()
-        run()
-        durations.append(clock() - start)
-    return statistics.median(durations) * 1e3
+        timed()
+    return statistics.median(timed() for _ in range(repeats))
 
 
 def frame(width: int, height: int) -> np.ndarray:
@@ -89,23 +83,27 @@ class KernelTimer:
     """Times kernels' float32 entry points over the frame on device zero."""
 
     def __init__(self, planes: np.ndarray) -> None:
-        self._planes = np.ascontiguousarray(planes)
+        """``planes`` is a C-contiguous frame, as `frame` returns one."""
+        self._planes = planes
 
     def __call__(self, kernel: transpiler.Kernel) -> float:
-        """Returns the kernel's median frame time in milliseconds, with each
-        live argument at its default."""
-        count = self._planes.shape[1]
-        values = [argument.default for argument in kernel.arguments]
+        """Returns the kernel's median GPU time per frame in milliseconds,
+        with each live argument at its default."""
         with (
             cuda.loaded(kernel.code, kernel.entry("f32")) as function,
             cuda.device_planes(self._planes) as (d_in, d_out),
+            cuda.event_timer() as timed,
         ):
-
-            def run() -> None:
-                cuda.launch(function, d_in, d_out, count, values, kernel.arguments)
-                cuda.synchronize()
-
-            return median_ms(run)
+            packed = cuda.pack(
+                d_in,
+                d_out,
+                self._planes.shape[1],
+                kernel.values(),
+                kernel.arguments,
+            )
+            return median_ms(
+                lambda: timed(lambda: cuda.launch_packed(function, packed))
+            )
 
 
 def measure(resolved: Resolved, kernel: Callable[[transpiler.Kernel], float]) -> Cost:
@@ -133,10 +131,11 @@ def render(machine: Machine, costs: Iterable[Cost]) -> str:
         f"| OCIO | {machine.ocio} |",
         f"| Config | {machine.config} |",
         "",
-        "Median wall time per frame in milliseconds, input and output on the "
-        f"device, after {WARMUP} warm-up runs, over {REPEATS} runs.",
+        "Median GPU time per frame in milliseconds, measured between CUDA "
+        "events either side of the launch, input and output on the device, "
+        f"after {WARMUP} warm-up runs, over {REPEATS} runs.",
         "",
-        "| Transform | Kernel (ms) |",
+        "| Transform | GPU time (ms) |",
         "| --- | ---: |",
     ]
     refusals = []

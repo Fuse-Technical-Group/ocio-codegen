@@ -469,9 +469,10 @@ the way `compile` names it.
   and OCIO versions, because each moves the numbers.
 - The kernel reads one seeded frame of uniform values in `[0, 1]`, at
   float32 planar RGB, 3840×2160 unless `--size` names another size, with
-  input and output resident on the device. The time is the median wall
-  time of a synchronized run, after warm-up runs, so the module load stays
-  out of it.
+  input and output resident on the device. The time is the median GPU
+  time between CUDA events recorded either side of the launch, after
+  warm-up runs, so the module load stays out of it. The launch arguments
+  are packed before the timed runs, so host-side packing stays out too.
 - A transform the kernel refuses is a row stating the refusal, as in the
   `verify` sweep.
 - `--output PATH` writes the report as a Markdown table, so a run is kept

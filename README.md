@@ -286,7 +286,8 @@ ocio-codegen census [--config URI]
 
 The `bench` command times the kernel on the GPU at 4K float32, either for
 every transform in a config or for one transform named the way `compile`
-names it. Each row reports the kernel's median frame time, with input and
+names it. Each row reports the kernel's median GPU time per frame, which
+CUDA events recorded either side of the launch measure, with input and
 output resident on the device. The report opens with the device, the CUDA
 driver, NVRTC, and OCIO versions, because each of them moves the numbers.
 `--output` also writes the report as a Markdown table.
@@ -301,7 +302,7 @@ CUDA driver 13.5, NVRTC 13.5, and OCIO 2.6 measured the following:
 
 | Fastest | Median | Slowest |
 | ---: | ---: | ---: |
-| 0.258 ms | 0.267 ms | 0.312 ms |
+| 0.252 ms | 0.257 ms | 0.304 ms |
 
 The slowest transform, an ACES 2.0 HDR view, takes 1.2 times the median,
 because one pass over the frame bounds every transform.

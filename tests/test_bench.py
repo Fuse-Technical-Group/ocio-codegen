@@ -5,8 +5,6 @@ move the numbers — runs on plain values, so it is held here in CPU-only CI.
 The measurement itself needs a CUDA device, and skips where none is present.
 """
 
-import itertools
-
 import PyOpenColorIO as OCIO
 import pytest
 
@@ -32,20 +30,20 @@ class TestMedian:
         """Warm-up runs are not timed, so a first run's module load stays out
         of the figure."""
         calls = []
-        ticks = itertools.count(step=0.5)
-        median = bench.median_ms(
-            lambda: calls.append(1), warmup=3, repeats=5, clock=lambda: next(ticks)
-        )
+
+        def timed():
+            calls.append(1)
+            return float(len(calls))
+
+        median = bench.median_ms(timed, warmup=3, repeats=5)
         assert len(calls) == 8
-        assert median == 500.0
+        assert median == 6.0
 
     def test_is_the_median_not_the_mean(self):
         """One stalled run does not move the figure."""
-        stamps = iter([0.0, 0.001, 0.0, 0.001, 0.0, 1.0])
-        median = bench.median_ms(
-            lambda: None, warmup=0, repeats=3, clock=lambda: next(stamps)
-        )
-        assert median == pytest.approx(1.0)
+        durations = iter([1.0, 1.0, 1000.0])
+        median = bench.median_ms(lambda: next(durations), warmup=0, repeats=3)
+        assert median == 1.0
 
 
 class TestMeasure:
@@ -68,6 +66,13 @@ class TestRender:
         for fact in ("A test device", "13.1", "13.2", "2.5.0", "ocio://a-config"):
             assert fact in report
         assert "64x32" in report
+
+    def test_names_the_measure_as_gpu_time(self):
+        """CUDA events bracket the launch, so the figure is the device's time
+        and leaves the host's out."""
+        report = bench.render(MACHINE, [bench.Cost("a -> b", kernel_ms=0.5)])
+        assert "| Transform | GPU time (ms) |" in report
+        assert "CUDA events" in report
 
     def test_a_row_per_transform_with_the_kernels_time(self):
         report = bench.render(MACHINE, [bench.Cost("a -> b", kernel_ms=0.5)])
