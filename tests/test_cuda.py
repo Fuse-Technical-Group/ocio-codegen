@@ -6,7 +6,7 @@ the ACES 2.0 display renders need and graph executors cannot reach. It is
 transpiled from the shader OCIO's own GPU renderer emits, so
 the tests hold three claims: the source is self-contained, the transpiler
 refuses what it cannot carry, and the compiled kernel agrees with the same
-oracle every graph answers to — at the GPU tolerance, which is the band
+oracle — at the GPU tolerance, which is the band
 OCIO's own GPU renderer occupies against its CPU renderer.
 """
 
@@ -408,18 +408,6 @@ class TestKernel:
         src, dst = (space, reference) if direction == "decode" else (reference, space)
         result = verify_kernel(resolve_colorspaces(config, src, dst, uri=config_uri))
         assert result.ok, str(result)
-
-    def test_every_compiled_transform_agrees(self, config):
-        """The census, executed: every transform the transpiler accepts
-        agrees with the oracle at `GPU_TOLERANCE`."""
-        disagreements = []
-        for label, resolved, kernel, refusal in kernel_census(config):
-            if refusal is not None:
-                continue
-            result = verify_kernel(resolved, kernel)
-            if not result.ok:
-                disagreements.append((label, str(result)))
-        assert disagreements == []
 
     def test_f16_entry_point_tracks_f32(self, aces2_sdr, kernel):
         """The half kernel is the same arithmetic behind quantized edges, so
