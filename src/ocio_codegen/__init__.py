@@ -18,8 +18,8 @@ not here.
 
 from __future__ import annotations
 
-# Assigned before the imports below because ``addressing`` and ``transpiler``
-# read it back off this module to stamp an artifact's provenance.
+# Assigned before the imports below because ``transpiler`` reads it back off
+# this module to stamp an artifact's provenance.
 __version__ = "0.1.0"
 
 from collections.abc import Iterable
