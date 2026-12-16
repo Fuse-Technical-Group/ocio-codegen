@@ -4,36 +4,6 @@ Derived from SPEC.md. Every item traces to a spec gap. Sections are
 in build-dependency order. Completed work is removed; presence here
 means the work is not done.
 
-## Kernel record §road:kernel-record
-
-A compile returns the kernel as a record a consumer reads, rather than as
-an ONNX model whose metadata the consumer parses (§spec:cuda-kernel).
-
-### Prepare the kernel modules §road:prepare-kernel-modules
-
-Split `cuda.py` so transpiling stands apart from compiling and launching,
-and move `UnsupportedOpError` and `CHANNELS` out of `emitters.py` and
-`builder.py`, so kernel generation imports neither the oracle nor the
-graph's modules; closes the `cuda` gap in §spec:architecture
-(§spec:architecture).
-
-### Return the kernel record §road:return-kernel-record
-
-`compile_colorspaces` and `compile_display_view` return the kernel record
-— source, separate endpoints, config, encoding, OCIO version, entry points
-with their live arguments, and the per-pixel device function — and the
-header comment takes the `ocio_codegen.` prefix, in `addressing.py`,
-`cuda.py`, `__init__.py` and `cli.py` (§spec:cuda-kernel). Depends on
-§road:prepare-kernel-modules.
-
-**Verify:** From Python, `compile_display_view("sRGB - Display", "ACES 2.0 -
-SDR 100 nits (Rec.709)", src="Log3G10 REDWideGamutRGB")` returns a record
-whose source and target are `Log3G10 REDWideGamutRGB` and `sRGB - Display`
-as separate fields, whose entry points name `apply_f32` and `apply_f16`,
-and whose source compiles under NVRTC. `ocio-codegen compile --cuda out.cu`
-writes a file whose header keys start `ocio_codegen.`. `cuda.py` no longer
-imports `oracle`, `emitters` or `builder`.
-
 ## Chain §road:chain
 
 A request is an ordered chain of conversions, views and grading steps,
@@ -45,8 +15,7 @@ Add the chain and its steps to `addressing.py`, cut the kernel at each CDL
 and exposure step in `cuda.py`, take the reference as OCIO's group
 transform of the whole chain in `oracle.py`, and expose `compile_chain`
 from `__init__.py`; the one-step entry points become chains
-(§spec:chain, §spec:graded-render, §spec:exposed-render). Depends on
-§road:return-kernel-record.
+(§spec:chain, §spec:graded-render, §spec:exposed-render).
 
 ### Name a chain on the command line §road:chain-cli
 
@@ -98,10 +67,8 @@ its workarounds are removed (§spec:execution-model).
 
 ### Prepare verify and census §road:prepare-verify-census
 
-Make the CLI's `verify` build its request the way `compile` does, so its
-artifacts carry the target's encoding, and make `census` return its report
-rather than print it, in `cli.py` and `census.py`; closes those two gaps in
-§spec:architecture (§spec:architecture).
+Make `census` return its report rather than print it, in `cli.py` and
+`census.py`; closes that gap in §spec:architecture (§spec:architecture).
 
 ### Verify and census the kernel alone §road:kernel-verification
 

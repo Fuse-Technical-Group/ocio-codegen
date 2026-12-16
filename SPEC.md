@@ -78,12 +78,10 @@ reads off their source. No baseline of known violations exists.
 - OCIO is called from several modules, so no test runs the transpiler or
   the ACES 2.0 table reader without OCIO.
 - `__version__` is set in the package root before its imports because
-  `addressing` reads it, so reordering those imports breaks startup.
-- `Resolved.endpoints` is formatted text, and the grade style is a string
-  defined in two modules, so callers re-parse text and the two definitions
-  can drift.
-- `verify` in the CLI builds its request by hand and drops the target's
-  encoding, so its artifacts carry different metadata from `compile`'s.
+  `addressing` and `transpiler` read it, so reordering those imports breaks
+  startup.
+- The grade style is a string defined in two modules, so the two
+  definitions can drift.
 - `census` prints from the library, so its report is unavailable without
   standard output.
 - When a log decode overflows float32, OCIO answers 0 because its 4x4
