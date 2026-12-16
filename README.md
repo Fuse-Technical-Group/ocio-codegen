@@ -153,22 +153,33 @@ emit, naming the op, the transform and its endpoints:
 GradingPrimary is not emitted by this compiler, so 'ACES2065-1 -> a graded space' is refused rather than approximated
 ```
 
-From Python, two entry points compile the graph:
+From Python, two entry points compile the kernel and return its record:
 
 ```python
-import onnx
-
 from ocio_codegen import compile_colorspaces, compile_display_view
 
-onnx.save(compile_colorspaces("Log3G10 REDWideGamutRGB", "ACES2065-1"), "graph.onnx")
-model = compile_display_view("sRGB - Display", "Un-tone-mapped", src="ACEScg")
+kernel = compile_display_view(
+    "sRGB - Display", "ACES 2.0 - SDR 100 nits (Rec.709)", src="Log3G10 REDWideGamutRGB"
+)
+kernel.source, kernel.target, kernel.view  # what it converts between
+[entry.name for entry in kernel.entry_points]  # ["apply_f32", "apply_f16"]
+with open("aces.cu", "w") as artifact:
+    artifact.write(kernel.code)
 ```
 
 Both take `config=` — a built-in URI or a file path — and raise
 `AddressError` for a name the config does not carry, `UnsupportedOpError`
-for an op the compiler does not emit. The graph is float32, three
-channels, with batch and spatial dimensions free, and records the config
-that produced it in its `metadata_props`.
+for a transform the compiler refuses. The record also carries the config's
+name and URI, the target's encoding, the OCIO version, each entry point's
+live arguments in launch order, and `device_function`: the per-pixel
+`__device__ vec3 apply_pixel(vec3 rgb, ...)` that both entry points call.
+A pipeline compiling the source into a kernel of its own calls it per pixel
+in place of a launch. The source's header comment carries the same facts
+under keys prefixed `ocio_codegen.`, so a stored file still says what it was
+compiled from.
+
+The graph is float32, three channels, with batch and spatial dimensions
+free, and records the config that produced it in its `metadata_props`.
 
 ## Live parameters
 
@@ -219,13 +230,15 @@ live parameters (bind to vary per frame; unbound reads the default):
   CDL_SATURATION  1.3
 ```
 
-From Python, `parameters(model)` answers the same question off the artifact,
-and a runtime binds them the way it binds the image:
+From Python, `parameters(model)` answers the same question off a graph that
+`compile --onnx` wrote, and a runtime binds them the way it binds the image:
 
 ```python
-from ocio_codegen import compile_colorspaces, parameters
+import onnx
 
-model = compile_colorspaces("ref", "graded", config="grade.ocio")
+from ocio_codegen import parameters
+
+model = onnx.load("graded.onnx")
 parameters(model)  # {"EXPOSURE": array([0.5], dtype=float32), ...}
 session.run(None, {"input": image, "EXPOSURE": [1.5]})
 ```
@@ -253,8 +266,8 @@ so a neutral CDL meant to be driven has to be authored off its identity.
 
 `--exposure` and `--grade` lead the graph the same way they lead the kernel,
 taken as the `EXPOSURE` input and the four `CDL_*` inputs. From Python, both
-entry points take `exposure=True`, and `compile_display_view` takes
-`grade="ASC"`:
+entry points take `exposure=True` for the kernel, and `compile_display_view`
+takes `grade="ASC"`:
 
 ```sh
 ocio-codegen compile --from ACEScg --to ACEScg --exposure --onnx gain.onnx

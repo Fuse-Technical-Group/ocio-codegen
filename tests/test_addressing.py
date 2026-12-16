@@ -11,6 +11,7 @@ import ocio_codegen
 from ocio_codegen.addressing import (
     DEFAULT_CONFIG,
     AddressError,
+    enumerate_requests,
     enumerate_transforms,
     load_config,
     reference_space,
@@ -163,3 +164,39 @@ def test_enumerate_transforms_yields_the_measured_census(config):
     labels = [label for label, _ in enumerate_transforms(config)]
     assert len(labels) == 159
     assert len(set(labels)) == 159
+
+
+def test_a_conversion_resolves_to_separate_endpoints(config, config_uri):
+    resolved = resolve_colorspaces(config, "ACEScg", "ACES2065-1", uri=config_uri)
+    assert (resolved.source, resolved.target, resolved.view) == (
+        "ACEScg",
+        "ACES2065-1",
+        None,
+    )
+
+
+def test_a_display_view_resolves_to_separate_endpoints(config, config_uri):
+    resolved = resolve_display_view(config, DISPLAY, VIEW, src="ACEScg", uri=config_uri)
+    assert (resolved.source, resolved.target, resolved.view) == (
+        "ACEScg",
+        DISPLAY,
+        VIEW,
+    )
+    assert resolved.endpoints == f"ACEScg -> {DISPLAY} / {VIEW}"
+
+
+def test_enumerate_requests_resolves_what_enumerate_transforms_walks(config):
+    """The sweep's requests carry their endpoints and their target's encoding,
+    the way a request a caller names does, under the sweep's labels."""
+    requests = list(enumerate_requests(config, uri=DEFAULT_CONFIG))
+    assert [label for label, _ in requests] == [
+        label for label, _ in enumerate_transforms(config)
+    ]
+    reference = reference_space(config)
+    label, first = requests[0]
+    assert label == f"{first.source} -> ref"
+    assert first.target == reference
+    label, last = requests[-1]
+    assert label == f"view {last.target}/{last.view}"
+    assert last.source == reference
+    assert last.target_encoding

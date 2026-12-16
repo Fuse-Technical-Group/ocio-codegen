@@ -1,7 +1,7 @@
 """The fused CUDA kernel artifact (§spec:cuda-kernel).
 
-The kernel is the compiler's second target beside the ONNX graph
-(§spec:emitted-graph): the whole transform as one fused pass, which is what
+The kernel is the compiler's artifact
+(§spec:execution-model): the whole transform as one fused pass, which is what
 the ACES 2.0 display renders need and graph executors cannot reach. It is
 transpiled from the shader OCIO's own GPU renderer emits, so
 the tests hold three claims: the source is self-contained, the transpiler
@@ -22,7 +22,7 @@ from ocio_codegen.addressing import (
     DEFAULT_CONFIG,
     OPTIMIZATION_FLAGS,
     Resolved,
-    enumerate_transforms,
+    enumerate_requests,
     reference_space,
     resolve_colorspaces,
     resolve_display_view,
@@ -135,19 +135,13 @@ def compiles(source):
 def kernel_census(config):
     """Each transform in the pinned config with its kernel source, or with
     the transpiler's refusal in place of one."""
-    for label, processor in enumerate_transforms(config, uri=DEFAULT_CONFIG):
-        resolved = Resolved(
-            processor=processor,
-            config_name="census",
-            config_uri=DEFAULT_CONFIG,
-            endpoints=label,
-        )
+    for label, resolved in enumerate_requests(config, uri=DEFAULT_CONFIG):
         try:
-            source = transpiler.kernel_source(resolved)
+            kernel = transpiler.transpile(resolved)
         except transpiler.UnsupportedShaderError as refusal:
             yield label, resolved, None, refusal
         else:
-            yield label, resolved, source, None
+            yield label, resolved, kernel, None
 
 
 @pytest.fixture(scope="module")
@@ -189,8 +183,13 @@ def red_log_camera(config, config_uri):
 
 
 @pytest.fixture(scope="module")
-def source(aces2_sdr):
-    return transpiler.kernel_source(aces2_sdr)
+def kernel(aces2_sdr):
+    return transpiler.transpile(aces2_sdr)
+
+
+@pytest.fixture(scope="module")
+def source(kernel):
+    return kernel.code
 
 
 def bare(config, config_uri, transform, label="bare"):
@@ -201,7 +200,8 @@ def bare(config, config_uri, transform, label="bare"):
         ),
         config_name="bare",
         config_uri=config_uri,
-        endpoints=label,
+        source=label,
+        target=label,
     )
 
 
@@ -216,7 +216,7 @@ class TestSource:
 
     def test_both_entry_points(self, source):
         """Planar RGB at float32 and float16 (§spec:cuda-kernel). Alpha is
-        absent, not passed through (§spec:emitted-graph)."""
+        absent, not passed through (§spec:execution-model)."""
         assert "apply_f32" in source
         assert "apply_f16" in source
         assert "alpha" not in source.lower()
@@ -229,9 +229,10 @@ class TestSource:
         assert "__constant__" not in source
 
     def test_metadata_header(self, source, config_uri):
-        """The artifact says what produced it, like the graph does."""
-        assert config_uri in source
-        assert f"{DISPLAY} / {ACES2_VIEW}" in source
+        """The artifact says what produced it."""
+        assert f"// ocio_codegen.config.uri: {config_uri}\n" in source
+        assert f"// ocio_codegen.target: {DISPLAY}\n" in source
+        assert f"// ocio_codegen.view: {ACES2_VIEW}\n" in source
 
     def test_float_literals_are_float(self, source):
         """An unsuffixed literal is a double, and one double in a chain drops
@@ -245,7 +246,7 @@ class TestSource:
 
     def test_closed_form_shader_transpiles(self, untonemapped):
         """A shader with no tables at all comes through the same path."""
-        source = transpiler.kernel_source(untonemapped)
+        source = transpiler.transpile(untonemapped).code
         assert 'extern "C"' in source
         assert "apply_f32" in source
 
@@ -257,7 +258,7 @@ class TestRefusal:
         transform = OCIO.ExposureContrastTransform()
         transform.makeExposureDynamic()
         with pytest.raises(transpiler.UnsupportedShaderError, match="uniform"):
-            transpiler.kernel_source(bare(config, config_uri, transform))
+            transpiler.transpile(bare(config, config_uri, transform))
 
     def test_three_dimensional_texture_refused(self, config, config_uri):
         """A 3D LUT has no sampler here, and the graph emits none either; the
@@ -266,7 +267,7 @@ class TestRefusal:
         with pytest.raises(
             transpiler.UnsupportedShaderError, match="three-dimensional"
         ):
-            transpiler.kernel_source(bare(config, config_uri, curved_lut3d()))
+            transpiler.transpile(bare(config, config_uri, curved_lut3d()))
 
 
 def curved_lut1d(length=8):
@@ -294,23 +295,23 @@ class TestTables:
     a global array behind a sampler with GL's arithmetic (§spec:cuda-kernel)."""
 
     def test_linear_1d_texture_transpiles(self, config, config_uri):
-        source = transpiler.kernel_source(bare(config, config_uri, curved_lut1d()))
+        source = transpiler.transpile(bare(config, config_uri, curved_lut1d())).code
         assert "texture(" not in source
         assert "ocio_lut1d_0_data[8]" in source
 
     def test_half_domain_table_is_one_array(self, config, config_uri):
         """The 2D texture's rows land as one array of width x height texels."""
-        source = transpiler.kernel_source(
+        source = transpiler.transpile(
             resolve_display_view(config, *HALF_DOMAIN, src="ACES2065-1", uri=config_uri)
-        )
+        ).code
         assert "texture(" not in source
         assert "ocio_lut1d_0_data[69632]" in source
 
     def test_uniform_domain_table_is_one_array(self, config, config_uri):
         reference = reference_space(config)
-        source = transpiler.kernel_source(
+        source = transpiler.transpile(
             resolve_colorspaces(config, UNIFORM_DOMAIN, reference, uri=config_uri)
-        )
+        ).code
         assert "ocio_lut1d_0_data[8192]" in source
 
 
@@ -337,12 +338,12 @@ class TestCompile:
         rejects is a failure naming the transform and NVRTC's first error."""
         census = {"compiled": 0, "refused": 0}
         failures = []
-        for label, _, source, refusal in kernel_census(config):
+        for label, _, kernel, refusal in kernel_census(config):
             if refusal is not None:
                 census["refused"] += 1
                 continue
             try:
-                compiles(source)
+                compiles(kernel.code)
             except RuntimeError as exc:
                 errors = re.findall(r"error: (.*)", str(exc))
                 failures.append((label, errors[:1]))
@@ -363,7 +364,7 @@ def test_the_verified_kernel_is_native_code(untonemapped):
     within one CUDA major, so verifying through PTX fails on a host whose
     driver trails the toolkit (§spec:cuda-kernel). NVRTC builds a cubin for
     a named architecture with no device present."""
-    cubin = cuda.compile_cubin(transpiler.kernel_source(untonemapped), "sm_75")
+    cubin = cuda.compile_cubin(transpiler.transpile(untonemapped).code, "sm_75")
     assert cubin.startswith(ELF_MAGIC)
 
 
@@ -422,22 +423,22 @@ class TestKernel:
         """The census, executed: every transform the transpiler accepts
         agrees with the oracle at `GPU_TOLERANCE`."""
         disagreements = []
-        for label, resolved, source, refusal in kernel_census(config):
+        for label, resolved, kernel, refusal in kernel_census(config):
             if refusal is not None:
                 continue
-            result = verify_kernel(resolved, source)
+            result = verify_kernel(resolved, kernel)
             if not result.ok:
                 disagreements.append((label, str(result)))
         assert disagreements == []
 
-    def test_f16_entry_point_tracks_f32(self, aces2_sdr, source):
+    def test_f16_entry_point_tracks_f32(self, aces2_sdr, kernel):
         """The half kernel is the same arithmetic behind quantized edges, so
         it agrees with the float kernel to half precision, not to the oracle
         tolerance (§spec:cuda-kernel)."""
         from ocio_codegen.oracle import lattice
 
         samples = lattice(aces2_sdr.processor)
-        f32 = cuda.run_kernel(source, samples)
-        f16 = cuda.run_kernel(source, samples, precision="f16")
+        f32 = cuda.run_kernel(kernel, samples)
+        f16 = cuda.run_kernel(kernel, samples, precision="f16")
         assert np.isfinite(f16).all()
         assert np.abs(f16 - f32).max() < 1e-2

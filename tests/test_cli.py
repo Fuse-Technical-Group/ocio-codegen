@@ -224,7 +224,7 @@ def test_verify_holds_an_exposed_kernel_at_each_setting(graph, tmp_path, capsys)
 
 
 def test_compile_writes_the_kernel_alone(tmp_path, capsys):
-    """Either artifact is a target in its own right (§spec:emitted-graph): a
+    """Either artifact is a target in its own right (§spec:execution-model): a
     request naming only the kernel writes only the kernel."""
     kernel = tmp_path / "kernel.cu"
     argv = ["compile", "--display", ACES_VIEW[0], "--view", ACES_VIEW[1]]
@@ -233,6 +233,20 @@ def test_compile_writes_the_kernel_alone(tmp_path, capsys):
     assert 'extern "C"' in kernel.read_text()
     assert [path.name for path in tmp_path.iterdir()] == ["kernel.cu"]
     assert capsys.readouterr().out.splitlines() == [f"wrote {kernel}"]
+
+
+def test_compile_writes_a_kernel_whose_header_keys_name_the_package(tmp_path):
+    """The section's Verify: a stored kernel says what it was compiled from,
+    under keys that name the tool that wrote it (§spec:cuda-kernel)."""
+    kernel = tmp_path / "out.cu"
+    argv = ["compile", "--from", PAIR[0], "--to", PAIR[1], "--cuda", str(kernel)]
+    assert main(argv) == OK
+
+    keys = re.findall(r"^// (\S+): ", kernel.read_text(), flags=re.M)
+    assert keys
+    assert all(key.startswith("ocio_codegen.") for key in keys)
+    assert f"// ocio_codegen.source: {PAIR[0]}\n" in kernel.read_text()
+    assert f"// ocio_codegen.target: {PAIR[1]}\n" in kernel.read_text()
 
 
 def test_compile_verifies_the_kernel_alone(tmp_path, capsys):

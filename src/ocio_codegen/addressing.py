@@ -1,9 +1,9 @@
-"""Resolve a compile request to an OCIO processor (§spec:emitted-graph).
+"""Resolve a compile request to an OCIO processor (§spec:cuda-kernel).
 
 A request names a config plus either a source and target color space or a
 display and a view. Every name is checked against the config that was
 actually loaded, so an unresolvable request fails naming both the offender
-and the database it was checked against (§spec:emitted-graph).
+and the database it was checked against (§spec:cuda-kernel).
 """
 
 from __future__ import annotations
@@ -18,7 +18,7 @@ from ocio_codegen import __version__
 
 #: The config the specification's numbers were measured against. Versioned
 #: deliberately: ``ocio://default`` moves between releases, so an artifact
-#: built against it cannot say what produced it (§spec:emitted-graph).
+#: built against it cannot say what produced it (§spec:cuda-kernel).
 DEFAULT_CONFIG = "ocio://studio-config-v4.0.0_aces-v2.0_ocio-v2.5"
 
 #: The URI this module refuses, for the reason above.
@@ -165,7 +165,12 @@ class Resolved:
     processor: OCIO.Processor
     config_name: str
     config_uri: str
-    endpoints: str
+    #: The color space the transform starts in.
+    source: str
+    #: The color space, or the display, the transform ends in.
+    target: str
+    #: The view rendered on ``target``, ``None`` for a conversion.
+    view: str | None = None
     grade: str | None = None
     exposure: bool = False
     #: The target's OCIO ``encoding``, ``""`` when the config declares none.
@@ -184,6 +189,13 @@ class Resolved:
                 f"{self.endpoints!r} already carries an ExposureContrast, so it "
                 "takes no leading exposure; drive the config's own instead"
             )
+
+    @property
+    def endpoints(self) -> str:
+        """Returns the source and target as one line of text, for a message or
+        a label a person reads."""
+        target = self.target if self.view is None else f"{self.target} / {self.view}"
+        return f"{self.source} -> {target}"
 
     @property
     def metadata(self) -> dict[str, str]:
@@ -323,7 +335,8 @@ def resolve_colorspaces(
         processor=_processor(config, src, dst, uri=uri),
         config_name=config.getName(),
         config_uri=uri,
-        endpoints=f"{src} -> {dst}",
+        source=src,
+        target=dst,
         exposure=exposure,
         target_encoding=_encoding(config, dst),
     )
@@ -363,6 +376,23 @@ def resolve_display_view(
             f"{_label(config, uri)}; views are {', '.join(repr(v) for v in views)}"
         )
 
+    return _view_request(
+        config, src, display, view, uri=uri, grade=grade, exposure=exposure
+    )
+
+
+def _view_request(
+    config: OCIO.Config,
+    src: str,
+    display: str,
+    view: str,
+    *,
+    uri: str,
+    grade: str | None = None,
+    exposure: bool = False,
+) -> Resolved:
+    """Binds a display and view, already checked against ``config``, to a
+    processor."""
     transform = OCIO.DisplayViewTransform()
     transform.setSrc(src)
     transform.setDisplay(display)
@@ -371,7 +401,9 @@ def resolve_display_view(
         processor=_processor(config, transform, uri=uri),
         config_name=config.getName(),
         config_uri=uri,
-        endpoints=f"{src} -> {display} / {view}",
+        source=src,
+        target=display,
+        view=view,
         grade=grade,
         exposure=exposure,
         target_encoding=_encoding(config, _view_colorspace(config, display, view)),
@@ -393,27 +425,46 @@ def _encoding(config: OCIO.Config, name: str) -> str:
     return space.getEncoding() if space is not None else ""
 
 
-def enumerate_transforms(
+def enumerate_requests(
     config: OCIO.Config, reference: str | None = None, *, uri: str = ""
-) -> Iterator[tuple[str, OCIO.Processor]]:
-    """Every transform worth measuring: each color space both ways against the
-    reference, then each display view."""
+) -> Iterator[tuple[str, Resolved]]:
+    """Yields every transform worth measuring, resolved, under a short label:
+    each color space both ways against the reference, then each display
+    view."""
     reference = reference if reference is not None else reference_space(config)
+
+    def conversion(src: str, dst: str) -> Resolved:
+        return Resolved(
+            processor=_processor(config, src, dst, uri=uri),
+            config_name=config.getName(),
+            config_uri=uri,
+            source=src,
+            target=dst,
+            target_encoding=_encoding(config, dst),
+        )
 
     for space in config.getColorSpaces():
         name = space.getName()
         if name == reference:
             continue
-        yield f"{name} -> ref", _processor(config, name, reference, uri=uri)
-        yield f"ref -> {name}", _processor(config, reference, name, uri=uri)
+        yield f"{name} -> ref", conversion(name, reference)
+        yield f"ref -> {name}", conversion(reference, name)
 
     for display in config.getDisplays():
         for view in config.getViews(display):
-            transform = OCIO.DisplayViewTransform()
-            transform.setSrc(reference)
-            transform.setDisplay(display)
-            transform.setView(view)
-            yield f"view {display}/{view}", _processor(config, transform, uri=uri)
+            yield (
+                f"view {display}/{view}",
+                _view_request(config, reference, display, view, uri=uri),
+            )
+
+
+def enumerate_transforms(
+    config: OCIO.Config, reference: str | None = None, *, uri: str = ""
+) -> Iterator[tuple[str, OCIO.Processor]]:
+    """Yields the processor of each of `enumerate_requests`' transforms, under
+    the same label."""
+    for label, resolved in enumerate_requests(config, reference, uri=uri):
+        yield label, resolved.processor
 
 
 def _processor(config: OCIO.Config, *request: Any, uri: str) -> OCIO.Processor:

@@ -59,7 +59,8 @@ def compile_bare(config_uri):
                 processor=processor.getOptimizedProcessor(OPTIMIZATION_FLAGS),
                 config_name="bare",
                 config_uri=config_uri,
-                endpoints=label,
+                source=label,
+                target=label,
             )
         )
 

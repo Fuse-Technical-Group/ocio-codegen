@@ -3,7 +3,8 @@
 OCIO's own GPU renderer already fuses: it emits the whole transform as one
 shader function with its tables published as textures. This module asks OCIO
 for that shader and rewrites it into a self-contained ``.cu`` file — tables
-embedded, no includes, two planar RGB entry points — that a consumer compiles
+embedded, no includes, a per-pixel device function and two planar RGB entry
+points — that a consumer compiles
 with NVRTC and launches on the stream its tensors already live on.
 
 The rewrite is textual and covers the dialect OCIO emits for closed-form
@@ -19,11 +20,13 @@ needs neither NVRTC nor a device, so compiling and launching live apart, in
 
 from __future__ import annotations
 
+import dataclasses
 import re
 
 import numpy as np
 import PyOpenColorIO as OCIO
 
+from ocio_codegen import __version__
 from ocio_codegen.addressing import (
     GRADE_STYLES,
     IDENTITY_GRADE,
@@ -34,11 +37,13 @@ from ocio_codegen.addressing import (
 
 __all__ = [
     "CHANNELS",
+    "Argument",
+    "EntryPoint",
+    "Kernel",
     "UnsupportedOpError",
     "UnsupportedShaderError",
-    "entry_name",
     "grade_argument",
-    "kernel_source",
+    "transpile",
 ]
 
 #: The kernel's interface carries three channels. Alpha bypasses it rather
@@ -335,19 +340,30 @@ __device__ vec4 expose(vec4 c, float stops) {
 }
 """
 
-#: An entry point's shape, by precision. Planar RGB in and out, one thread
-#: per pixel; the fourth channel exists only inside the call, at zero, and is
-#: never read back, because alpha bypasses the kernel (§spec:execution-model).
-#: ``@NAME@``, ``@ARGS@`` and ``@CALL@`` are filled per request; ``@CALL@``
-#: renders the pixel ``p`` read from the input planes.
+#: The per-pixel device function every kernel defines. The entry points call
+#: it, and a consumer compiling the source into a kernel of its own calls it
+#: in place of a launch (§spec:cuda-kernel). It takes and returns RGB, because
+#: alpha bypasses the kernel (§spec:execution-model); the fourth channel
+#: exists only inside the call, at zero. ``@ARGS@`` and ``@CALL@`` are filled
+#: per request; ``@CALL@`` renders the pixel ``p``.
+_PIXEL = r"""
+__device__ vec3 @NAME@(vec3 rgb@ARGS@) {
+    vec4 p = vec4(rgb, 0.f);
+    vec4 c = @CALL@;
+    return vec3(c.x, c.y, c.z);
+}
+"""
+
+#: An entry point's shape, by precision: planar RGB in and out, one thread per
+#: pixel, each pixel through the device function. ``@NAME@``, ``@ARGS@`` and
+#: ``@PASS@`` are filled per request.
 _ENTRY = {
     "f32": r"""
 extern "C" __global__ void @NAME@(const float* __restrict__ in,
                                   float* __restrict__ out, int n@ARGS@) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
-    vec4 p = vec4(in[i], in[i + n], in[i + 2 * n], 0.f);
-    vec4 c = @CALL@;
+    vec3 c = @PIXEL@(vec3(in[i], in[i + n], in[i + 2 * n])@PASS@);
     out[i] = c.x;
     out[i + n] = c.y;
     out[i + 2 * n] = c.z;
@@ -358,9 +374,8 @@ extern "C" __global__ void @NAME@(const unsigned short* __restrict__ in,
                                   unsigned short* __restrict__ out, int n@ARGS@) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
-    vec4 p = vec4(half_to_float(in[i]), half_to_float(in[i + n]),
-                  half_to_float(in[i + 2 * n]), 0.f);
-    vec4 c = @CALL@;
+    vec3 c = @PIXEL@(vec3(half_to_float(in[i]), half_to_float(in[i + n]),
+                          half_to_float(in[i + 2 * n]))@PASS@);
     out[i] = float_to_half(c.x);
     out[i + n] = float_to_half(c.y);
     out[i + 2 * n] = float_to_half(c.z);
@@ -368,34 +383,125 @@ extern "C" __global__ void @NAME@(const unsigned short* __restrict__ in,
 """,
 }
 
+#: The precisions a kernel publishes an entry point for (§spec:precision).
+PRECISIONS = tuple(_ENTRY)
 
-def entry_name(precision: str, *, exposure: bool = False, graded: bool = False) -> str:
-    """Returns the entry point a kernel publishes for ``precision``: ``apply``,
-    then ``exp`` for a live exposure and ``cdl`` for a grade, in the order
-    they lead the render. Each live input changes the name, so a consumer
-    launching an entry with an argument missing fails to find it."""
-    parts = ["apply"] + (["exp"] if exposure else []) + (["cdl"] if graded else [])
-    return "_".join([*parts, precision])
+#: The name of the device function `_PIXEL` defines.
+DEVICE_FUNCTION = "apply_pixel"
+
+#: Namespace for the keys of a kernel's header comment: the package's name, so
+#: a stored file's provenance names the tool that wrote it (§spec:cuda-kernel).
+HEADER_PREFIX = "ocio_codegen."
 
 
-def _entries(function: str, *, exposure: bool, graded: bool) -> str:
-    """The f32 and f16 entry points of a render led by the live inputs a
-    request carries: the exposure, then the grade (§spec:exposed-render,
-    §spec:graded-render)."""
-    args = (", float stops" if exposure else "") + (", Grade g" if graded else "")
-    pixel = "p"
-    if exposure:
-        pixel = f"expose({pixel}, stops)"
-    if graded:
-        pixel = f"grade_cdl({pixel}, g)"
-    call = f"{function}({pixel})"
-    return "".join(
-        template.replace(
-            "@NAME@", entry_name(precision, exposure=exposure, graded=graded)
+@dataclasses.dataclass(frozen=True)
+class Argument:
+    """One live argument an entry point takes after the pixel count, by value
+    (§spec:dynamic-properties).
+
+    ``step`` names the live op it drives, ``type`` its C++ type in the source,
+    and ``default`` the values at which the op is its identity, laid out as
+    the argument is.
+    """
+
+    step: str
+    name: str
+    type: str
+    default: tuple[float, ...]
+
+    def __str__(self) -> str:
+        """Returns the argument as a header line lists it."""
+        default = " ".join(f"{value:g}" for value in self.default)
+        return f"{self.type} {self.name} = {default} ({self.step})"
+
+
+@dataclasses.dataclass(frozen=True)
+class EntryPoint:
+    """One ``extern "C"`` kernel a consumer launches, and its live arguments
+    in launch order."""
+
+    precision: str
+    name: str
+    arguments: tuple[Argument, ...]
+
+
+@dataclasses.dataclass(frozen=True)
+class Kernel:
+    """The compiled transform: the ``.cu`` source, and what a consumer needs
+    to place it (§spec:cuda-kernel).
+
+    ``code`` is the source. ``source`` and ``target`` are the color spaces the
+    transform converts between, ``target`` a display when ``view`` names the
+    view rendered on it. ``encoding`` is the target's OCIO encoding, ``""``
+    when the config declares none.
+    """
+
+    code: str
+    source: str
+    target: str
+    view: str | None
+    config_name: str
+    config_uri: str
+    encoding: str
+    ocio_version: str
+    #: The live arguments every entry point takes, in launch order.
+    arguments: tuple[Argument, ...]
+
+    @property
+    def device_function(self) -> str:
+        """Returns the per-pixel device function's name."""
+        return DEVICE_FUNCTION
+
+    @property
+    def entry_points(self) -> tuple[EntryPoint, ...]:
+        """Returns the entry points, one per precision."""
+        return tuple(
+            EntryPoint(
+                precision, _entry_name(precision, self.arguments), self.arguments
+            )
+            for precision in PRECISIONS
         )
-        .replace("@ARGS@", args)
-        .replace("@CALL@", call)
-        for precision, template in _ENTRY.items()
+
+    def entry(self, precision: str) -> str:
+        """Returns the name of the entry point for ``precision``."""
+        if precision not in PRECISIONS:
+            raise ValueError(f"no {precision!r} entry point; name one of {PRECISIONS}")
+        return _entry_name(precision, self.arguments)
+
+
+#: How a live step marks the entry points' names, in launch order. Each live
+#: argument changes the name, so a consumer launching an entry with an
+#: argument missing fails to find it.
+_ENTRY_TAG = {"exposure": "exp", "cdl": "cdl"}
+
+
+def _entry_name(precision: str, arguments: tuple[Argument, ...]) -> str:
+    """Returns ``apply``, a tag per live argument, then ``precision``."""
+    return "_".join(["apply", *(_ENTRY_TAG[a.step] for a in arguments), precision])
+
+
+def _grade_values(grade: Grade) -> tuple[float, ...]:
+    """Returns ``grade`` as the kernel's ``Grade`` lays it out: slope, offset
+    and power per channel, then saturation."""
+    return (*grade.slope, *grade.offset, *grade.power, grade.saturation)
+
+
+def grade_argument(grade: Grade) -> np.ndarray:
+    """Returns ``grade`` laid out as the kernel's ``Grade`` argument: ten
+    float32s."""
+    return np.array(_grade_values(grade), dtype=np.float32)
+
+
+#: The live arguments a request can carry, in the order they lead the render
+#: (§spec:exposed-render, §spec:graded-render).
+EXPOSURE_ARGUMENT = Argument("exposure", "stops", "float", (0.0,))
+GRADE_ARGUMENT = Argument("cdl", "g", "Grade", _grade_values(IDENTITY_GRADE))
+
+
+def _arguments(resolved: Resolved) -> tuple[Argument, ...]:
+    """Returns the live arguments ``resolved`` carries, in launch order."""
+    return (EXPOSURE_ARGUMENT,) * resolved.exposure + (GRADE_ARGUMENT,) * (
+        resolved.grade is not None
     )
 
 
@@ -411,16 +517,65 @@ def _grade_code(style: str) -> str:
     return code
 
 
-def grade_argument(grade: Grade) -> np.ndarray:
-    """``grade`` laid out as the kernel's ``Grade`` argument: ten float32s."""
-    return np.array(
-        [*grade.slope, *grade.offset, *grade.power, grade.saturation],
-        dtype=np.float32,
+#: How each live argument applies to the pixel ``@P@``, in launch order.
+_APPLY = {"exposure": "expose(@P@, stops)", "cdl": "grade_cdl(@P@, g)"}
+
+
+def _functions(function: str, arguments: tuple[Argument, ...]) -> str:
+    """Returns the device function and the entry points calling it, for OCIO's
+    shader ``function`` led by ``arguments``."""
+    declared = "".join(f", {a.type} {a.name}" for a in arguments)
+    passed = "".join(f", {a.name}" for a in arguments)
+    pixel = "p"
+    for argument in arguments:
+        pixel = _APPLY[argument.step].replace("@P@", pixel)
+    code = (
+        _PIXEL.replace("@NAME@", DEVICE_FUNCTION)
+        .replace("@ARGS@", declared)
+        .replace("@CALL@", f"{function}({pixel})")
+    )
+    for precision, template in _ENTRY.items():
+        code += (
+            template.replace("@NAME@", _entry_name(precision, arguments))
+            .replace("@ARGS@", declared)
+            .replace("@PIXEL@", DEVICE_FUNCTION)
+            .replace("@PASS@", passed)
+        )
+    return code
+
+
+def _header(kernel: Kernel) -> str:
+    """Returns the comment that heads the source: how to compile it, then the
+    record's facts under `HEADER_PREFIX`, so a file stored long before it runs
+    still says what it was compiled from."""
+    facts = {
+        "version": __version__,
+        "ocio.version": kernel.ocio_version,
+        "config.name": kernel.config_name,
+        "config.uri": kernel.config_uri,
+        "source": kernel.source,
+        "target": kernel.target,
+        "view": kernel.view,
+        "target.encoding": kernel.encoding,
+        **{f"entry.{e.precision}": e.name for e in kernel.entry_points},
+        "arguments": ", ".join(str(a) for a in kernel.arguments) or None,
+        "device_function": kernel.device_function,
+    }
+    return "\n".join(
+        [
+            "// Fused CUDA kernel. Compile with NVRTC; --use_fast_math holds the",
+            "// tolerance this file was verified at (§spec:cuda-kernel).",
+            *(
+                f"// {HEADER_PREFIX}{key}: {value}"
+                for key, value in facts.items()
+                if value is not None
+            ),
+        ]
     )
 
 
-def kernel_source(resolved: Resolved) -> str:
-    """One self-contained ``.cu`` for a resolved transform, or a refusal.
+def transpile(resolved: Resolved) -> Kernel:
+    """Returns the kernel record for a resolved transform, or refuses.
 
     The shader is extracted at the same optimization level the oracle runs
     (`addressing.OPTIMIZATION_FLAGS`), so the kernel and the reference
@@ -428,6 +583,9 @@ def kernel_source(resolved: Resolved) -> str:
     leads the shader with the grade, taken as an argument
     (§spec:graded-render), and an exposed request leads it with the exposure,
     taken the same way (§spec:exposed-render).
+
+    Raises `UnsupportedShaderError` naming every uniform and texture the
+    transpiler has no path for, before anything is emitted.
     """
     desc = OCIO.GpuShaderDesc.CreateShaderDesc(language=LANGUAGE)
     resolved.processor.getOptimizedGPUProcessor(
@@ -435,21 +593,33 @@ def kernel_source(resolved: Resolved) -> str:
     ).extractGpuShaderInfo(desc)
     _refuse_unsupported(desc)
 
-    header = "\n".join(
-        ["// Fused CUDA kernel. Compile with NVRTC; --use_fast_math holds the"]
-        + ["// tolerance this file was verified at (§spec:cuda-kernel)."]
-        + [f"// {key}: {value}" for key, value in sorted(resolved.metadata.items())]
+    arguments = _arguments(resolved)
+    record = Kernel(
+        code="",
+        source=resolved.source,
+        target=resolved.target,
+        view=resolved.view,
+        config_name=resolved.config_name,
+        config_uri=resolved.config_uri,
+        encoding=resolved.target_encoding,
+        ocio_version=OCIO.GetVersion(),
+        arguments=arguments,
     )
-    tables = "".join(_table(texture) for texture in desc.getTextures())
-    body = _transpile(desc.getShaderText())
-    graded = resolved.grade is not None
     leading = [_EXPOSE] if resolved.exposure else []
-    if graded:
+    if resolved.grade is not None:
         leading.append(_grade_code(resolved.grade))
-    kernels = _entries(
-        desc.getFunctionName(), exposure=resolved.exposure, graded=graded
+    code = "\n".join(
+        [
+            _header(record),
+            _PRELUDE,
+            "".join(_table(texture) for texture in desc.getTextures()),
+            _transpile(desc.getShaderText()),
+            *leading,
+            _functions(desc.getFunctionName(), arguments),
+        ]
     )
-    return "\n".join([header, _PRELUDE, tables, body, *leading, kernels])
+    # The header reads the record's other facts, so the source is set last.
+    return dataclasses.replace(record, code=code)
 
 
 def _refuse_unsupported(desc) -> None:

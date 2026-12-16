@@ -1,26 +1,26 @@
-"""Compile an OpenColorIO transform into an ONNX graph.
+"""Compile an OpenColorIO transform into a fused CUDA kernel.
 
 OCIO stays the authority for what a transform is; this package only changes
 what can execute it (§spec:problem-statement).
 
 The two entry points here are the whole compiling surface. Each loads a config,
-resolves a request against it, and compiles the processor OCIO returns; the
-CLI wraps them rather than duplicating them. They hold no logic of their own,
-so what an emitted graph is worth is settled by the modules they compose and
-by the oracle (§spec:verification), not here.
+resolves a request against it, and transpiles the processor OCIO returns into
+the kernel record (§spec:cuda-kernel); the CLI wraps them rather than
+duplicating them. They hold no logic of their own, so what a kernel is worth is
+settled by the modules they compose and by the oracle (§spec:verification), not
+here.
 
-``parameters`` is re-exported beside them because a graph's live inputs are
-the one thing about it a caller has to discover rather than assume
-(§spec:dynamic-properties).
+``parameters`` reads a stored ONNX graph's live inputs, which the CLI's
+``--onnx`` writes until the graph is retired (§spec:execution-model).
 """
 
 from __future__ import annotations
 
-# Assigned before the imports below because ``addressing`` reads it back off
-# this module to stamp an emitted graph's provenance.
+# Assigned before the imports below because ``addressing`` and ``transpiler``
+# read it back off this module to stamp an artifact's provenance.
 __version__ = "0.1.0"
 
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from ocio_codegen.addressing import (
     DEFAULT_CONFIG,
@@ -30,15 +30,12 @@ from ocio_codegen.addressing import (
     resolve_display_view,
 )
 from ocio_codegen.builder import parameters
-from ocio_codegen.compiler import compile_processor
-from ocio_codegen.transpiler import UnsupportedOpError
-
-if TYPE_CHECKING:
-    import onnx
+from ocio_codegen.transpiler import Kernel, UnsupportedOpError, transpile
 
 __all__ = [
     "DEFAULT_CONFIG",
     "AddressError",
+    "Kernel",
     "UnsupportedOpError",
     "__version__",
     "compile_colorspaces",
@@ -50,22 +47,22 @@ __all__ = [
 
 def compile_colorspaces(
     src: str, dst: str, *, config: str = DEFAULT_CONFIG, exposure: bool = False
-) -> onnx.ModelProto:
-    """Compile the transform from one color space to another.
+) -> Kernel:
+    """Returns the kernel record for the transform from one color space to
+    another.
 
-    ``src`` and ``dst`` may each be a color space name, an alias, or a role.
-    ``config`` is a built-in URI (``ocio://…``) or a filesystem path, and is
-    recorded in the emitted graph beside the name it resolved to. ``src`` and
-    ``dst`` may name the same space. ``exposure`` leads the transform with a
-    live linear exposure, taken as the ``EXPOSURE`` input
-    (§spec:exposed-render).
+    ``src`` and ``dst`` may each be a color space name, an alias, or a role,
+    and may name the same space. ``config`` is a built-in URI (``ocio://…``)
+    or a filesystem path, and is recorded beside the name it resolved to.
+    ``exposure`` leads the transform with a live linear exposure, taken as the
+    ``stops`` argument (§spec:exposed-render).
 
     Raises ``AddressError`` if the loaded config cannot resolve a name, and
-    ``UnsupportedOpError`` if the transform carries an op this compiler does
-    not emit — refused rather than approximated (§spec:op-coverage).
+    ``UnsupportedOpError`` if the transform carries what the transpiler has
+    no path for — refused rather than approximated (§spec:op-coverage).
     """
     loaded = load_config(config)
-    return compile_processor(
+    return transpile(
         resolve_colorspaces(loaded, src, dst, uri=config, exposure=exposure)
     )
 
@@ -78,18 +75,18 @@ def compile_display_view(
     config: str = DEFAULT_CONFIG,
     grade: str | None = None,
     exposure: bool = False,
-) -> onnx.ModelProto:
-    """Compile the transform from a color space to a display view.
+) -> Kernel:
+    """Returns the kernel record for the transform from a color space to a
+    display view.
 
     ``src`` defaults to the config's reference space. ``grade`` names an ASC
-    CDL style (``"ASC"``) for a render led by a live grade in ``src``, whose
-    four parameters the graph takes as inputs (§spec:graded-render).
-    ``exposure`` leads the render, and any grade, with a live linear exposure
-    (§spec:exposed-render). Refuses on the same terms as
-    ``compile_colorspaces``.
+    CDL style (``"ASC"``) for a render led by a live grade in ``src``, taken as
+    the ``g`` argument (§spec:graded-render). ``exposure`` leads the render,
+    and any grade, with a live linear exposure (§spec:exposed-render). Refuses
+    on the same terms as ``compile_colorspaces``.
     """
     loaded = load_config(config)
-    return compile_processor(
+    return transpile(
         resolve_display_view(
             loaded,
             display,
@@ -103,7 +100,7 @@ def compile_display_view(
 
 
 def __getattr__(name: str) -> Any:
-    """Serve ``verify`` lazily.
+    """Serves ``verify`` lazily.
 
     The oracle executes an emitted graph, which needs an ONNX runtime.
     Compiling does not need one, and this package is not an executor

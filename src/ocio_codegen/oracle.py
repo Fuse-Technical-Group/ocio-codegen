@@ -474,7 +474,7 @@ def grade_parameters(grade: Grade) -> dict[str, Any]:
 
 def verify_kernel(
     resolved: Resolved,
-    source: str | None = None,
+    kernel: transpiler.Kernel | None = None,
     *,
     grade: Grade | None = None,
     exposure: float | None = None,
@@ -483,7 +483,7 @@ def verify_kernel(
 
     The same lattice and the same reference as the graph's verification
     (§spec:verification); only the tolerance differs, for the reason it
-    documents. A caller holding the source it is about to write hands it
+    documents. A caller holding the kernel it is about to write hands it
     over, so what is verified is the artifact. A graded request is held at
     ``grade``, its identity when none is given, against OCIO's processor led by
     the same CDL (§spec:graded-render), and an exposed one at ``exposure``, its
@@ -496,7 +496,7 @@ def verify_kernel(
     return compare(
         cpu_reference(reference, samples),
         cuda.run_kernel(
-            transpiler.kernel_source(resolved) if source is None else source,
+            transpiler.transpile(resolved) if kernel is None else kernel,
             samples,
             grade=grade,
             exposure=exposure,

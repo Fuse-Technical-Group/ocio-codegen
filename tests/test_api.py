@@ -1,53 +1,80 @@
-"""The package's public surface (§spec:op-emission).
+"""The package's public surface (§spec:cuda-kernel).
 
 Two entry points, each loading a config, resolving a request against it, and
-compiling the processor OCIO returns. They hold no logic of their own, so what
-is worth testing is that they wire the right modules together and that what
-they hand back verifies.
+transpiling the processor OCIO returns into the kernel record. They hold no
+logic of their own, so what is worth testing is that the record carries what
+a consumer needs to place the kernel, and that its source compiles.
 """
 
-import onnx
+import dataclasses
+import re
+
+import PyOpenColorIO as OCIO
 import pytest
 
 import ocio_codegen
 from ocio_codegen import (
     AddressError,
+    Kernel,
     compile_colorspaces,
     compile_display_view,
 )
 from ocio_codegen.addressing import (
     DEFAULT_CONFIG,
-    METADATA_PREFIX,
-    TARGET_ENCODING_KEY,
-    Resolved,
     reference_space,
     resolve_colorspaces,
-    resolve_display_view,
 )
-from ocio_codegen.builder import PRECISION
-from ocio_codegen.compiler import compile_processor, op_names
 from ocio_codegen.oracle import verify as oracle_verify
+from ocio_codegen.transpiler import transpile
 
-#: The pair §spec:verification names: a camera log
-#: encoding back to the reference.
+#: The pair §spec:verification names: a camera log encoding back to the
+#: reference.
 PAIR = ("Log3G10 REDWideGamutRGB", "ACES2065-1")
+
+#: The request the section's Verify names: a camera's log encoding rendered
+#: through the heaviest view in the pinned config.
+RED_TO_DISPLAY = ("sRGB - Display", "ACES 2.0 - SDR 100 nits (Rec.709)")
+RED = "Log3G10 REDWideGamutRGB"
 
 #: A closed-form display view.
 DISPLAY_VIEW = ("sRGB - Display", "Un-tone-mapped")
 
-#: A tone-mapped view on the same display, which reaches it through the ACES
-#: 2.0 output transform — the heaviest op either entry point emits.
-TONE_MAPPED_VIEW = ("sRGB - Display", "ACES 2.0 - SDR 100 nits (Rec.709)")
+#: An architecture NVRTC compiles for with no device present.
+CENSUS_ARCH = "compute_75"
+
+#: How a header line reads: a comment, a key, a value.
+HEADER_LINE = re.compile(r"^// (\S+): (.*)$")
 
 
-def metadata(model):
-    return {entry.key: entry.value for entry in model.metadata_props}
+def header(kernel: Kernel) -> dict[str, str]:
+    """Returns the keyed lines of the kernel's header comment."""
+    keyed = {}
+    for line in kernel.code.splitlines():
+        if not line.startswith("//"):
+            break
+        match = HEADER_LINE.match(line)
+        if match:
+            keyed[match[1]] = match[2]
+    return keyed
+
+
+def compiles(code: str) -> None:
+    """Compiles ``code`` under NVRTC, or raises with NVRTC's log."""
+    from ocio_codegen import cuda
+
+    cuda.compile_ptx(code, CENSUS_ARCH)
+
+
+@pytest.fixture(scope="module")
+def red_render():
+    return compile_display_view(*RED_TO_DISPLAY, src=RED)
 
 
 def test_the_package_exports_what_it_says_it_does():
     assert set(ocio_codegen.__all__) == {
         "AddressError",
         "DEFAULT_CONFIG",
+        "Kernel",
         "UnsupportedOpError",
         "__version__",
         "compile_colorspaces",
@@ -59,13 +86,6 @@ def test_the_package_exports_what_it_says_it_does():
         assert getattr(ocio_codegen, name) is not None
 
 
-def test_a_graph_without_a_grade_carries_no_live_parameters():
-    """``parameters`` answers off the artifact, so a caller asks what it can
-    vary rather than assuming (§spec:dynamic-properties). Nothing in the pinned
-    config carries a dynamic property, so this pair's answer is empty."""
-    assert ocio_codegen.parameters(compile_colorspaces(*PAIR)) == {}
-
-
 def test_the_re_exports_are_the_originals():
     assert ocio_codegen.DEFAULT_CONFIG == DEFAULT_CONFIG
     assert ocio_codegen.verify is oracle_verify
@@ -73,47 +93,112 @@ def test_the_re_exports_are_the_originals():
     assert issubclass(ocio_codegen.UnsupportedOpError, NotImplementedError)
 
 
-def test_compile_colorspaces_returns_a_model_that_verifies(config, check):
-    model = compile_colorspaces(*PAIR)
-    assert isinstance(model, onnx.ModelProto)
-    result = check(config.getProcessor(*PAIR), model=model)
-    assert result.ok, str(result)
-    assert result.compared > 0
+def test_a_display_view_returns_the_record_with_separate_endpoints(red_render):
+    """The section's Verify: the source and the target are fields a consumer
+    reads, not text it parses."""
+    assert isinstance(red_render, Kernel)
+    assert red_render.source == RED
+    assert red_render.target == "sRGB - Display"
+    assert red_render.view == RED_TO_DISPLAY[1]
 
 
-def test_compile_colorspaces_records_its_provenance_and_precision():
-    recorded = metadata(compile_colorspaces(*PAIR))
-    assert recorded[f"{METADATA_PREFIX}config.uri"] == DEFAULT_CONFIG
-    assert recorded[f"{METADATA_PREFIX}endpoints"] == f"{PAIR[0]} -> {PAIR[1]}"
-    assert recorded[f"{METADATA_PREFIX}precision"] == PRECISION == "float32"
+def test_a_plain_kernel_names_its_two_entry_points(red_render):
+    entries = {entry.precision: entry for entry in red_render.entry_points}
+    assert entries["f32"].name == "apply_f32"
+    assert entries["f16"].name == "apply_f16"
+    assert all(entry.arguments == () for entry in entries.values())
+    for entry in entries.values():
+        assert f'extern "C" __global__ void {entry.name}(' in red_render.code
 
 
-def test_compile_display_view_returns_a_model_that_verifies(config, check):
-    model = compile_display_view(*DISPLAY_VIEW)
-    processor = resolve_display_view(
-        config, *DISPLAY_VIEW, uri=DEFAULT_CONFIG
-    ).processor
-    result = check(processor, model=model)
-    assert result.ok, str(result)
-    assert result.compared > 0
+def test_the_record_source_compiles_under_nvrtc(red_render):
+    compiles(red_render.code)
 
 
-def test_compile_display_view_defaults_its_source_to_the_reference(config):
-    recorded = metadata(compile_display_view(*DISPLAY_VIEW))
-    display, view = DISPLAY_VIEW
-    expected = f"{reference_space(config)} -> {display} / {view}"
-    assert recorded[f"{METADATA_PREFIX}endpoints"] == expected
+def test_the_record_carries_its_provenance(red_render):
+    assert red_render.config_uri == DEFAULT_CONFIG
+    assert red_render.config_name
+    assert red_render.ocio_version == OCIO.GetVersion()
+    assert red_render.encoding == "sdr-video"
 
 
-def test_compile_display_view_takes_an_explicit_source(config):
-    recorded = metadata(compile_display_view(*DISPLAY_VIEW, src="ACEScg"))
-    display, view = DISPLAY_VIEW
-    assert recorded[f"{METADATA_PREFIX}endpoints"] == f"ACEScg -> {display} / {view}"
+def test_the_record_is_immutable(red_render):
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        red_render.source = "ACEScg"
+
+
+def test_the_header_carries_the_records_facts_under_the_package_name(red_render):
+    """A file stored long before it runs still says what it was compiled
+    from, and the provenance names the tool that wrote it."""
+    keyed = header(red_render)
+    assert keyed
+    assert all(key.startswith("ocio_codegen.") for key in keyed)
+    assert keyed["ocio_codegen.source"] == RED
+    assert keyed["ocio_codegen.target"] == "sRGB - Display"
+    assert keyed["ocio_codegen.view"] == RED_TO_DISPLAY[1]
+    assert keyed["ocio_codegen.config.uri"] == DEFAULT_CONFIG
+    assert keyed["ocio_codegen.ocio.version"] == OCIO.GetVersion()
+    assert keyed["ocio_codegen.target.encoding"] == "sdr-video"
+    assert keyed["ocio_codegen.version"] == ocio_codegen.__version__
+    assert keyed["ocio_codegen.entry.f32"] == "apply_f32"
+    assert keyed["ocio_codegen.device_function"] == red_render.device_function
+
+
+def test_a_consumer_kernel_calls_the_device_function_per_pixel(red_render):
+    """A consumer compiling the source into a kernel of its own calls the
+    transform per pixel, without a launch of its own."""
+    consumer = f"""
+extern "C" __global__ void consumer(float* rgb, int n) {{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    vec3 c = {red_render.device_function}(
+        vec3(rgb[3 * i], rgb[3 * i + 1], rgb[3 * i + 2]));
+    rgb[3 * i] = c.x;
+    rgb[3 * i + 1] = c.y;
+    rgb[3 * i + 2] = c.z;
+}}
+"""
+    compiles(red_render.code + consumer)
+
+
+def test_a_conversion_returns_the_record_with_no_view():
+    kernel = compile_colorspaces(*PAIR)
+    assert (kernel.source, kernel.target, kernel.view) == (*PAIR, None)
+    assert "ocio_codegen.view" not in header(kernel)
+
+
+def test_a_display_view_defaults_its_source_to_the_reference(config):
+    kernel = compile_display_view(*DISPLAY_VIEW)
+    assert kernel.source == reference_space(config)
+
+
+def test_live_arguments_are_listed_in_launch_order():
+    """Each live argument names its step, its name and its default, in the
+    order the entry point takes them after the pixel count
+    (§spec:dynamic-properties)."""
+    kernel = compile_display_view(*DISPLAY_VIEW, grade="ASC", exposure=True)
+    (f32,) = [entry for entry in kernel.entry_points if entry.precision == "f32"]
+    assert f32.name == "apply_exp_cdl_f32"
+    exposure, grade = f32.arguments
+    assert (exposure.step, exposure.name, exposure.type) == (
+        "exposure",
+        "stops",
+        "float",
+    )
+    assert exposure.default == (0.0,)
+    assert (grade.step, grade.name, grade.type) == ("cdl", "g", "Grade")
+    assert grade.default == (1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0)
+    assert re.search(
+        r"void apply_exp_cdl_f32\([^)]*float stops, Grade g\)", kernel.code
+    )
+    compiles(kernel.code)
 
 
 def test_both_entry_points_accept_a_config(config_uri):
-    assert compile_colorspaces(*PAIR, config=config_uri) is not None
-    assert compile_display_view(*DISPLAY_VIEW, config=config_uri) is not None
+    assert compile_colorspaces(*PAIR, config=config_uri).config_uri == config_uri
+    assert compile_display_view(*DISPLAY_VIEW, config=config_uri).config_uri == (
+        config_uri
+    )
 
 
 def test_an_unresolvable_color_space_is_refused_against_the_loaded_config():
@@ -126,40 +211,11 @@ def test_an_unresolvable_view_is_refused_against_the_loaded_config():
         compile_display_view("sRGB - Display", "Not A View")
 
 
-def test_a_tone_mapped_display_view_returns_a_model_that_verifies(config, check):
-    """The request this entry point used to refuse. It is what a consumer
-    running a scene-referred working space actually asks for, so the public
-    surface is held against the oracle on it rather than on the closed-form
-    view alone."""
-    model = compile_display_view(*TONE_MAPPED_VIEW)
-    processor = resolve_display_view(
-        config, *TONE_MAPPED_VIEW, uri=DEFAULT_CONFIG
-    ).processor
-    result = check(processor, model=model)
-    assert result.ok, str(result)
-    assert result.compared > 0
-
-
-def test_a_view_with_no_ops_compiles_to_a_pass_through(config, check):
-    """``Raw`` resolves to an empty op list, which the builder closes over with
-    an Identity rather than failing to make a graph."""
-    processor = resolve_display_view(
-        config, "sRGB - Display", "Raw", uri=DEFAULT_CONFIG
-    ).processor
-    assert op_names(processor) == []
-    result = check(processor, model=compile_display_view("sRGB - Display", "Raw"))
-    assert result.ok, str(result)
-
-
 def test_the_entry_points_hold_no_logic_of_their_own(config, config_uri):
-    """Each is the composition of loading, resolving, and compiling — so a
-    model built by hand out of those three parts is the same model."""
+    """Each is the composition of loading, resolving, and transpiling — so a
+    record built by hand out of those three parts is the same record."""
     resolved = resolve_colorspaces(config, *PAIR, uri=config_uri)
-    assert isinstance(resolved, Resolved)
-    assert (
-        compile_colorspaces(*PAIR).SerializeToString()
-        == compile_processor(resolved).SerializeToString()
-    )
+    assert compile_colorspaces(*PAIR) == transpile(resolved)
 
 
 @pytest.mark.parametrize(
@@ -170,12 +226,11 @@ def test_the_entry_points_hold_no_logic_of_their_own(config, config_uri):
         (("ACES2065-1", "ACEScct"), "log"),
     ],
 )
-def test_compile_colorspaces_records_the_targets_encoding(pair, encoding):
+def test_a_conversion_records_the_targets_encoding(pair, encoding):
     """A consumer bounds a frame by whether it is an encoded signal or a
-    quantity of light, and the config answers that per space: the graph
+    quantity of light, and the config answers that per space: the record
     carries the answer so its consumer needs no config of its own."""
-    recorded = metadata(compile_colorspaces(*pair))
-    assert recorded[TARGET_ENCODING_KEY] == encoding
+    assert compile_colorspaces(*pair).encoding == encoding
 
 
 @pytest.mark.parametrize(
@@ -185,6 +240,5 @@ def test_compile_colorspaces_records_the_targets_encoding(pair, encoding):
         (("Rec.2100-PQ - Display", "ACES 2.0 - HDR 1000 nits (P3 D65)"), "hdr-video"),
     ],
 )
-def test_compile_display_view_records_the_displays_encoding(display_view, encoding):
-    recorded = metadata(compile_display_view(*display_view))
-    assert recorded[TARGET_ENCODING_KEY] == encoding
+def test_a_display_view_records_the_displays_encoding(display_view, encoding):
+    assert compile_display_view(*display_view).encoding == encoding

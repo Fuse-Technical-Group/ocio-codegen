@@ -90,8 +90,8 @@ def test_an_ungraded_render_records_no_grade(config, config_uri):
 
 
 def test_the_public_entry_point_takes_the_grade(config_uri):
-    model = compile_display_view(DISPLAY, VIEW, src=SOURCE, grade="ASC")
-    assert CDL_SLOPE in parameters(model)
+    kernel = compile_display_view(DISPLAY, VIEW, src=SOURCE, grade="ASC")
+    assert [a.name for a in kernel.arguments] == ["g"]
 
 
 @pytest.mark.parametrize("style", ["FILM", "NO_CLAMP"])
@@ -134,17 +134,18 @@ class TestKernelSource:
     def test_graded_entry_points_replace_the_plain_ones(self, graded):
         """A consumer launching the plain entry on a graded kernel fails to
         find it, rather than running it with an argument missing."""
-        source = transpiler.kernel_source(graded)
+        source = transpiler.transpile(graded).code
         assert "apply_cdl_f32" in source
         assert "apply_cdl_f16" in source
         assert "void apply_f32(" not in source
 
-    def test_the_grade_style_is_in_the_header(self, graded):
-        source = transpiler.kernel_source(graded)
-        assert f"// {GRADE_KEY}: {graded.grade}" in source
+    def test_the_grade_is_in_the_header(self, graded):
+        source = transpiler.transpile(graded).code
+        header = "// ocio_codegen.arguments: Grade g = 1 1 1 0 0 0 1 1 1 1 (cdl)\n"
+        assert header in source
 
     def test_compiles_without_a_device(self, graded):
-        cuda.compile_ptx(transpiler.kernel_source(graded), "compute_75")
+        cuda.compile_ptx(transpiler.transpile(graded).code, "compute_75")
 
 
 @pytest.mark.usefixtures("cuda_runtime")
@@ -157,11 +158,11 @@ class TestKernel:
     def test_the_half_entry_tracks_the_float_one(self, graded):
         from ocio_codegen.oracle import lattice
 
-        source = transpiler.kernel_source(graded)
+        kernel = transpiler.transpile(graded)
         samples = lattice(graded.processor)
         grade = GRADES[2]
-        f32 = cuda.run_kernel(source, samples, grade=grade)
-        f16 = cuda.run_kernel(source, samples, precision="f16", grade=grade)
+        f32 = cuda.run_kernel(kernel, samples, grade=grade)
+        f16 = cuda.run_kernel(kernel, samples, precision="f16", grade=grade)
         assert np.isfinite(f16).all()
         assert np.abs(f16 - f32).max() < 1e-2
 
@@ -169,7 +170,7 @@ class TestKernel:
         from ocio_codegen.oracle import lattice
 
         with pytest.raises(ValueError, match="grade"):
-            cuda.run_kernel(transpiler.kernel_source(graded), lattice())
+            cuda.run_kernel(transpiler.transpile(graded), lattice())
 
 
 def test_grade_values_match_ocio_setters():

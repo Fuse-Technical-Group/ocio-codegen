@@ -15,7 +15,7 @@ from collections.abc import Iterator
 import numpy as np
 
 from ocio_codegen.addressing import Grade
-from ocio_codegen.transpiler import CHANNELS, entry_name, grade_argument
+from ocio_codegen.transpiler import CHANNELS, Kernel, grade_argument
 
 __all__ = [
     "compile_cubin",
@@ -120,7 +120,7 @@ def _compile(source: str, arch: str, *, cubin: bool) -> bytes:
 
 
 def run_kernel(
-    source: str,
+    kernel: Kernel,
     samples: np.ndarray,
     precision: str = "f32",
     *,
@@ -135,8 +135,9 @@ def run_kernel(
     ``grade``, which it needs, and a plain one refuses one it cannot take; an
     exposed kernel runs at ``exposure``, in stops, the same way.
     """
-    exposed = "float stops" in source
-    graded = "Grade g" in source
+    steps = {argument.step for argument in kernel.arguments}
+    exposed = "exposure" in steps
+    graded = "cdl" in steps
     if graded and grade is None:
         raise ValueError("a graded kernel needs the grade it runs at")
     if grade is not None and not graded:
@@ -145,15 +146,17 @@ def run_kernel(
         raise ValueError("an exposed kernel needs the exposure it runs at")
     if exposure is not None and not exposed:
         raise ValueError("this kernel takes no exposure")
-    entry = entry_name(precision, exposure=exposed, graded=graded)
     from cuda.bindings import driver as cu
 
     shape = np.shape(samples)
     planes = np.ascontiguousarray(np.reshape(samples, (CHANNELS, -1)), dtype=np.float32)
     host_in = planes if precision == "f32" else planes.astype(np.float16)
 
-    with loaded(source, entry) as kernel, device_planes(host_in) as (d_in, d_out):
-        launch(kernel, d_in, d_out, planes.shape[1], exposure=exposure, grade=grade)
+    with (
+        loaded(kernel.code, kernel.entry(precision)) as function,
+        device_planes(host_in) as (d_in, d_out),
+    ):
+        launch(function, d_in, d_out, planes.shape[1], exposure=exposure, grade=grade)
         host_out = np.empty_like(host_in)
         _check(cu.cuMemcpyDtoH(host_out.ctypes.data, d_out, host_out.nbytes))
     return np.reshape(host_out.astype(np.float32), shape)
