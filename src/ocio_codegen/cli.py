@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from collections.abc import Callable, Sequence
 from typing import Any
@@ -291,7 +292,7 @@ def _parse_step(item: Any, where: str) -> Step:
                 _text(item["from"]), _text(item["display"]), _text(item["view"])
             )
         if kind == "exposure":
-            return Exposure(_number(item["exposure"]))
+            return Exposure(_number(item["exposure"], "exposure"))
         # Only the keys the file names: Grade's defaults are the identity.
         grade = Grade(
             **{
@@ -312,10 +313,16 @@ def _text(value: Any) -> str:
     return value
 
 
-def _number(value: Any) -> float:
-    """Returns ``value`` as a float when it is a JSON number."""
+def _number(value: Any, name: str) -> float:
+    """Returns ``value`` as a float when it is a finite JSON number.
+
+    JSON's parser reads ``NaN`` and ``Infinity``, and a kernel stored with
+    one as a default renders nothing, so ``name`` is refused for either.
+    """
     if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise TypeError(f"expected a number, found {value!r}")
+        raise TypeError(f"{name} takes a number, found {value!r}")
+    if not math.isfinite(value):
+        raise ValueError(f"{name} takes a finite number, found {value!r}")
     return float(value)
 
 
@@ -323,7 +330,7 @@ def _triple(value: Any, name: str) -> tuple[float, float, float]:
     """Returns a per-channel setting as three floats."""
     if not isinstance(value, (list, tuple)) or len(value) != 3:
         raise TypeError(f"{name} takes three numbers, one per channel; found {value!r}")
-    red, green, blue = (_number(v) for v in value)
+    red, green, blue = (_number(v, name) for v in value)
     return red, green, blue
 
 
@@ -332,7 +339,7 @@ _GRADE_KEYS: dict[str, Callable[[Any, str], Any]] = {
     "slope": _triple,
     "offset": _triple,
     "power": _triple,
-    "saturation": lambda value, _: _number(value),
+    "saturation": _number,
 }
 
 

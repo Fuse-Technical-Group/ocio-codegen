@@ -807,3 +807,18 @@ def test_a_chain_file_takes_no_short_form_names(extra, tmp_path, capsys):
         main([*argv, "--cuda", str(tmp_path / "k.cu")])
     assert caught.value.code == USAGE
     assert "--chain" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("token", ["NaN", "Infinity", "-Infinity"])
+def test_a_chain_file_setting_a_non_finite_value_is_refused_by_name(
+    tmp_path, capsys, token
+):
+    """JSON's parser reads these tokens, and a kernel stored with one as its
+    default renders nothing a consumer can see."""
+    path = tmp_path / "chain.json"
+    path.write_text(f'[{{"from": "ACEScct", "to": "ACEScg"}}, {{"exposure": {token}}}]')
+    kernel = tmp_path / "chain.cu"
+    argv = ["compile", "--chain", str(path), "--cuda", str(kernel)]
+    assert main(argv) == CANNOT_RESOLVE
+    assert "exposure" in capsys.readouterr().err
+    assert not kernel.exists()
