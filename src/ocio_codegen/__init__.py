@@ -36,8 +36,9 @@ from ocio_codegen.addressing import (
     Grade,
     Step,
     load_config,
-    reference_space,
     resolve_chain,
+    resolve_colorspaces,
+    resolve_display_view,
 )
 from ocio_codegen.transpiler import Kernel, UnsupportedOpError, transpile
 
@@ -86,7 +87,7 @@ def compile_colorspaces(src: str, dst: str, *, config: str = DEFAULT_CONFIG) -> 
     and may name the same space. Refuses on the same terms as
     ``compile_chain``.
     """
-    return compile_chain([Conversion(src, dst)], config=config)
+    return transpile(resolve_colorspaces(load_config(config), src, dst, uri=config))
 
 
 def compile_display_view(
@@ -102,10 +103,8 @@ def compile_display_view(
     ``src`` defaults to the config's reference space. Refuses on the same
     terms as ``compile_chain``.
     """
-    loaded = load_config(config)
-    src = src if src is not None else reference_space(loaded)
     return transpile(
-        resolve_chain(loaded, Chain((DisplayView(src, display, view),)), uri=config)
+        resolve_display_view(load_config(config), display, view, src=src, uri=config)
     )
 
 
