@@ -30,7 +30,7 @@ from ocio_codegen.addressing import (
     Exposure,
     Grade,
     Resolved,
-    dynamic_transform,
+    carrier,
 )
 from ocio_codegen.builder import INPUT
 from ocio_codegen.compiler import compile_processor
@@ -522,11 +522,13 @@ def checks(resolved: Resolved, kernel: transpiler.Kernel) -> list[tuple | None]:
     carries dynamic stays at the config's value, ``None``."""
     steps = checked_settings(resolved.chain)
     held = {}
-    for kind in dict.fromkeys(a.step for a in kernel.arguments if a.from_config):
-        carrier = dynamic_transform(resolved.processor, kind)
-        if carrier is not None:
+    kinds = dict.fromkeys(a.step for a in kernel.arguments if a.from_config)
+    group = resolved.processor.createGroupTransform() if kinds else ()
+    for kind in kinds:
+        transform = carrier(group, kind)
+        if transform is not None:
             held[kind] = [
-                value(carrier.getStyle()) if callable(value) else value
+                value(transform.getStyle()) if callable(value) else value
                 for value in CONFIG_PROPERTIES[kind].checks
             ]
     # `checked_settings` lists a live step's setting at its place among the

@@ -109,7 +109,10 @@ class ConfigProperty:
     uniforms' names after the resource prefix, which is how a uniform is
     told to belong to it. ``checks`` are the settings verification holds it
     at beside the config's value, each a value or, where the setting depends
-    on the op's style, a function of the style.
+    on the op's style, a function of the style. ``read_back`` says whether
+    a setting reaches the kernel only as OCIO lays it out across its
+    uniforms, read back off the shader: a grading value is an object, where
+    an exposure, contrast or gamma is the one number its uniform carries.
     """
 
     transform: type
@@ -118,6 +121,7 @@ class ConfigProperty:
     tag: str
     uniform: str
     checks: tuple
+    read_back: bool
 
 
 def _primary(style, *, contrast: float, gamma: float, saturation: float):
@@ -155,6 +159,7 @@ CONFIG_PROPERTIES = {
         tag="exposure",
         uniform="exposure_contrast_exposureVal",
         checks=(2.0, -2.0),
+        read_back=False,
     ),
     "CONTRAST": ConfigProperty(
         OCIO.ExposureContrastTransform,
@@ -163,6 +168,7 @@ CONFIG_PROPERTIES = {
         tag="contrast",
         uniform="exposure_contrast_contrastVal",
         checks=(1.25, 0.8),
+        read_back=False,
     ),
     "GAMMA": ConfigProperty(
         OCIO.ExposureContrastTransform,
@@ -171,6 +177,7 @@ CONFIG_PROPERTIES = {
         tag="gamma",
         uniform="exposure_contrast_gammaVal",
         checks=(1.2, 0.85),
+        read_back=False,
     ),
     "GRADING_PRIMARY": ConfigProperty(
         OCIO.GradingPrimaryTransform,
@@ -182,6 +189,7 @@ CONFIG_PROPERTIES = {
             lambda style: _primary(style, contrast=1.1, gamma=0.9, saturation=1.2),
             lambda style: _primary(style, contrast=0.9, gamma=1.15, saturation=0.8),
         ),
+        read_back=True,
     ),
     "GRADING_TONE": ConfigProperty(
         OCIO.GradingToneTransform,
@@ -193,6 +201,7 @@ CONFIG_PROPERTIES = {
             lambda style: _tone(style, midtones=1.2, contrast=1.1),
             lambda style: _tone(style, midtones=0.85, contrast=0.9),
         ),
+        read_back=True,
     ),
 }
 
@@ -201,16 +210,17 @@ def dynamic_transform(processor: OCIO.Processor, kind: str) -> OCIO.Transform | 
     """Returns the op in ``processor`` carrying the dynamic property ``kind``,
     as a transform, or ``None`` where no op carries it dynamic. OCIO keeps one
     of each kind per processor, so the first is the one."""
-    return _carrier(processor.createGroupTransform(), kind)
+    return carrier(processor.createGroupTransform(), kind)
 
 
-def _carrier(transforms: Iterable[OCIO.Transform], kind: str) -> OCIO.Transform | None:
-    """Returns the first of ``transforms`` carrying ``kind`` dynamic."""
-    carrier = CONFIG_PROPERTIES[kind]
+def carrier(transforms: Iterable[OCIO.Transform], kind: str) -> OCIO.Transform | None:
+    """Returns the first of ``transforms`` carrying ``kind`` dynamic, such as
+    the ops of one ``createGroupTransform`` asked for several kinds."""
+    recipe = CONFIG_PROPERTIES[kind]
     for transform in transforms:
         if (
-            isinstance(transform, carrier.transform)
-            and getattr(transform, carrier.dynamic)()
+            isinstance(transform, recipe.transform)
+            and getattr(transform, recipe.dynamic)()
         ):
             return transform
     return None
@@ -520,7 +530,7 @@ class Resolved:
     def processor(self) -> OCIO.Processor:
         """Returns OCIO's processor for the whole chain, each live step at the
         setting it authors."""
-        return self.reference()
+        return self._at_settings(None)
 
     def reference(
         self,
@@ -540,21 +550,29 @@ class Resolved:
         verification sees. Raises ``ValueError`` when ``settings`` does not
         hold one setting per live step.
         """
-        processor = self._at_settings(settings)
+        # The group is a copy of the processor's ops, so setting a property
+        # on it leaves the cached processor as the config authors it.
+        processor = self.processor if settings is None else self._at_settings(settings)
         if not properties:
             return processor
         group = processor.createGroupTransform()
         for kind, value in properties.items():
-            transform = _carrier(group, kind)
+            transform = carrier(group, kind)
             if transform is not None:
                 getattr(transform, CONFIG_PROPERTIES[kind].setter)(value)
-        # OCIO's processor cache keys a dynamic op without its value, so a
-        # cached config would answer with the processor at the config's value.
+        return _processor(
+            self._uncached, [group], uri=self.config_uri, flags=self.optimization
+        )
+
+    @functools.cached_property
+    def _uncached(self) -> OCIO.Config:
+        """Returns an empty config that caches no processor, which `reference`
+        builds a processor with a property set in. OCIO's processor cache
+        keys a dynamic op without its value, so a caching config would answer
+        with the processor at the config's value."""
         uncached = OCIO.Config.CreateRaw()
         uncached.setProcessorCacheFlags(OCIO.PROCESSOR_CACHE_OFF)
-        return _processor(
-            uncached, [group], uri=self.config_uri, flags=self.optimization
-        )
+        return uncached
 
     def _at_settings(self, settings: Sequence[Any] | None) -> OCIO.Processor:
         """Returns `reference`'s processor before any property is set."""

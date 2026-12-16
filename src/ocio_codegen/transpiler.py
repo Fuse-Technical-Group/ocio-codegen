@@ -750,26 +750,38 @@ def launch_settings(
     kernel: Kernel, settings: Sequence[Any], processor: OCIO.Processor
 ) -> list[Any]:
     """Returns ``settings``, one per argument of ``kernel``, as a launch takes
-    them: a live step's ``None`` at the setting it authors, and each
-    property's at its value in ``processor``, read off the uniform OCIO's
-    shader for it carries. So a kernel launched with them runs as
-    ``processor`` does where a property is set off the config's value."""
+    them: ``None`` at the live step's authored setting or the config's value,
+    and a grading property's at its value in ``processor``, read off the
+    uniform OCIO's shader for it carries. So a kernel launched with them runs
+    as ``processor`` does where a property is set off the config's value."""
+
+    def read_back(argument: Argument) -> bool:
+        return argument.from_config and CONFIG_PROPERTIES[argument.step].read_back
+
     held = {}
-    desc = OCIO.GpuShaderDesc.CreateShaderDesc(language=LANGUAGE)
-    if any(a.from_config for a in kernel.arguments):
+    # Extracting a shader costs a GPU processor, which only a grading
+    # property's setting needs: any other is the number its uniform carries.
+    if any(map(read_back, kernel.arguments)):
+        desc = OCIO.GpuShaderDesc.CreateShaderDesc(language=LANGUAGE)
         processor.getOptimizedGPUProcessor(OPTIMIZATION_FLAGS).extractGpuShaderInfo(
             desc
         )
-    for name, uniform in desc.getUniforms():
-        claimed = _property_of(name)
-        if claimed is not None and uniform.type in _UNIFORM_TYPES:
-            held[claimed[1]] = _UNIFORM_TYPES[uniform.type].read(uniform)
+        for name, uniform in desc.getUniforms():
+            claimed = _property_of(name)
+            if claimed is not None and uniform.type in _UNIFORM_TYPES:
+                held[claimed[1]] = _UNIFORM_TYPES[uniform.type].read(uniform)
+
+    def launched(argument: Argument, setting: Any) -> Any:
+        if read_back(argument):
+            return held[_suffix(argument.name, argument.step)]
+        if setting is not None:
+            return setting
+        if argument.from_config:
+            return argument.default
+        return kernel.steps[argument.position].setting
+
     return [
-        held[_suffix(a.name, a.step)]
-        if a.from_config
-        else kernel.steps[a.position].setting
-        if setting is None
-        else setting
+        launched(a, setting)
         for a, setting in zip(kernel.arguments, settings, strict=True)
     ]
 
