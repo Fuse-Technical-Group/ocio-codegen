@@ -1,23 +1,21 @@
-"""The lattice, the tolerance, and the reference (§spec:verification,
-§spec:verification).
+"""The lattice, the tolerance, and the reference (§spec:verification).
 
-The harness is the failing test every emitter is written against, so its own
-failure modes are worth testing directly: a lattice that misses the
-interesting inputs, or a tolerance that accepts a deviation it should not,
-would pass a misread parameter through in silence.
+The harness is what every kernel is held against, so its own failure modes
+are worth testing directly: a lattice that misses the interesting inputs,
+or a tolerance that accepts a deviation it should not, would pass a misread
+parameter through in silence.
 """
-
-import dataclasses
 
 import numpy as np
 import PyOpenColorIO as OCIO
 import pytest
 
-from ocio_codegen import emitters
+from ocio_codegen import breakpoints
 from ocio_codegen.addressing import resolve_colorspaces
 from ocio_codegen.oracle import (
     OPTIMIZATION_FLAGS,
     TOLERANCE,
+    Tolerance,
     compare,
     cpu_reference,
     lattice,
@@ -40,7 +38,7 @@ def contains(samples: np.ndarray, value: float) -> bool:
     return bool((values(samples) == np.float32(value)).any())
 
 
-def test_lattice_has_the_graph_shape_and_precision():
+def test_lattice_has_the_kernels_sample_shape_and_precision():
     samples = lattice()
     assert samples.dtype == np.float32
     assert samples.ndim == 4
@@ -85,17 +83,14 @@ def test_lattice_channels_are_not_identical():
 def test_matrix_declares_no_breakpoints(config):
     processor = config.getProcessor("ACEScg", "ACES2065-1")
     transform = processor.createGroupTransform()[0]
-    assert emitters.breakpoints(transform) == []
+    assert breakpoints.breakpoints(transform) == []
     assert values(lattice(processor)).size == values(lattice()).size
 
 
 def register_breakpoints(monkeypatch, *points):
     """Give ``Matrix`` breakpoints it does not have, to exercise the hook."""
-    entry = emitters.REGISTRY["Matrix"]
     monkeypatch.setitem(
-        emitters.REGISTRY,
-        "Matrix",
-        dataclasses.replace(entry, breakpoints=lambda transform: list(points)),
+        breakpoints.BREAKPOINTS, "Matrix", lambda transform: list(points)
     )
 
 
@@ -128,27 +123,27 @@ def test_a_near_zero_breakpoint_gets_an_absolute_nudge(config, monkeypatch):
 
 
 def deviate(want, delta):
-    """A reference array and a graph output differing by ``delta``."""
+    """A reference array and a kernel output differing by ``delta``."""
     w = np.array([[[[want]]]], dtype=np.float64)
     return w, w + delta
 
 
 def test_a_large_value_is_governed_by_the_relative_bound():
-    assert compare(*deviate(1e8, 9e3)).ok
-    assert not compare(*deviate(1e8, 1.1e4)).ok
+    assert compare(*deviate(1e8, 9e4)).ok
+    assert not compare(*deviate(1e8, 1.1e5)).ok
 
 
 def test_a_near_zero_value_is_governed_by_the_absolute_bound():
-    assert compare(*deviate(0.0, 1.5e-5)).ok
-    assert not compare(*deviate(0.0, 3e-5)).ok
+    assert compare(*deviate(0.0, 1.5e-4)).ok
+    assert not compare(*deviate(0.0, 3e-4)).ok
 
 
 def test_the_tolerance_is_the_looser_bound_not_their_sum():
-    """At ``want`` = 0.2 both bounds are 2e-5, so a sum-form tolerance would
+    """At ``want`` = 0.2 both bounds are 2e-4, so a sum-form tolerance would
     admit twice what the specification allows (§spec:verification)."""
     want = 0.2
-    assert TOLERANCE.bound(want) == pytest.approx(2e-5)
-    deviation = 3e-5
+    assert TOLERANCE.bound(want) == pytest.approx(2e-4)
+    deviation = 3e-4
     assert deviation < TOLERANCE.absolute + TOLERANCE.relative * want
     assert not compare(*deviate(want, deviation)).ok
 
@@ -171,6 +166,19 @@ def test_a_failure_names_the_channel_the_input_and_both_values():
     assert "0.5" in report
 
 
+def test_the_margin_is_the_widest_deviation_over_its_bound():
+    """One number says how near the tolerance the worst sample came: its
+    deviation over the bound at that sample, which is what the test reads.
+    A large absolute miss on a large value and a large relative miss on a
+    small one are different samples, and neither maximum alone is it."""
+    want = np.array([1000.0, 1e-6, 1.0])
+    got = want + np.array([0.5, 1e-4, 2e-4])
+    result = compare(want, got)
+    # Bounds: 1.0 (relative), 2e-4 (absolute), 1e-3 (relative).
+    assert result.margin == pytest.approx(0.5)
+    assert result.ok
+
+
 def test_a_matching_pair_reports_no_failures():
     samples = lattice()
     want = np.asarray(samples, dtype=np.float64)
@@ -186,14 +194,14 @@ def test_arrays_that_do_not_line_up_are_refused_rather_than_indexed():
     would surface as an ``IndexError`` in place of the report it was passed
     for. Both operands are checked where the comparison starts."""
     want = np.zeros((1, CHANNELS, 1, 8))
-    with pytest.raises(ValueError, match="graph output is"):
+    with pytest.raises(ValueError, match="kernel output is"):
         compare(want, np.zeros((1, CHANNELS, 1, 4)))
     with pytest.raises(ValueError, match="samples are"):
         compare(want, want.copy(), np.zeros(4))
 
 
 def test_a_non_finite_reference_is_matched_by_class_not_dropped():
-    """The three non-finite answers are distinct, and a graph returning the one
+    """The three non-finite answers are distinct, and a kernel returning the one
     the reference returned agrees at that sample (§spec:evidence-floor)."""
     want = np.array([[[[1.0, np.inf, -np.inf, np.nan]]]])
     result = compare(want, want.copy())
@@ -204,7 +212,7 @@ def test_a_non_finite_reference_is_matched_by_class_not_dropped():
     assert result.compared + result.matched + result.disagreed == want.size
 
 
-def test_a_silently_non_finite_graph_does_not_pass():
+def test_a_silently_non_finite_kernel_does_not_pass():
     want = np.array([[[[1.0, 2.0, 3.0]]]])
     got = np.array([[[[1.0, np.nan, 3.0]]]])
     result = compare(want, got)
@@ -213,7 +221,7 @@ def test_a_silently_non_finite_graph_does_not_pass():
     assert "class" in str(result)
 
 
-def test_a_finite_graph_where_the_reference_overflows_does_not_pass():
+def test_a_finite_kernel_where_the_reference_overflows_does_not_pass():
     want = np.array([[[[1.0, np.inf, 3.0]]]])
     got = np.array([[[[1.0, 4.0, 3.0]]]])
     result = compare(want, got)
@@ -223,7 +231,7 @@ def test_a_finite_graph_where_the_reference_overflows_does_not_pass():
 
 def test_an_inverted_infinity_does_not_pass():
     """A direction inverted at overflow: the reference falls to ``-inf`` where
-    the graph climbs to ``+inf``, with every finite sample agreeing. Dropping
+    the kernel climbs to ``+inf``, with every finite sample agreeing. Dropping
     the non-finite samples reads this as agreement (§spec:evidence-floor)."""
     want = np.array([[[[1.0, np.inf, 3.0]]]])
     got = np.array([[[[1.0, -np.inf, 3.0]]]])
@@ -254,7 +262,7 @@ def test_a_class_disagreement_names_the_sample_it_found():
     assert "-inf" in report
 
 
-def test_a_nan_reference_against_an_infinite_graph_does_not_pass():
+def test_a_nan_reference_against_an_infinite_kernel_does_not_pass():
     want = np.array([[[[1.0, np.nan, 3.0]]]])
     got = np.array([[[[1.0, np.inf, 3.0]]]])
     result = compare(want, got)
@@ -300,8 +308,8 @@ def test_cpu_reference_does_not_mutate_its_input(config):
 
 def test_cpu_reference_does_not_mutate_a_single_column_of_samples(config, row):
     """One column is the case the transpose does not already copy, and every
-    caller runs the reference before the graph over the same array: an
-    in-place ``applyRGB`` would feed the graph the reference's own output."""
+    caller runs the reference before the kernel over the same array: an
+    in-place ``applyRGB`` would feed the kernel the reference's own output."""
     processor = config.getProcessor("ACEScg", "ACES2065-1")
     samples = row(0.5)
     cpu_reference(processor, samples)
@@ -338,11 +346,11 @@ def test_only_the_two_documented_optimizations_are_cleared():
 
 
 def test_clearing_simplify_ops_costs_the_pinned_config_nothing(config):
-    """``SIMPLIFY_OPS`` is cleared to keep a graded op emittable
-    (§spec:dynamic-properties), and it is affordable because it only ever folds
-    a graded op: across the pinned config, which carries none, it changes no
-    op count at all. A future config or OCIO release where it does start
-    trading graph size for liveness should be argued rather than absorbed."""
+    """``SIMPLIFY_OPS`` is cleared because it drops a clamping CDL's clamp
+    (§spec:verification), and it is affordable because it only ever folds a
+    graded op: across the pinned config, which carries none, it changes no op
+    count at all. A future config or OCIO release where it does start folding
+    other ops should be argued rather than absorbed."""
     simplified = OCIO.OptimizationFlags(
         OPTIMIZATION_FLAGS.value | OCIO.OPTIMIZATION_SIMPLIFY_OPS.value
     )
@@ -377,7 +385,7 @@ def test_clearing_the_fast_inverse_lut_would_move_the_oracle_off_the_answer(conf
     65504 at 1.468, and the exact path answers 1.4987.
 
     Which flags the oracle runs under is a correctness decision, and this is
-    the direction it points here: clearing this one would fail a graph for
+    the direction it points here: clearing this one would fail a kernel for
     agreeing with the encoding (§spec:verification).
     """
     processor = config.getProcessor("ACES2065-1", "ACEScc")
@@ -399,9 +407,15 @@ def test_clearing_the_fast_inverse_lut_would_move_the_oracle_off_the_answer(conf
 
 #: A gamut compressor at 1000 cd/m2 onto P3, and a sample just under its
 #: limiting lightness, where colourfulness falls to zero so steeply that one
-#: float32 ulp of lightness moves it by more than the tolerance.
+#: float32 ulp of lightness moves it by more than `STRICT`.
 STEEP_PARAMS = [1000.0, 0.68, 0.32, 0.265, 0.69, 0.15, 0.06, 0.3127, 0.329]
 STEEP_SAMPLE = (283.22156, 1.97, 1.925)
+
+
+#: A bound a tenth of `TOLERANCE`. At the kernel's own bound this sample's
+#: ulp moves its answer by a tenth of the tolerance, so the band's mechanism is
+#: held at a bound it matters at.
+STRICT = Tolerance(absolute=2e-5, relative=1e-4)
 
 
 def steep():
@@ -440,7 +454,7 @@ def test_one_ulp_of_input_can_move_an_ill_conditioned_answer_past_the_tolerance(
     want = float(cpu_reference(processor, samples)[0, 1, 0, 0])
     low, high = reference_band(processor, samples)
     width = float(high[0, 1, 0, 0] - low[0, 1, 0, 0])
-    assert width > TOLERANCE.bound(want)
+    assert width > STRICT.bound(want)
 
 
 def test_an_answer_within_one_ulp_of_input_agrees():
@@ -451,8 +465,8 @@ def test_an_answer_within_one_ulp_of_input_agrees():
     low, high = reference_band(processor, samples)
     neighbour = want.copy()
     neighbour[0, 1, 0, 0] = high[0, 1, 0, 0]
-    assert not compare(want, neighbour, samples).ok
-    assert compare(want, neighbour, samples, band=(low, high)).ok
+    assert not compare(want, neighbour, samples, tolerance=STRICT).ok
+    assert compare(want, neighbour, samples, tolerance=STRICT, band=(low, high)).ok
 
 
 def test_an_answer_past_the_band_still_fails_and_names_the_reference():

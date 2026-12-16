@@ -12,19 +12,15 @@ duplicating them. A conversion and a display view are each a one-step chain
 settled by the modules they compose and by the oracle (§spec:verification),
 not here.
 
-``parameters`` reads a stored ONNX graph's live inputs, which the CLI's
-``--onnx`` writes until the graph is retired (§spec:execution-model).
+``verify`` holds a kernel against OCIO's CPU processor on a CUDA device
+(§spec:verification).
 """
 
 from __future__ import annotations
 
-# Assigned before the imports below because ``addressing`` and ``transpiler``
-# read it back off this module to stamp an artifact's provenance.
-__version__ = "0.1.0"
-
 from collections.abc import Iterable
-from typing import Any
 
+from ocio_codegen._version import __version__
 from ocio_codegen.addressing import (
     CDL,
     DEFAULT_CONFIG,
@@ -40,6 +36,7 @@ from ocio_codegen.addressing import (
     resolve_colorspaces,
     resolve_display_view,
 )
+from ocio_codegen.oracle import verify
 from ocio_codegen.transpiler import Kernel, UnsupportedOpError, transpile
 
 __all__ = [
@@ -56,7 +53,6 @@ __all__ = [
     "compile_chain",
     "compile_colorspaces",
     "compile_display_view",
-    "parameters",
     "verify",
 ]
 
@@ -106,22 +102,3 @@ def compile_display_view(
     return transpile(
         resolve_display_view(load_config(config), display, view, src=src, uri=config)
     )
-
-
-def __getattr__(name: str) -> Any:
-    """Serves ``verify`` and ``parameters`` lazily.
-
-    The oracle executes an emitted graph, which needs an ONNX runtime, and
-    ``parameters`` reads one with ``onnx``. Compiling a kernel needs neither,
-    and this package is not an executor (§spec:non-goals), so importing this
-    module loads neither.
-    """
-    if name == "verify":
-        from ocio_codegen.oracle import verify
-
-        return verify
-    if name == "parameters":
-        from ocio_codegen.builder import parameters
-
-        return parameters
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

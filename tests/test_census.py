@@ -1,28 +1,23 @@
 """The coverage report (§spec:op-coverage, §road:coverage-report).
 
 The census exists to be quoted, so its numbers are pinned here: a change in
-what OCIO ships, or in what the compiler emits, moves them and says so. It
-reports the compiler's own supported set rather than a second copy of it,
-because a second copy drifts the moment an emitter is added.
+what OCIO ships, or in what the transpiler carries, moves them and says so.
+Its verdict per transform is the transpiler's own refusal rather than a list
+of supported ops kept beside it, because a second list drifts.
 """
 
-import pathlib
-import subprocess
-import sys
-
+import PyOpenColorIO as OCIO
 import pytest
 
-from ocio_codegen import census
-from ocio_codegen.addressing import DEFAULT_CONFIG, enumerate_transforms
-from ocio_codegen.compiler import unsupported_ops
-from ocio_codegen.emitters import supported_ops
+from ocio_codegen import census, transpiler
+from ocio_codegen.addressing import DEFAULT_CONFIG, load_config
 
 #: Measured across the pinned config (§spec:op-coverage). ``FixedFunction``
 #: appears as its two styles, which is what ``op_label`` names.
 #:
 #: These are the ops OCIO's renderer runs, not the ops the config declares:
 #: every processor is optimized before it leaves ``addressing``, so the
-#: compiler and the oracle read one list (§spec:verification). The declared
+#: kernel and the oracle read one list (§spec:verification). The declared
 #: list holds 284 matrices — a display view's adjacent pair composes, and OCIO
 #: folds it.
 OP_CENSUS = {
@@ -38,24 +33,34 @@ OP_CENSUS = {
 }
 TOTAL_TRANSFORMS = 159
 
-#: Every op the pinned config carries has an emitter, so the census refuses
-#: nothing (§spec:op-coverage). Pinned at zero rather than dropped: an OCIO
-#: release adding an op type raises it, which is the change this report exists
-#: to surface.
+#: The transpiler carries every transform in the pinned config, so the census
+#: refuses nothing (§spec:op-coverage). Pinned at zero rather than dropped: an
+#: OCIO release whose shader the transpiler cannot carry raises it, which is
+#: the change this report exists to surface.
 REFUSED_TRANSFORMS = 0
 
-#: OCIO's own GPU path bakes a sampled texture for more transforms than this
-#: compiler needs a table for: 40 carry a ``Lut1D``, and the other eight are
-#: closed-form ops OCIO's shader sampled anyway.
+#: OCIO's own GPU path bakes a sampled texture for 48 transforms: 40 carry a
+#: ``Lut1D``, and the other eight are closed-form ops OCIO's shader samples
+#: anyway.
 NEEDS_LUT = 48
 
-#: The script SPEC.md §spec:op-coverage names by path.
-SHIM = pathlib.Path(__file__).parents[1] / "tools" / "census.py"
+#: The test config's transforms: its four spaces against the reference both
+#: ways, and its one view.
+DYNAMIC_TRANSFORMS = 7
+
+#: The test config's dynamic RGB curve, which OCIO passes as array uniforms
+#: the transpiler refuses by name (§spec:dynamic-properties).
+CURVE_UNIFORM = "uniform 'ocio_grading_rgbcurve_knots' (an array, which a curve passes)"
 
 
 @pytest.fixture(scope="module")
 def taken(config):
     return census.take(config, DEFAULT_CONFIG)
+
+
+@pytest.fixture(scope="module")
+def dynamic(dynamic_config):
+    return census.take(load_config(dynamic_config), dynamic_config)
 
 
 def test_the_op_census_is_the_number_the_specification_quotes(taken):
@@ -70,55 +75,92 @@ def test_the_lut_partition_is_ocios_own(taken):
     assert [entry for entry in taken.needs_lut if entry[2]] == []
 
 
-def test_the_census_refuses_exactly_what_the_compiler_refuses(taken, config):
-    """One supported set, not two. ``SUPPORTED`` used to live here and had
-    already drifted: it listed ``Lut1D`` while no emitter implemented one, so
-    the census reported 28 refusals where the compiler made 48.
-
-    Both sides are empty over this config, so what the comparison holds is the
-    route rather than a count: the census asks ``compiler.unsupported_ops``
-    per transform, and an emitter lost shows up in both at once.
-    """
-    expected = [
-        (label, unsupported_ops(processor))
-        for label, processor in enumerate_transforms(config)
-    ]
-    assert taken.refusals == [entry for entry in expected if entry[1]]
+def test_the_pinned_config_transpiles_whole(taken):
+    assert taken.refusals == []
     assert len(taken.refusals) == REFUSED_TRANSFORMS
 
 
-def test_the_census_marks_the_ops_the_compiler_emits(taken):
-    """Every name the census counts is marked against the set the compiler
-    selects an emitter from, so no counted name is left unmarkable. Every one
-    is marked emitted, which is the same statement as the refusal count."""
-    assert taken.supported == supported_ops()
-    assert "Lut1D" in taken.supported
-    assert "FixedFunction[REC2100_SURROUND]" in taken.supported
-    assert "FixedFunction[ACES_OUTPUT_TRANSFORM_20]" in taken.supported
-    assert set(taken.ops) - taken.supported == set()
+def test_a_refusal_names_what_the_transpiler_names(dynamic):
+    """The verdict is the transpiler's: each refused transform carries every
+    blocker its refusal names, and the rest of the config transpiles."""
+    assert dynamic.total == DYNAMIC_TRANSFORMS
+    assert [label for label, _ in dynamic.refusals] == [
+        "curved -> ref",
+        "ref -> curved",
+    ]
+    for _, blockers in dynamic.refusals:
+        assert CURVE_UNIFORM in blockers
 
 
-def test_refusals_group_by_op(taken):
-    """Nothing is left to group. The rule the grouping applies — a transform
-    carrying two unimplemented ops counts under both, so these sum above the
-    number of refused transforms — is held on a built pair instead, because
-    the config can no longer show it."""
-    assert census.group_by_op(taken.refusals) == []
-    assert census.group_by_op([("both", ["A", "B"]), ("one", ["A"])]) == [
+def test_refusals_group_by_blocker(dynamic):
+    """A transform carrying two blockers counts under both, so the counts sum
+    above the number of refused transforms."""
+    assert dict(census.group_by_blocker(dynamic.refusals))[CURVE_UNIFORM] == 2
+    assert census.group_by_blocker([("both", ["A", "B"]), ("one", ["A"])]) == [
         ("A", 2),
         ("B", 1),
     ]
 
 
-def test_the_report_prints_the_partition(capsys):
-    assert census.report(DEFAULT_CONFIG) == 0
-    printed = capsys.readouterr().out
-    assert f"transforms measured: {TOTAL_TRANSFORMS}" in printed
-    assert f"refused: {REFUSED_TRANSFORMS}/{TOTAL_TRANSFORMS}" in printed
+def test_the_report_is_returned_rather_than_printed(taken, capsys):
+    """The library renders the report and the CLI prints it, so a caller
+    without standard output still reads it (§spec:architecture)."""
+    rendered = census.render(taken)
+    assert capsys.readouterr().out == ""
+    assert f"transforms measured: {TOTAL_TRANSFORMS}" in rendered
+    assert f"transpiled: {TOTAL_TRANSFORMS}/{TOTAL_TRANSFORMS}" in rendered
+    assert f"refused: {REFUSED_TRANSFORMS}/{TOTAL_TRANSFORMS}" in rendered
+    for op in OP_CENSUS:
+        assert op in rendered
 
 
-def test_the_script_spec_names_by_path_still_runs():
-    result = subprocess.run(
-        [sys.executable, str(SHIM)], capture_output=True, text=True, check=True
-    )
-    assert f"refused: {REFUSED_TRANSFORMS}/{TOTAL_TRANSFORMS}" in result.stdout
+def test_the_report_names_each_refused_transform_and_its_blocker(dynamic):
+    rendered = census.render(dynamic)
+    assert f"refused: 2/{DYNAMIC_TRANSFORMS}" in rendered
+    (line,) = [line for line in rendered.splitlines() if "curved -> ref:" in line]
+    assert CURVE_UNIFORM in line
+
+
+def test_an_ocio_error_refuses_the_transform_naming_it(dynamic_config, monkeypatch):
+    """OCIO can fail building a GPU processor or extracting its shader. The
+    census records that transform refused, with OCIO's message as its
+    blocker, and measures the rest."""
+    transpile = transpiler.transpile
+
+    def failing(resolved):
+        if resolved.source == "exposed":
+            raise OCIO.Exception("shader extraction failed")
+        return transpile(resolved)
+
+    monkeypatch.setattr(transpiler, "transpile", failing)
+    taken = census.take(load_config(dynamic_config), dynamic_config)
+    assert taken.total == DYNAMIC_TRANSFORMS
+    assert ("exposed -> ref", ("shader extraction failed",)) in taken.refusals
+
+
+def lut3d_config():
+    """Returns a config whose ``lut`` space carries a non-identity 3D LUT,
+    which the transpiler refuses and OCIO publishes as a 3D texture."""
+    lut = OCIO.Lut3DTransform(gridSize=2)
+    for r in range(2):
+        for g in range(2):
+            for b in range(2):
+                lut.setValue(r, g, b, g, b, r)
+    config = OCIO.Config.CreateRaw()
+    for name, transform in (("ref", None), ("lut", lut)):
+        space = OCIO.ColorSpace(OCIO.REFERENCE_SPACE_SCENE)
+        space.setName(name)
+        if transform is not None:
+            space.setTransform(transform, OCIO.COLORSPACE_DIR_FROM_REFERENCE)
+        config.addColorSpace(space)
+    config.setRole(OCIO.ROLE_REFERENCE, "ref")
+    return config
+
+
+def test_a_refused_transform_still_counts_its_textures():
+    """The texture count comes from the shader the transpiler extracted, so
+    a transform it refuses still lands in the LUT partition."""
+    taken = census.take(lut3d_config(), "lut3d")
+    assert ("ref -> lut", 0, 1) in taken.needs_lut
+    (blockers,) = [b for label, b in taken.refusals if label == "ref -> lut"]
+    assert any("three-dimensional" in blocker for blocker in blockers)

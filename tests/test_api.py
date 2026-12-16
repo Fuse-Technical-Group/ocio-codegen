@@ -29,8 +29,9 @@ from ocio_codegen.addressing import (
     load_config,
     reference_space,
     resolve_colorspaces,
+    resolve_display_view,
 )
-from ocio_codegen.oracle import verify as oracle_verify
+from ocio_codegen.oracle import verify
 from ocio_codegen.transpiler import transpile
 
 #: The pair §spec:verification names: a camera log encoding back to the
@@ -91,7 +92,6 @@ def test_the_package_exports_what_it_says_it_does():
         "compile_chain",
         "compile_colorspaces",
         "compile_display_view",
-        "parameters",
         "verify",
     }
     for name in ocio_codegen.__all__:
@@ -100,9 +100,21 @@ def test_the_package_exports_what_it_says_it_does():
 
 def test_the_re_exports_are_the_originals():
     assert ocio_codegen.DEFAULT_CONFIG == DEFAULT_CONFIG
-    assert ocio_codegen.verify is oracle_verify
+    assert ocio_codegen.verify is verify
     assert issubclass(ocio_codegen.AddressError, ValueError)
     assert issubclass(ocio_codegen.UnsupportedOpError, NotImplementedError)
+
+
+def test_the_graph_api_is_gone():
+    """The compiler emits the kernel alone (§spec:execution-model)."""
+    assert not hasattr(ocio_codegen, "parameters")
+
+
+@pytest.mark.usefixtures("cuda_runtime")
+def test_verify_holds_the_kernel_it_is_handed(red_render, config, config_uri):
+    resolved = resolve_display_view(config, *RED_TO_DISPLAY, src=RED, uri=config_uri)
+    result = ocio_codegen.verify(resolved, red_render)
+    assert result.ok, str(result)
 
 
 def test_a_display_view_returns_the_record_with_separate_endpoints(red_render):

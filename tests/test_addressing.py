@@ -1,5 +1,5 @@
 """A compile request resolves to a processor, or is refused by name
-(§spec:emitted-graph).
+(§spec:chain).
 """
 
 import re
@@ -7,18 +7,16 @@ import re
 import PyOpenColorIO as OCIO
 import pytest
 
-import ocio_codegen
 from ocio_codegen.addressing import (
     DEFAULT_CONFIG,
     AddressError,
     enumerate_requests,
-    enumerate_transforms,
     load_config,
     reference_space,
     resolve_colorspaces,
     resolve_display_view,
 )
-from ocio_codegen.compiler import op_names
+from ocio_codegen.ops import op_names
 
 PINNED_NAME = "studio-config-v4.0.0_aces-v2.0_ocio-v2.5"
 DISPLAY = "sRGB - Display"
@@ -132,36 +130,8 @@ def test_unknown_display_view_src_names_the_src(config, config_uri):
         resolve_display_view(config, DISPLAY, VIEW, src="Not A Space", uri=config_uri)
 
 
-def test_metadata_records_both_the_resolved_name_and_the_uri(config, config_uri):
-    resolved = resolve_colorspaces(
-        config, "Log3G10 REDWideGamutRGB", "ACES2065-1", uri=config_uri
-    )
-    metadata = resolved.metadata
-    # The literal, not METADATA_PREFIX: the prefix is a frozen artifact
-    # format that outlived the package's rename (§spec:emitted-graph),
-    # and a test restating the constant would ratify a change to it.
-    assert all(key.startswith("ocio2onnx.") for key in metadata)
-    assert all(isinstance(value, str) for value in metadata.values())
-    values = set(metadata.values())
-    assert PINNED_NAME in values
-    assert config_uri in values
-    assert resolved.endpoints in values
-    assert OCIO.GetVersion() in values
-    assert ocio_codegen.__version__ in values
-
-
-def test_metadata_never_says_ocio_default(config, config_uri):
-    resolved = resolve_colorspaces(config, "ACEScg", "ACES2065-1", uri=config_uri)
-    assert "ocio://default" not in "".join(resolved.metadata.values())
-
-
-def test_metadata_leaves_precision_to_a_later_workstream(config, config_uri):
-    resolved = resolve_colorspaces(config, "ACEScg", "ACES2065-1", uri=config_uri)
-    assert not any("precision" in key for key in resolved.metadata)
-
-
-def test_enumerate_transforms_yields_the_measured_census(config):
-    labels = [label for label, _ in enumerate_transforms(config)]
+def test_enumerate_requests_yields_the_measured_census(config):
+    labels = [label for label, _ in enumerate_requests(config)]
     assert len(labels) == 159
     assert len(set(labels)) == 159
 
@@ -185,13 +155,10 @@ def test_a_display_view_resolves_to_separate_endpoints(config, config_uri):
     assert resolved.endpoints == f"ACEScg -> {DISPLAY} / {VIEW}"
 
 
-def test_enumerate_requests_resolves_what_enumerate_transforms_walks(config):
+def test_enumerate_requests_resolves_each_transform_as_a_caller_names_it(config):
     """The sweep's requests carry their endpoints and their target's encoding,
     the way a request a caller names does, under the sweep's labels."""
     requests = list(enumerate_requests(config, uri=DEFAULT_CONFIG))
-    assert [label for label, _ in requests] == [
-        label for label, _ in enumerate_transforms(config)
-    ]
     reference = reference_space(config)
     label, first = requests[0]
     assert label == f"{first.source} -> ref"

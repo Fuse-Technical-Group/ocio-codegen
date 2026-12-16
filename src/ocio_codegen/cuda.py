@@ -10,8 +10,9 @@ no toolkit and no device (§spec:architecture).
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import functools
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from typing import Any
 
 import numpy as np
@@ -24,10 +25,14 @@ __all__ = [
     "device_arch",
     "device_name",
     "device_planes",
+    "driver_version",
+    "event_timer",
     "launch",
+    "launch_packed",
     "loaded",
+    "nvrtc_version",
+    "pack",
     "run_kernel",
-    "synchronize",
 ]
 
 #: Threads per block for both entry points. One thread per pixel, no shared
@@ -63,6 +68,25 @@ def device_name() -> str:
     return name.split(b"\0", 1)[0].decode()
 
 
+def driver_version() -> str:
+    """Returns the CUDA version the driver supports, as ``major.minor``."""
+    from cuda.bindings import driver as cu
+
+    _check(cu.cuInit(0))
+    version = _check(cu.cuDriverGetVersion())
+    return f"{version // 1000}.{version % 1000 // 10}"
+
+
+def nvrtc_version() -> str:
+    """Returns the NVRTC library's version, as ``major.minor``."""
+    from cuda.bindings import nvrtc
+
+    err, major, minor = nvrtc.nvrtcVersion()
+    if err != nvrtc.nvrtcResult.NVRTC_SUCCESS:
+        raise RuntimeError(f"NVRTC: {err}")
+    return f"{major}.{minor}"
+
+
 def compile_ptx(source: str, arch: str | None = None) -> bytes:
     """Compile a generated kernel to PTX, or fail with NVRTC's own log.
 
@@ -95,7 +119,7 @@ def _compile(source: str, arch: str, *, cubin: bool) -> bytes:
     """NVRTC over ``source`` for ``arch``, returning the PTX or the cubin.
 
     ``--use_fast_math`` is not an option here but the contract: it selects
-    the hardware log2/exp2 paths GLSL's ``pow`` uses, `oracle.GPU_TOLERANCE` was
+    the hardware log2/exp2 paths GLSL's ``pow`` uses, `oracle.TOLERANCE` was
     measured under it, and the accurate paths cost 3x for a difference the
     tolerance cannot see.
     """
@@ -189,6 +213,67 @@ def device_planes(host_in: np.ndarray) -> Iterator[tuple[object, object]]:
         cu.cuMemFree(d_out)
 
 
+@dataclasses.dataclass(frozen=True, eq=False)
+class Packed:
+    """A launch's grid and arguments, laid out once for the driver.
+
+    ``buffers`` holds the host arrays ``pointers`` addresses, so they live
+    as long as the record does.
+    """
+
+    blocks: int
+    buffers: tuple[np.ndarray, ...]
+    pointers: np.ndarray
+
+
+def pack(
+    d_in,
+    d_out,
+    count: int,
+    values: Sequence[tuple[float, ...]],
+    arguments: Sequence[Argument],
+) -> Packed:
+    """Returns the launch over ``count`` planar pixels, one thread per pixel,
+    with ``values`` as the by-value arguments its entry point takes,
+    described by ``arguments``, in `Kernel.arguments` order. Raises
+    ``ValueError`` when the two hold different counts."""
+    buffers = [
+        np.array([int(d_in)], dtype=np.uint64),
+        np.array([int(d_out)], dtype=np.uint64),
+        np.array([count], dtype=np.int32),
+    ]
+    buffers += [
+        np.array(value, dtype=argument.dtype)
+        for value, argument in zip(values, arguments, strict=True)
+    ]
+    return Packed(
+        blocks=(count + BLOCK - 1) // BLOCK,
+        buffers=tuple(buffers),
+        pointers=np.array([b.ctypes.data for b in buffers], dtype=np.uint64),
+    )
+
+
+def launch_packed(kernel, packed: Packed) -> None:
+    """Launches ``kernel`` with ``packed`` on the default stream."""
+    from cuda.bindings import driver as cu
+
+    _check(
+        cu.cuLaunchKernel(
+            kernel,
+            packed.blocks,
+            1,
+            1,
+            BLOCK,
+            1,
+            1,
+            0,
+            0,
+            packed.pointers.ctypes.data,
+            0,
+        )
+    )
+
+
 def launch(
     kernel,
     d_in,
@@ -198,34 +283,37 @@ def launch(
     arguments: Sequence[Argument],
 ) -> None:
     """Launches ``kernel`` over ``count`` planar pixels on the default stream,
-    one thread per pixel, with ``values`` as the by-value arguments its entry
-    point takes, described by ``arguments``, in `Kernel.arguments` order.
-    Raises ``ValueError`` when the two hold different counts."""
+    packed as `pack` lays the launch out. Raises ``ValueError`` when
+    ``values`` and ``arguments`` hold different counts."""
+    launch_packed(kernel, pack(d_in, d_out, count, values, arguments))
+
+
+@contextlib.contextmanager
+def event_timer() -> Iterator[Callable[[Callable[[], object]], float]]:
+    """Yields a timer that runs a callable and returns, in milliseconds, the
+    device time between two events recorded on the default stream either
+    side of it. The host's own time in the callable falls outside the
+    figure, except where it delays the device."""
     from cuda.bindings import driver as cu
 
-    packed = [
-        np.array([int(d_in)], dtype=np.uint64),
-        np.array([int(d_out)], dtype=np.uint64),
-        np.array([count], dtype=np.int32),
-    ]
-    packed += [
-        np.array(value, dtype=argument.dtype)
-        for value, argument in zip(values, arguments, strict=True)
-    ]
-    pointers = np.array([a.ctypes.data for a in packed], dtype=np.uint64)
-    blocks = (count + BLOCK - 1) // BLOCK
-    _check(
-        cu.cuLaunchKernel(
-            kernel, blocks, 1, 1, BLOCK, 1, 1, 0, 0, pointers.ctypes.data, 0
-        )
-    )
+    flags = cu.CUevent_flags.CU_EVENT_DEFAULT
+    start = _check(cu.cuEventCreate(flags))
+    try:
+        end = _check(cu.cuEventCreate(flags))
+        try:
 
+            def timed(run: Callable[[], object]) -> float:
+                _check(cu.cuEventRecord(start, 0))
+                run()
+                _check(cu.cuEventRecord(end, 0))
+                _check(cu.cuEventSynchronize(end))
+                return float(_check(cu.cuEventElapsedTime(start, end)))
 
-def synchronize() -> None:
-    """Waits for every launch on the current context to finish."""
-    from cuda.bindings import driver as cu
-
-    _check(cu.cuCtxSynchronize())
+            yield timed
+        finally:
+            cu.cuEventDestroy(end)
+    finally:
+        cu.cuEventDestroy(start)
 
 
 def _check(result):

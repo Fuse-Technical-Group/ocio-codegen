@@ -12,7 +12,7 @@ UV="${UV:-uv}"
 # resolving something nobody reviewed.
 # The dev extra carries NVRTC: the suite compiles every transpiled kernel for a
 # fixed architecture, which needs no GPU (§spec:cuda-kernel).
-RUN=("$UV" run --locked --python 3.12 --extra verify --extra dev)
+RUN=("$UV" run --locked --python 3.12 --extra dev)
 
 "${RUN[@]}" ruff check .
 "${RUN[@]}" ruff format --check .

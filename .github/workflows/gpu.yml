@@ -1,10 +1,8 @@
 name: gpu
 
 # The device tests: the CUDA kernel executed against the oracle
-# (§spec:cuda-kernel) and the emitted graph on a GPU execution provider
-# (§spec:verification), once per runtime that carries one. The hosted
-# runners in quality.yml have no GPU, so there these tests find no device
-# and skip; here they run.
+# (§spec:cuda-kernel, §spec:verification). The hosted runners in quality.yml
+# have no GPU, so there these tests find no device and skip; here they run.
 #
 # Every pull request from a branch of this repository runs here, as does
 # every push to main, unless the change touches nothing the device tests
@@ -34,8 +32,8 @@ permissions:
 jobs:
   # One bench GPU serves this repository and others, and a device run takes
   # about 13 minutes of it, so a change that only touches prose, lint config
-  # or the other workflows skips the device jobs rather than queueing for
-  # them. A release commit touches only CHANGELOG.md, so it skips too.
+  # or the other workflows skips the device job rather than queueing for
+  # it. A release commit touches only CHANGELOG.md, so it skips too.
   changes:
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -88,26 +86,8 @@ jobs:
       needs.changes.outputs.device == 'true')
     runs-on: bench-render
     timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        # bench: onnxruntime-gpu, under TensorRT where its libraries load and
-        # the CUDA provider otherwise. bench-rtx: the TensorRT-RTX plugin
-        # beside plain onnxruntime. The two install the same module, so each
-        # runs in its own environment. The bench's TensorRT loads, so
-        # onnxruntime-gpu never reaches its CUDA provider unless a run names
-        # it; that run is the one that holds the CUDA provider's refusals.
-        include:
-          - runtime: bench-rtx
-          - runtime: bench
-          - runtime: bench
-            provider: CUDAExecutionProvider
-    name: device (${{ matrix.provider || matrix.runtime }})
     env:
-      RUN: uv run --locked --python 3.12 --extra ${{ matrix.runtime }} --extra dev
-      # Read by the GPU tests' fixture and the probe below; empty means the
-      # environment's preferred provider.
-      OCIO_CODEGEN_GPU_PROVIDER: ${{ matrix.provider }}
+      RUN: uv run --locked --python 3.12 --extra dev
     steps:
       - uses: actions/checkout@v7
         with:
@@ -115,7 +95,7 @@ jobs:
       # Pinned to an exact release: setup-uv stopped publishing floating
       # major tags at v8, so `@v9` does not exist and `@v7` would be mutable.
       # uv's own cache stays on the bench between runs, so the GitHub Actions
-      # cache would only upload the CUDA and TensorRT wheels it already holds.
+      # cache would only upload the CUDA wheels it already holds.
       - uses: astral-sh/setup-uv@v9.0.0
         with:
           enable-cache: false
@@ -123,35 +103,28 @@ jobs:
       - name: GPU identity
         run: nvidia-smi
 
-      # The probes the tests skip on, asked up front. A runner that reaches
-      # no device would skip every test and pass, so a miss fails here.
-      - name: Device probes
+      # The probe the tests skip on, asked up front. A runner that reaches no
+      # device would skip every device test and pass, so a miss fails here.
+      - name: Device probe
         run: |
           $RUN python - <<'EOF'
-          import os
-
-          from ocio_codegen import cuda, gpu_runtime
+          from ocio_codegen import cuda, verify
           from ocio_codegen.addressing import DEFAULT_CONFIG, load_config, resolve_colorspaces
-          from ocio_codegen.compiler import compile_processor
-          from ocio_codegen.oracle import lattice
 
-          print("cuda device", cuda.device_arch())
+          print("cuda device", cuda.device_name(), cuda.device_arch())
+          print("cuda driver", cuda.driver_version(), "nvrtc", cuda.nvrtc_version())
 
-          # The runtime refuses CPU fallback, so this runs only if a GPU
-          # provider loads its libraries and claims every node, and refuses a
-          # named provider that does not load rather than running on another.
-          runtime = gpu_runtime.GpuRuntime(
-              provider=os.environ.get("OCIO_CODEGEN_GPU_PROVIDER") or None
+          resolved = resolve_colorspaces(
+              load_config(DEFAULT_CONFIG), "ACEScg", "ACES2065-1", uri=DEFAULT_CONFIG
           )
-          config = load_config(DEFAULT_CONFIG)
-          resolved = resolve_colorspaces(config, "ACEScg", "ACES2065-1", uri=DEFAULT_CONFIG)
-          runtime.run(compile_processor(resolved), lattice(resolved.processor))
-          print("onnxruntime", runtime.version, "runs a graph on", runtime.provider_name)
+          result = verify(resolved)
+          print("kernel", "verified" if result.ok else "FAILED", result)
+          assert result.ok
           EOF
 
       - name: Device tests
-        # The whole suite: the kernel and GPU-provider tests are spread
-        # across modules, and the rest runs as it does in quality.yml.
+        # The whole suite: the kernel tests are spread across modules, and the
+        # rest runs as it does in quality.yml.
         run: $RUN pytest -rs
 
   # Carries the required check name, as quality.yml's summaries do. It runs

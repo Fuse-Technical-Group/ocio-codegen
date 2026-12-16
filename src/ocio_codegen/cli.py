@@ -18,10 +18,9 @@ import argparse
 import json
 import math
 import sys
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from typing import Any
 
-import onnx
 import PyOpenColorIO as OCIO
 
 from ocio_codegen import __version__, census, transpiler
@@ -43,8 +42,6 @@ from ocio_codegen.addressing import (
     resolve_colorspaces,
     resolve_display_view,
 )
-from ocio_codegen.builder import parameters
-from ocio_codegen.compiler import compile_processor, unsupported_ops
 from ocio_codegen.transpiler import UnsupportedOpError
 
 #: Exit codes. The two refusals are distinct because they call for different
@@ -76,44 +73,42 @@ def build_parser() -> argparse.ArgumentParser:
     """The whole command surface."""
     parser = argparse.ArgumentParser(
         prog="ocio_codegen",
-        description=(
-            "Compile an OpenColorIO transform into an ONNX graph, a fused CUDA "
-            "kernel, or both."
-        ),
+        description="Compile an OpenColorIO transform into a fused CUDA kernel.",
     )
     parser.add_argument("--version", action="version", version=__version__)
     subcommands = parser.add_subparsers(dest="command", required=True)
 
     emit = subcommands.add_parser(
         "compile",
-        help="emit one transform as a CUDA kernel, an ONNX graph, or both",
+        help="emit one transform as a CUDA kernel",
         description=(
-            "Emit one transform as a fused CUDA kernel (--cuda), an ONNX graph "
-            "(--onnx), or both. Name a color space pair, a display view, or a "
-            "chain file."
+            "Emit one transform as a fused CUDA kernel. Name a color space "
+            "pair, a display view, or a chain file."
         ),
     )
     _add_config(emit)
     _add_form(emit, required=True)
-    emit.add_argument("--onnx", metavar="PATH", help="write the ONNX graph here")
     emit.add_argument(
-        "--cuda", metavar="PATH", help="write the fused CUDA kernel source here"
+        "--cuda",
+        metavar="PATH",
+        required=True,
+        help="write the fused CUDA kernel source here",
     )
     emit.add_argument(
         "--verify",
         action="store_true",
-        help="hold each artifact against OCIO's CPU processor before writing "
-        "anything; holding the kernel compiles and runs it, which needs a CUDA "
-        "device",
+        help="hold the kernel against OCIO's CPU processor before writing it; "
+        "needs a CUDA device",
     )
     emit.set_defaults(run=_compile)
 
     sweep = subcommands.add_parser(
         "verify",
-        help="hold every transform in a config against OCIO's CPU processor",
+        help="hold every transform's kernel against OCIO's CPU processor",
         description=(
-            "Compile every transform in a config and hold it against OCIO's "
-            "CPU processor, or report it refused by name. Nothing is skipped."
+            "Transpile every transform in a config and run its kernel against "
+            "OCIO's CPU processor, or report it refused by name. Nothing is "
+            "skipped. Needs a CUDA device."
         ),
     )
     _add_config(sweep)
@@ -122,18 +117,20 @@ def build_parser() -> argparse.ArgumentParser:
     report = subcommands.add_parser(
         "census",
         help="report a config's op coverage",
-        description="Report which ops a config uses and which the compiler refuses.",
+        description=(
+            "Report which ops OCIO runs for each transform in a config, and "
+            "which transforms the kernel refuses, naming what blocks each."
+        ),
     )
     _add_config(report)
     report.set_defaults(run=_census)
 
     measure = subcommands.add_parser(
         "bench",
-        help="time both artifacts on a GPU",
+        help="time each transform's kernel on a GPU",
         description=(
-            "Time the ONNX graph and the CUDA kernel on the GPU, for every "
-            "transform in a config or for one request, and report which costs "
-            "less. Needs a CUDA device and the bench extra."
+            "Time the CUDA kernel on the GPU, for every transform in a config "
+            "or for one request. Needs a CUDA device."
         ),
     )
     _add_config(measure)
@@ -344,56 +341,60 @@ _GRADE_KEYS: dict[str, Callable[[Any, str], Any]] = {
 
 
 def _compile(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
-    if args.onnx is None and args.cuda is None:
-        parser.error(
-            "name an artifact to write: --onnx for the graph, --cuda for the kernel"
-        )
     resolved = _resolve(parser, args)
-    # Each artifact is compiled only when requested (§spec:execution-model), so
-    # a request for the kernel alone never depends on the graph's emitters.
-    model = compile_processor(resolved) if args.onnx else None
-
-    # Generated before anything verifies or writes, so a shader the
-    # transpiler refuses leaves both paths unwritten (§spec:cuda-kernel).
-    kernel = transpiler.transpile(resolved) if args.cuda else None
+    # Transpiled before anything verifies or writes, so a shader the
+    # transpiler refuses leaves the path unwritten (§spec:cuda-kernel).
+    kernel = transpiler.transpile(resolved)
 
     if args.verify:
-        # The oracle executes a graph, which needs a runtime; compiling does
-        # not, so the import stays inside the branch that uses it.
-        from ocio_codegen.oracle import checks, verify, verify_kernel
-
-        if model is not None:
-            result = verify(resolved, model)
-            print(f"{'verified' if result.ok else 'FAILED'}: {result}")
-            if not result.ok:
-                return FAILED
-
-        if kernel is not None:
-            # Held at the settings the chain and the config author and at
-            # settings off them, so "verified" covers each knob rather than
-            # its default (§spec:chain, §spec:dynamic-properties).
-            for settings in checks(resolved, kernel):
-                # No device is not a quiet pass: a caller asking for a verified
-                # kernel on a machine that cannot execute one gets an answer.
-                try:
-                    result = verify_kernel(resolved, kernel, settings=settings)
-                except (ImportError, RuntimeError) as exc:
-                    return _refuse(exc, FAILED)
+        if (absent := _without_device()) is not None:
+            return absent
+        try:
+            for settings, result in _held(resolved, kernel):
                 verdict = "kernel verified" if result.ok else "kernel FAILED"
                 print(f"{verdict}{_at(kernel, settings)}: {result}")
                 if not result.ok:
                     return FAILED
+        except RuntimeError as exc:
+            # NVRTC rejecting the kernel, or OCIO failing on the reference,
+            # is this kernel's failure, named.
+            return _refuse(exc, FAILED)
 
-    if model is not None:
-        onnx.save(model, args.onnx)
-        print(f"wrote {args.onnx}")
-    if kernel is not None:
-        with open(args.cuda, "w") as artifact:
-            artifact.write(kernel.code)
-        print(f"wrote {args.cuda}")
-    if model is not None:
-        _report_parameters(model)
+    with open(args.cuda, "w") as artifact:
+        artifact.write(kernel.code)
+    print(f"wrote {args.cuda}")
     return OK
+
+
+def _without_device() -> int | None:
+    """Returns the failure to exit with where no kernel can execute here,
+    having said why, or ``None`` where device zero answers.
+
+    No device is not a quiet pass: a caller asking for a verified kernel on
+    a machine that cannot execute one gets an answer, before any kernel is
+    transpiled for it.
+    """
+    try:
+        from ocio_codegen import cuda
+
+        cuda.device_arch()
+    except (ImportError, RuntimeError) as exc:
+        return _refuse(exc, FAILED)
+    return None
+
+
+def _held(resolved: Resolved, kernel: transpiler.Kernel) -> Iterator[tuple]:
+    """Yields each setting `oracle.checks` lists for ``kernel``, with the
+    oracle's comparison there.
+
+    The settings are the ones the chain and the config author and settings
+    off them, so "verified" covers each knob rather than its default
+    (§spec:chain, §spec:dynamic-properties).
+    """
+    from ocio_codegen.oracle import checks, verify
+
+    for settings in checks(resolved, kernel):
+        yield settings, verify(resolved, kernel, settings=settings)
 
 
 def _at(kernel: transpiler.Kernel, settings) -> str:
@@ -426,63 +427,53 @@ def _numbers(values) -> str:
     return " ".join(f"{v:g}" for v in values)
 
 
-def _report_parameters(model: onnx.ModelProto) -> None:
-    """Say what the graph takes beyond the image (§spec:dynamic-properties).
-
-    A live parameter is the capability that distinguishes an emitted graph from
-    a baked table, and it is invisible in the file a caller just wrote — an
-    input backed by a default looks like any other initializer until something
-    names it. Silent where the transform carries none.
-    """
-    live = parameters(model)
-    if not live:
-        return
-    width = max(len(name) for name in live)
-    print("\nlive parameters (bind to vary per frame; unbound reads the default):")
-    for name, default in live.items():
-        print(f"  {name:{width}}  {', '.join(f'{value:g}' for value in default)}")
-
-
 def _verify(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
-    """Compile and verify a whole config, partitioning every transform.
+    """Transpile every transform in a config and hold each kernel against the
+    oracle, partitioning every transform.
 
-    Every transform lands in exactly one bucket. The summary prints the count
-    that landed in none rather than trusting that none did: a transform
-    quietly dropped from the sweep is the one failure the sweep cannot report
-    any other way (§spec:verification).
+    Each kernel is held at the settings `oracle.checks` lists, so a config's
+    dynamic property is verified across its range rather than at its value
+    (§spec:dynamic-properties). Every transform lands in exactly one bucket.
+    The summary prints the count that landed in none rather than trusting
+    that none did: a transform quietly dropped from the sweep is the one
+    failure the sweep cannot report any other way (§spec:verification).
     """
-    from ocio_codegen.oracle import TOLERANCE, verify
+    if (absent := _without_device()) is not None:
+        return absent
 
     config = load_config(args.config)
     reference = reference_space(config)
 
     verified: list[str] = []
-    refusals: list[tuple[str, list[str]]] = []
+    refusals: list[tuple[str, tuple[str, ...]]] = []
     failures: list[str] = []
-    worst_abs = worst_rel = 0.0
+    # The widest margin over every check, and where it fell.
+    worst: tuple[float, str] | None = None
     total = 0
 
     for label, request in enumerate_requests(config, reference, uri=args.config):
         total += 1
-        refused = unsupported_ops(request.processor)
-        if refused:
-            refusals.append((label, refused))
-            continue
-
+        failure = None
         try:
-            result = verify(request, compile_processor(request))
-        except UnsupportedOpError as exc:
-            # An emitter refused a parameter rather than an op type, which the
-            # check above cannot see. Still a refusal, not a failure.
-            refusals.append((label, [str(exc)]))
+            kernel = transpiler.transpile(request)
+            for settings, result in _held(request, kernel):
+                where = f"{label}{_at(kernel, settings)}"
+                if worst is None or result.margin > worst[0]:
+                    worst = (result.margin, where)
+                if not result.ok:
+                    failure = f"{where}: {result}"
+                    break
+        except UnsupportedOpError as refusal:
+            refusals.append((label, refusal.blockers))
             continue
-
-        worst_abs = max(worst_abs, result.max_abs)
-        worst_rel = max(worst_rel, result.max_rel)
-        if not result.ok:
-            failures.append(f"{label}: {result}")
-        else:
+        except RuntimeError as exc:
+            # NVRTC rejecting one kernel, or OCIO failing on one transform,
+            # fails that transform alone; the sweep measures the rest.
+            failure = f"{label}: {exc}"
+        if failure is None:
             verified.append(label)
+        else:
+            failures.append(failure)
 
     for failure in failures:
         print(failure, file=sys.stderr)
@@ -502,53 +493,43 @@ def _verify(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
         print(f"{label + ':':10}{count:>3d}")
 
     if refusals:
-        print("\nrefused, by op (a transform may carry more than one):")
-        for op, count in census.group_by_op(refusals):
-            print(f"  {count:5d}  {op}")
+        print("\nrefused, by blocker (a transform may carry more than one):")
+        for blocker, count in census.group_by_blocker(refusals):
+            print(f"  {count:5d}  {blocker}")
 
-    print(
-        f"\nworst deviation over the {compiled} compiled transforms: "
-        f"abs {worst_abs:.3g}, rel {worst_rel:.3g}"
-    )
-    print(
-        f"  every sample held the looser of abs {TOLERANCE.absolute:g} and rel "
-        f"{TOLERANCE.relative:g},\n  which is why neither figure above is a "
-        "bound on its own (§spec:verification)"
-    )
+    if worst is not None:
+        margin, where = worst
+        print(f"\nworst: {margin:.2g}x tolerance at {where}")
 
     return FAILED if failures or skipped else OK
 
 
 def _census(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
-    return census.report(args.config)
+    print(census.render(census.take(load_config(args.config), args.config)), end="")
+    return OK
 
 
 def _bench(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
-    """Time both artifacts of one request, or of every transform in a config
-    (§spec:artifact-cost). A machine that cannot run either artifact on its
-    GPU is a failure with the reason, not a partial report."""
+    """Time the kernel of one request, or of every transform in a config
+    (§spec:artifact-cost). A machine that cannot run a kernel on its GPU is a
+    failure with the reason, not a partial report."""
     try:
-        from ocio_codegen import bench, cuda, gpu_runtime
+        from ocio_codegen import bench, cuda
 
         if args.dst is not None or args.display is not None or args.chain:
             requests = [_resolve(parser, args)]
         else:
             requests = _every_transform(args.config)
         width, height = args.size or bench.DEFAULT_SIZE
-        image = bench.frame(width, height)
-        # The bench times what a consumer's session runs, and ONNX Runtime
-        # places a node the provider has no kernel for on the CPU by default.
-        runtime = gpu_runtime.GpuRuntime(cpu_fallback=True)
-        graph = bench.GraphTimer(image, runtime)
-        kernel = bench.KernelTimer(image)
+        kernel = bench.KernelTimer(bench.frame(width, height))
         costs = []
         for resolved in requests:
-            costs.append(bench.measure(resolved, graph, kernel))
+            costs.append(bench.measure(resolved, kernel))
             print(f"timed {resolved.endpoints}", file=sys.stderr)
         machine = bench.Machine(
             device=cuda.device_name(),
-            provider=graph.provider or "none",
-            onnxruntime=graph.version,
+            driver=cuda.driver_version(),
+            nvrtc=cuda.nvrtc_version(),
             ocio=OCIO.__version__,
             config=args.config,
             width=width,

@@ -22,8 +22,8 @@ from ocio_codegen.addressing import (
     Grade,
     resolve_chain,
 )
-from ocio_codegen.compiler import op_names
-from ocio_codegen.oracle import cpu_reference, lattice, verify_kernel
+from ocio_codegen.ops import op_names
+from ocio_codegen.oracle import cpu_reference, lattice, verify
 
 #: A camera's log encoding into the ACES 2.0 SDR render: the transform a graded
 #: camera feed is put on a monitor with.
@@ -102,7 +102,7 @@ class TestKernelSource:
 class TestKernel:
     @pytest.mark.parametrize("grade", GRADES, ids=range(len(GRADES)))
     def test_the_kernel_tracks_ocio_across_grades(self, graded, grade):
-        result = verify_kernel(graded, settings=(grade,))
+        result = verify(graded, settings=(grade,))
         assert result.ok, str(result)
 
     def test_the_half_entry_tracks_the_float_one(self, graded):

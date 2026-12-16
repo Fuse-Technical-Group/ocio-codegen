@@ -21,11 +21,9 @@ import json
 import pathlib
 import re
 
-import onnx
 import pytest
 
-from ocio_codegen.addressing import DEFAULT_CONFIG, METADATA_PREFIX
-from ocio_codegen.builder import PRECISION
+from ocio_codegen.addressing import DEFAULT_CONFIG
 from ocio_codegen.cli import (
     CANNOT_RESOLVE,
     FAILED,
@@ -38,11 +36,8 @@ from ocio_codegen.cli import (
 #: The pair §spec:verification names.
 PAIR = ("Log3G10 REDWideGamutRGB", "ACES2065-1")
 
-#: The display view that used to be the section's refusal, and the style that
-#: blocked it. It is here for the opposite reason now: it is the heaviest
-#: transform the command emits.
+#: The heaviest transform the command emits: an ACES 2.0 display render.
 ACES_VIEW = ("sRGB - Display", "ACES 2.0 - SDR 100 nits (Rec.709)")
-ACES_STYLE = "FixedFunction[ACES_OUTPUT_TRANSFORM_20]"
 
 #: A closed-form display view.
 OPEN_VIEW = ("sRGB - Display", "Un-tone-mapped")
@@ -50,19 +45,17 @@ OPEN_VIEW = ("sRGB - Display", "Un-tone-mapped")
 #: An HLG display view, which reaches a display through `REC2100_SURROUND`.
 HLG_VIEW = ("Rec.2100-HLG - Display", "Video (colorimetric)")
 
-#: The partition ``verify`` reproduces: every one of the 159 transforms
-#: compiles and agrees with the CPU processor (§spec:op-coverage). ``verify``
-#: and the census reach the refusal count by different routes — one compiles,
-#: the other reads the op set — so their agreeing on zero is a measured fact
-#: about this config, not an identity.
+#: The partition ``verify`` reproduces: every one of the 159 kernels
+#: transpiles and agrees with the CPU processor (§spec:op-coverage).
 VERIFIED = 159
 REFUSED = 0
 TOTAL = 159
 
 
 @pytest.fixture
-def graph(tmp_path):
-    return str(tmp_path / "graph.onnx")
+def out(tmp_path):
+    """Where a test's kernel is written."""
+    return str(tmp_path / "kernel.cu")
 
 
 def test_the_console_script_points_at_this_entry_point():
@@ -74,83 +67,45 @@ def test_the_console_script_points_at_this_entry_point():
     assert script.load() is main
 
 
-def test_compile_writes_a_graph_recording_its_config_and_precision(graph):
-    """The ROADMAP's first Verify item, end to end: a caller runs the console
-    script and reads what came out."""
-    assert main(["compile", "--from", PAIR[0], "--to", PAIR[1], "--onnx", graph]) == OK
-
-    model = onnx.load(graph)
-    recorded = {entry.key: entry.value for entry in model.metadata_props}
-    assert recorded[f"{METADATA_PREFIX}config.name"]
-    assert recorded[f"{METADATA_PREFIX}config.uri"] == DEFAULT_CONFIG
-    assert recorded[f"{METADATA_PREFIX}precision"] == PRECISION == "float32"
-    assert recorded[f"{METADATA_PREFIX}endpoints"] == f"{PAIR[0]} -> {PAIR[1]}"
-
-
-def test_compile_verify_holds_the_graph_against_the_cpu_processor(graph, capsys):
-    argv = ["compile", "--from", PAIR[0], "--to", PAIR[1], "--onnx", graph, "--verify"]
-    assert main(argv) == OK
-    printed = capsys.readouterr().out
-    assert "0 of" in printed
-    assert "outside tolerance" in printed
-
-
 @pytest.mark.parametrize(("display", "view"), (OPEN_VIEW, HLG_VIEW))
-def test_compile_takes_a_display_view(display, view, graph):
+def test_compile_takes_a_display_view(display, view, out):
     """The HLG view is here because a consumer asking for HLG output used to
     meet a refusal naming `REC2100_SURROUND` (§spec:op-coverage)."""
-    assert (
-        main(["compile", "--display", display, "--view", view, "--onnx", graph]) == OK
-    )
-    recorded = {entry.key: entry.value for entry in onnx.load(graph).metadata_props}
-    assert recorded[f"{METADATA_PREFIX}endpoints"].endswith(f"{display} / {view}")
+    assert main(["compile", "--display", display, "--view", view, "--cuda", out]) == OK
+    assert f"{display} / {view}\n" in pathlib.Path(out).read_text()
 
 
-def test_compile_takes_a_config(graph):
-    argv = ["compile", "--from", PAIR[0], "--to", PAIR[1], "--onnx", graph]
+def test_compile_takes_a_config(out):
+    argv = ["compile", "--from", PAIR[0], "--to", PAIR[1], "--cuda", out]
     assert main([*argv, "--config", DEFAULT_CONFIG]) == OK
+    assert f"// ocio_codegen.config.uri: {DEFAULT_CONFIG}\n" in (
+        pathlib.Path(out).read_text()
+    )
 
 
-def test_compile_emits_a_cuda_kernel_beside_the_graph(graph, tmp_path):
-    """The kernel is a second artifact of the same request, carrying the same
-    provenance (§spec:cuda-kernel)."""
-    kernel = tmp_path / "kernel.cu"
-    argv = [
-        "compile",
-        "--from",
-        "ACEScg",
-        "--display",
-        ACES_VIEW[0],
-        "--view",
-        ACES_VIEW[1],
-        "--onnx",
-        graph,
-        "--cuda",
-        str(kernel),
-    ]
-    assert main(argv) == OK
-
-    source = kernel.read_text()
-    assert 'extern "C"' in source
-    assert "apply_f32" in source
-    assert DEFAULT_CONFIG in source
-    assert onnx.load(graph)
-
-
-def needs_a_cuda_device():
-    """Skip where the CUDA bindings or a device are absent."""
-    from ocio_codegen import cuda
-
-    pytest.importorskip("cuda.bindings")
-    try:
-        cuda.device_arch()
-    except Exception as exc:  # any miss means "no GPU here", not a failure
-        pytest.skip(f"no usable CUDA runtime: {exc}")
+def test_compile_takes_no_onnx_option(out, capsys):
+    """The compiler emits the kernel alone (§spec:execution-model)."""
+    with pytest.raises(SystemExit) as caught:
+        main(
+            [
+                "compile",
+                "--from",
+                PAIR[0],
+                "--to",
+                PAIR[1],
+                "--cuda",
+                out,
+                "--onnx",
+                out,
+            ]
+        )
+    assert caught.value.code == USAGE
+    assert "unrecognized arguments: --onnx" in capsys.readouterr().err
 
 
 def test_compile_writes_the_kernel_alone(tmp_path, capsys):
-    """Either artifact is a target in its own right (§spec:execution-model): a
-    request naming only the kernel writes only the kernel."""
+    """The kernel is the compiler's one artifact (§spec:execution-model), so
+    a request writes the kernel and nothing beside it."""
     kernel = tmp_path / "kernel.cu"
     argv = ["compile", "--display", ACES_VIEW[0], "--view", ACES_VIEW[1]]
     assert main([*argv, "--cuda", str(kernel)]) == OK
@@ -174,18 +129,34 @@ def test_compile_writes_a_kernel_whose_header_keys_name_the_package(tmp_path):
     assert f"// ocio_codegen.target: {PAIR[1]}\n" in kernel.read_text()
 
 
-def test_compile_verifies_the_kernel_alone(tmp_path, capsys):
-    """``--verify`` holds the artifacts the request names, so a request for
-    the kernel alone neither runs nor reports a graph."""
-    needs_a_cuda_device()
+@pytest.mark.usefixtures("cuda_runtime")
+def test_compile_verifies_the_kernel(tmp_path, capsys):
+    """``--verify`` holds the kernel against OCIO before writing it."""
     kernel = tmp_path / "kernel.cu"
     argv = ["compile", "--display", HLG_VIEW[0], "--view", HLG_VIEW[1]]
     assert main([*argv, "--cuda", str(kernel), "--verify"]) == OK
 
     out = capsys.readouterr().out
     assert "kernel verified" in out
-    assert not re.search(r"^verified:", out, flags=re.MULTILINE)
     assert kernel.exists()
+
+
+def test_compile_verify_without_a_device_fails_and_writes_nothing(
+    tmp_path, monkeypatch, capsys
+):
+    """``--verify`` on a machine that cannot execute the kernel fails with
+    the reason, by the same rule the sweep reads."""
+    from ocio_codegen import cuda
+
+    def no_device(*args, **kwargs):
+        raise RuntimeError("no CUDA device here")
+
+    monkeypatch.setattr(cuda, "device_arch", no_device)
+    kernel = tmp_path / "kernel.cu"
+    argv = ["compile", "--from", PAIR[0], "--to", PAIR[1]]
+    assert main([*argv, "--cuda", str(kernel), "--verify"]) == FAILED
+    assert "no CUDA device here" in capsys.readouterr().err
+    assert not kernel.exists()
 
 
 def test_an_untranspilable_shader_refuses_the_kernel_and_writes_nothing(
@@ -204,11 +175,11 @@ def test_an_untranspilable_shader_refuses_the_kernel_and_writes_nothing(
     assert not kernel.exists()
 
 
+@pytest.mark.usefixtures("cuda_runtime")
 def test_compile_verifies_a_configs_dynamic_property(dynamic_config, tmp_path, capsys):
     """The section's Verify: a config declaring its exposure dynamic compiles
     to a kernel listing ``EXPOSURE`` at the config's value, and the kernel
     agrees with OCIO there and at +2 stops (§spec:dynamic-properties)."""
-    needs_a_cuda_device()
     kernel = tmp_path / "exposed.cu"
     argv = ["compile", "--from", "linear", "--to", "exposed"]
     argv += ["--config", dynamic_config, "--cuda", str(kernel), "--verify"]
@@ -224,32 +195,21 @@ def test_compile_verifies_a_configs_dynamic_property(dynamic_config, tmp_path, c
     ) in kernel.read_text()
 
 
-def test_a_display_view_carrying_the_aces_output_transform_verifies(graph, capsys):
-    """The view this command used to refuse on `ACES_OUTPUT_TRANSFORM_20`. It
-    is the acceptance criterion read the other way round, and it is checked
-    with ``--verify`` because the op is the image's look: a graph that writes
-    but disagrees is the failure worth catching here."""
-    display, view = ACES_VIEW
-    argv = [
-        "compile",
-        "--display",
-        display,
-        "--view",
-        view,
-        "--onnx",
-        graph,
-        "--verify",
-    ]
-    assert main(argv) == OK
-    assert "0 of" in capsys.readouterr().out
-
-    recorded = {entry.key: entry.value for entry in onnx.load(graph).metadata_props}
-    assert recorded[f"{METADATA_PREFIX}endpoints"].endswith(f"{display} / {view}")
+@pytest.mark.usefixtures("cuda_runtime")
+def test_a_display_view_carrying_the_aces_output_transform_verifies(tmp_path, capsys):
+    """The heaviest transform the command emits, checked with ``--verify``
+    because the op is the image's look: a kernel that writes but disagrees is
+    the failure worth catching here."""
+    kernel = tmp_path / "aces.cu"
+    argv = ["compile", "--display", ACES_VIEW[0], "--view", ACES_VIEW[1]]
+    assert main([*argv, "--cuda", str(kernel), "--verify"]) == OK
+    assert "kernel verified: 0 of" in capsys.readouterr().out
+    assert ACES_VIEW[1] in kernel.read_text()
 
 
-def test_an_unresolvable_name_exits_differently_from_a_refusal(graph, capsys):
+def test_an_unresolvable_name_exits_differently_from_a_refusal(out, capsys):
     code = main(
-        ["compile", "--from", "Not A Color Space", "--to", "ACEScg", "--onnx", graph]
+        ["compile", "--from", "Not A Color Space", "--to", "ACEScg", "--cuda", out]
     )
     assert code == CANNOT_RESOLVE != WILL_NOT_EMIT
     err = capsys.readouterr().err
@@ -257,7 +217,7 @@ def test_an_unresolvable_name_exits_differently_from_a_refusal(graph, capsys):
     assert "Traceback" not in err
 
 
-def test_an_unloadable_config_is_refused_without_a_traceback(graph, capsys):
+def test_an_unloadable_config_is_refused_without_a_traceback(out, capsys):
     code = main(
         [
             "compile",
@@ -265,68 +225,14 @@ def test_an_unloadable_config_is_refused_without_a_traceback(graph, capsys):
             PAIR[0],
             "--to",
             PAIR[1],
-            "--onnx",
-            graph,
+            "--cuda",
+            out,
             "--config",
             "ocio://default",
         ]
     )
     assert code == CANNOT_RESOLVE
     assert "Traceback" not in capsys.readouterr().err
-
-
-#: A config carrying an op no emitter is registered for. Written here rather
-#: than found: every op the pinned config carries now emits, and the exit code
-#: a refusal leaves by is what a caller scripting this reads.
-CONFIG_WITH_AN_UNEMITTABLE_OP = """ocio_profile_version: 2
-roles:
-  default: ref
-  reference: ref
-colorspaces:
-  - !<ColorSpace>
-    name: ref
-  - !<ColorSpace>
-    name: unemittable
-    from_scene_reference: !<FixedFunctionTransform> {style: ACES_RedMod03}
-"""
-
-#: The style that config carries, as a refusal spells it. ``FixedFunction``
-#: alone cannot say which behaviour of the class blocked the caller.
-UNEMITTABLE_STYLE = "FixedFunction[ACES_RED_MOD_03]"
-
-
-@pytest.fixture
-def config_with_an_unemittable_op(tmp_path):
-    path = tmp_path / "unemittable.ocio"
-    path.write_text(CONFIG_WITH_AN_UNEMITTABLE_OP)
-    return str(path)
-
-
-def test_an_unemittable_op_refuses_by_name_without_a_traceback(
-    config_with_an_unemittable_op, graph, capsys
-):
-    """A refusal is an answer, not a crash: the message names the style and the
-    endpoints, it leaves by its own exit code, and no traceback reaches the
-    caller."""
-    code = main(
-        [
-            "compile",
-            "--from",
-            "unemittable",
-            "--to",
-            "ref",
-            "--onnx",
-            graph,
-            "--config",
-            config_with_an_unemittable_op,
-        ]
-    )
-    assert code == WILL_NOT_EMIT
-
-    err = capsys.readouterr().err
-    assert UNEMITTABLE_STYLE in err
-    assert "unemittable -> ref" in err
-    assert "Traceback" not in err
 
 
 #: A config carrying two of the curve-shaped grading families, which are
@@ -365,11 +271,11 @@ def config_with_grading_curves(tmp_path):
 
 
 def test_a_grading_curve_is_refused_by_name_and_writes_nothing(
-    config_with_grading_curves, graph, capsys
+    config_with_grading_curves, out, capsys
 ):
     """The deferral, from the surface a consumer reaches it on: every family
     that blocked the compile is named, by the exit code any unimplemented op
-    leaves by, and no graph reaches the output path — a refusal is not a
+    leaves by, and no kernel reaches the output path — a refusal is not a
     partial answer."""
     code = main(
         [
@@ -378,8 +284,8 @@ def test_a_grading_curve_is_refused_by_name_and_writes_nothing(
             "ref",
             "--to",
             "graded",
-            "--onnx",
-            graph,
+            "--cuda",
+            out,
             "--config",
             config_with_grading_curves,
         ]
@@ -389,29 +295,40 @@ def test_a_grading_curve_is_refused_by_name_and_writes_nothing(
     err = capsys.readouterr().err
     for op in GRADING_CURVES:
         assert op in err
-    assert "ref -> graded" in err
-    assert "refused rather than approximated" in err
     assert "Traceback" not in err
-    assert not pathlib.Path(graph).exists()
+    assert not pathlib.Path(out).exists()
 
 
-def test_the_census_counts_a_deferred_grading_family_as_refused(
+def test_the_census_names_the_grading_curves_a_config_runs(
     config_with_grading_curves, capsys
 ):
-    """The other reading of the same deferral: a consumer asks what a config
-    needs and the report names the ops rather than reporting silence
+    """The other reading of the same config: a consumer asks what it needs,
+    and the report names both curve families among the ops OCIO runs and
+    refuses each transform carrying them, as the compile does
     (§spec:op-coverage)."""
     assert main(["census", "--config", config_with_grading_curves]) == OK
     printed = capsys.readouterr().out
+    assert "transforms measured: 2" in printed
     assert "refused: 2/2" in printed
     for op in GRADING_CURVES:
         assert op in printed
 
 
+def test_the_census_names_what_blocks_a_dynamic_curve(dynamic_config, capsys):
+    """A dynamic curve reaches the shader as arrays, which the transpiler
+    refuses, and the census names the uniform under each transform it
+    blocks."""
+    assert main(["census", "--config", dynamic_config]) == OK
+    printed = capsys.readouterr().out
+    assert "refused: 2/7" in printed
+    assert "curved -> ref: " in printed
+    assert "uniform 'ocio_grading_rgbcurve_knots' (an array" in printed
+
+
 #: A config whose transform is non-finite over the whole lattice. A NaN
 #: coefficient in a declared matrix is one step from an arbitrary config, and
-#: the graph reproduces it faithfully — so every sample is matched by class and
-#: none is held against the tolerance.
+#: the kernel reproduces it faithfully, so every sample is matched by class
+#: and none is held against the tolerance.
 CONFIG_WITH_A_NON_FINITE_TRANSFORM = """ocio_profile_version: 2
 roles:
   default: ref
@@ -433,12 +350,14 @@ def config_with_a_non_finite_transform(tmp_path):
     return str(path)
 
 
-def test_compile_verify_refuses_to_certify_a_graph_on_no_evidence(
-    config_with_a_non_finite_transform, graph, capsys
+@pytest.mark.usefixtures("cuda_runtime")
+def test_compile_verify_refuses_to_certify_a_kernel_on_no_evidence(
+    config_with_a_non_finite_transform, tmp_path, capsys
 ):
-    """``--verify`` used to print ``verified: 0 of 0 samples outside
-    tolerance`` over a 1248-sample lattice. A verified graph needs at least one
-    finite sample compared (§spec:evidence-floor)."""
+    """A verified kernel needs at least one finite sample compared, so a
+    reference that is non-finite across the whole lattice certifies nothing,
+    and the kernel does not land (§spec:evidence-floor)."""
+    kernel = tmp_path / "kernel.cu"
     code = main(
         [
             "compile",
@@ -446,8 +365,8 @@ def test_compile_verify_refuses_to_certify_a_graph_on_no_evidence(
             "nonfinite",
             "--to",
             "ref",
-            "--onnx",
-            graph,
+            "--cuda",
+            str(kernel),
             "--config",
             config_with_a_non_finite_transform,
             "--verify",
@@ -456,9 +375,9 @@ def test_compile_verify_refuses_to_certify_a_graph_on_no_evidence(
     assert code == FAILED
 
     printed = capsys.readouterr().out
-    assert printed.startswith("FAILED:")
+    assert printed.startswith("kernel FAILED:")
     assert "no finite sample" in printed
-    assert "verified" not in printed
+    assert not kernel.exists()
 
 
 #: A config that parses but names a LUT that is not there. OCIO resolves a
@@ -486,7 +405,7 @@ def config_with_a_missing_lut(tmp_path):
 
 
 def test_a_config_naming_a_missing_lut_is_refused_without_a_traceback(
-    config_with_a_missing_lut, graph, capsys
+    config_with_a_missing_lut, out, capsys
 ):
     code = main(
         [
@@ -495,8 +414,8 @@ def test_a_config_naming_a_missing_lut_is_refused_without_a_traceback(
             "broken",
             "--to",
             "ref",
-            "--onnx",
-            graph,
+            "--cuda",
+            out,
             "--config",
             config_with_a_missing_lut,
         ]
@@ -507,91 +426,9 @@ def test_a_config_naming_a_missing_lut_is_refused_without_a_traceback(
     assert "Traceback" not in err
 
 
-#: A config carrying the two ops whose parameters reach the graph live
-#: (§spec:dynamic-properties). The pinned config carries neither, and a live
-#: parameter is the capability that distinguishes an emitted graph from a baked
-#: table, so the surface it is checked on is a config a caller could hand over.
-#:
-#: The exposure op is the ``log`` style because this one is verified. OCIO's
-#: ExposureContrast renderer uses an approximate power, which leaves the
-#: pivoted styles about 1.3e-5 out relatively — inside the tolerance alone, and
-#: outside it once a CDL saturation downstream cancels, at 5e-4 on one sample
-#: of the lattice (§spec:dynamic-properties). The ``log`` style carries no
-#: power, so the pair agrees exactly.
-CONFIG_WITH_A_LIVE_GRADE = """ocio_profile_version: 2
-roles:
-  default: ref
-  reference: ref
-colorspaces:
-  - !<ColorSpace>
-    name: ref
-  - !<ColorSpace>
-    name: graded
-    from_scene_reference: !<GroupTransform>
-      children:
-        - !<ExposureContrastTransform> {style: log, exposure: 0.5, contrast: 1.2}
-        - !<CDLTransform> {slope: [1.1, 1, 0.9], power: [1.2, 1, 0.8], sat: 1.3}
-"""
-
-#: What that config's graph takes beyond the image, in declaration order.
-LIVE_PARAMETERS = (
-    "EXPOSURE",
-    "CONTRAST",
-    "GAMMA",
-    "CDL_SLOPE",
-    "CDL_OFFSET",
-    "CDL_POWER",
-    "CDL_SATURATION",
-)
-
-
-@pytest.fixture
-def config_with_a_live_grade(tmp_path):
-    path = tmp_path / "graded.ocio"
-    path.write_text(CONFIG_WITH_A_LIVE_GRADE)
-    return str(path)
-
-
-def test_compile_emits_live_parameters_and_says_what_they_are(
-    config_with_a_live_grade, graph, capsys
-):
-    """§spec:dynamic-properties, end to end: a caller compiles a graded transform
-    and gets a graph whose grade is a set of named, defaulted inputs it can
-    vary per frame without compiling again."""
-    code = main(
-        [
-            "compile",
-            "--from",
-            "ref",
-            "--to",
-            "graded",
-            "--onnx",
-            graph,
-            "--config",
-            config_with_a_live_grade,
-            "--verify",
-        ]
-    )
-    assert code == OK
-
-    declared = [value.name for value in onnx.load(graph).graph.input]
-    assert declared == ["input", *LIVE_PARAMETERS]
-
-    printed = capsys.readouterr().out
-    assert "live parameters" in printed
-    for name in LIVE_PARAMETERS:
-        assert name in printed
-    assert "1.3" in printed
-
-
-def test_compile_says_nothing_about_parameters_where_there_are_none(graph, capsys):
-    assert main(["compile", "--from", PAIR[0], "--to", PAIR[1], "--onnx", graph]) == OK
-    assert "live parameters" not in capsys.readouterr().out
-
-
 def test_an_unwritable_output_path_is_refused_without_a_traceback(tmp_path, capsys):
-    missing = str(tmp_path / "no-such-directory" / "graph.onnx")
-    code = main(["compile", "--from", PAIR[0], "--to", PAIR[1], "--onnx", missing])
+    missing = str(tmp_path / "no-such-directory" / "kernel.cu")
+    code = main(["compile", "--from", PAIR[0], "--to", PAIR[1], "--cuda", missing])
     assert code == FAILED
     assert "Traceback" not in capsys.readouterr().err
 
@@ -604,36 +441,34 @@ def test_an_unwritable_output_path_is_refused_without_a_traceback(tmp_path, caps
         ["--from", PAIR[0], "--to", PAIR[1], "--display", "sRGB - Display"],
     ],
 )
-def test_the_two_forms_are_mutually_exclusive_and_one_is_required(argv, graph, capsys):
+def test_the_two_forms_are_mutually_exclusive_and_one_is_required(argv, out, capsys):
     with pytest.raises(SystemExit) as caught:
-        main(["compile", *argv, "--onnx", graph])
+        main(["compile", *argv, "--cuda", out])
     assert caught.value.code == USAGE
     assert "usage:" in capsys.readouterr().err
 
 
-def test_a_half_stated_form_says_which_half_is_missing(graph, capsys):
+def test_a_half_stated_form_says_which_half_is_missing(out, capsys):
     with pytest.raises(SystemExit):
-        main(["compile", "--display", "sRGB - Display", "--onnx", graph])
+        main(["compile", "--display", "sRGB - Display", "--cuda", out])
     assert "--view" in capsys.readouterr().err
 
 
 def test_compile_needs_somewhere_to_write(capsys):
-    """A request naming neither artifact is a usage error that names both."""
+    """A request naming no path is a usage error that names the option."""
     with pytest.raises(SystemExit) as caught:
         main(["compile", "--from", PAIR[0], "--to", PAIR[1]])
     assert caught.value.code == USAGE
     err = capsys.readouterr().err
     (error,) = [line for line in err.splitlines() if "error:" in line]
-    assert "--onnx" in error
     assert "--cuda" in error
 
 
 @pytest.mark.parametrize("flag", ["-o", "--output"])
-def test_compile_names_the_graph_by_its_format(flag, tmp_path):
-    """The graph's flag names its format, as --cuda does the kernel's."""
-    graph = str(tmp_path / "graph.onnx")
+def test_compile_names_the_kernel_by_its_format(flag, out):
+    """The kernel's option names its format."""
     with pytest.raises(SystemExit) as caught:
-        main(["compile", "--from", PAIR[0], "--to", PAIR[1], flag, graph])
+        main(["compile", "--from", PAIR[0], "--to", PAIR[1], flag, out])
     assert caught.value.code == USAGE
 
 
@@ -643,8 +478,9 @@ def buckets(printed):
     return {label: int(count) for label, count in found}
 
 
+@pytest.mark.usefixtures("cuda_runtime")
 def test_verify_partitions_the_whole_config_with_nothing_skipped(capsys):
-    """The section's acceptance test. Every one of the 159 transforms lands in
+    """The section's acceptance test. Every one of the 159 kernels lands in
     exactly one bucket, and the identity is printed rather than assumed —
     ``skipped`` is what a transform quietly dropped from the sweep shows up
     as, and it is the one failure the sweep cannot report any other way."""
@@ -660,11 +496,83 @@ def test_verify_partitions_the_whole_config_with_nothing_skipped(capsys):
     }
     assert VERIFIED == TOTAL
 
-    assert "refused, by op" not in printed
-    assert ACES_STYLE not in printed
-    assert "REC2100_SURROUND" not in printed
-    assert "Lut1D" not in printed
-    assert "worst deviation" in printed
+    assert "refused, by blocker" not in printed
+    # One number the test reads: the widest deviation over its bound, at the
+    # transform and settings where it fell.
+    assert re.search(r"^worst: [0-9.e+-]+x tolerance at \S", printed, re.MULTILINE)
+    assert "max abs" not in printed
+
+
+@pytest.mark.usefixtures("cuda_runtime")
+def test_verify_holds_each_kernel_at_its_settings_and_names_refusals(
+    dynamic_config, capsys
+):
+    """A config's dynamic exposure is held at its value and off it, and a
+    dynamic curve is refused naming what blocks it: a refusal is an answer,
+    so the sweep still succeeds."""
+    assert main(["verify", "--config", dynamic_config]) == OK
+    printed = capsys.readouterr().out
+
+    assert buckets(printed) == {
+        "verified": 5,
+        "refused": 2,
+        "failed": 0,
+        "skipped": 0,
+        "total": 7,
+    }
+    assert "refused, by blocker" in printed
+    assert "uniform 'ocio_grading_rgbcurve_knots' (an array" in printed
+
+
+def test_verify_without_a_device_fails_with_the_reason(
+    dynamic_config, monkeypatch, capsys
+):
+    """No device is not a quiet pass: a sweep that cannot execute a kernel
+    fails naming why, without a traceback, before it transpiles anything."""
+    from ocio_codegen import cuda, transpiler
+
+    def no_device(*args, **kwargs):
+        raise RuntimeError("no CUDA device here")
+
+    def transpile(*args, **kwargs):
+        raise AssertionError("the sweep transpiled without a device")
+
+    monkeypatch.setattr(cuda, "device_arch", no_device)
+    monkeypatch.setattr(transpiler, "transpile", transpile)
+    assert main(["verify", "--config", dynamic_config]) == FAILED
+    out, err = capsys.readouterr()
+    assert "no CUDA device here" in err
+    assert "Traceback" not in err
+    assert "total:" not in out
+
+
+@pytest.mark.usefixtures("cuda_runtime")
+def test_verify_counts_a_kernel_that_errors_as_failed_and_sweeps_on(
+    dynamic_config, monkeypatch, capsys
+):
+    """One kernel NVRTC rejects, or one OCIO error, is a failure of that
+    transform: the sweep names it with the message and measures the rest."""
+    from ocio_codegen import cuda
+
+    run_kernel = cuda.run_kernel
+
+    def rejecting(kernel, *args, **kwargs):
+        if kernel.source == "exposed":
+            raise RuntimeError("NVRTC refused the generated kernel")
+        return run_kernel(kernel, *args, **kwargs)
+
+    monkeypatch.setattr(cuda, "run_kernel", rejecting)
+    assert main(["verify", "--config", dynamic_config]) == FAILED
+    out, err = capsys.readouterr()
+    assert buckets(out) == {
+        "verified": 4,
+        "refused": 2,
+        "failed": 1,
+        "skipped": 0,
+        "total": 7,
+    }
+    assert "exposed -> ref: NVRTC refused the generated kernel" in err
+    assert "Traceback" not in err
 
 
 def test_census_is_reachable_from_the_cli(capsys):
@@ -712,10 +620,10 @@ def chain_file(tmp_path, steps=CHAIN):
     return str(path)
 
 
+@pytest.mark.usefixtures("cuda_runtime")
 def test_compile_verifies_a_chain_at_each_setting(tmp_path, capsys):
     """The section's Verify: the chain compiles, and the kernel agrees with
     OCIO at the chain's own settings and at each setting off them."""
-    needs_a_cuda_device()
     from ocio_codegen.addressing import Chain
     from ocio_codegen.oracle import checked_settings
 
@@ -774,13 +682,6 @@ def test_a_chain_whose_steps_meet_in_different_spaces_is_refused(tmp_path, capsy
     assert f"'{PAIR[1]}'" in err
     assert "'ACEScg'" in err
     assert not kernel.exists()
-
-
-def test_the_graph_refuses_a_chain_with_a_live_step(tmp_path, graph, capsys):
-    argv = ["compile", "--chain", chain_file(tmp_path), "--onnx", graph]
-    assert main(argv) == WILL_NOT_EMIT
-    assert "CDL ASC, exposure linear" in capsys.readouterr().err
-    assert not pathlib.Path(graph).exists()
 
 
 @pytest.mark.parametrize(

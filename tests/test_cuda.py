@@ -2,11 +2,11 @@
 
 The kernel is the compiler's artifact
 (§spec:execution-model): the whole transform as one fused pass, which is what
-the ACES 2.0 display renders need and graph executors cannot reach. It is
+the ACES 2.0 display renders need. It is
 transpiled from the shader OCIO's own GPU renderer emits, so
 the tests hold three claims: the source is self-contained, the transpiler
 refuses what it cannot carry, and the compiled kernel agrees with the same
-oracle every graph answers to — at the GPU tolerance, which is the band
+oracle — at a tolerance wide enough for the band
 OCIO's own GPU renderer occupies against its CPU renderer.
 """
 
@@ -17,7 +17,7 @@ import numpy as np
 import PyOpenColorIO as OCIO
 import pytest
 
-from ocio_codegen import cuda, transpiler
+from ocio_codegen import CDL, Conversion, Exposure, compile_chain, cuda, transpiler
 from ocio_codegen.addressing import (
     DEFAULT_CONFIG,
     enumerate_requests,
@@ -25,7 +25,7 @@ from ocio_codegen.addressing import (
     resolve_colorspaces,
     resolve_display_view,
 )
-from ocio_codegen.oracle import verify_kernel
+from ocio_codegen.oracle import verify
 
 #: The transform the kernel exists for: the heaviest display render in the
 #: pinned config, and the one §spec:cuda-kernel names.
@@ -250,14 +250,35 @@ class TestRefusal:
         ):
             transpiler.transpile(built(transform))
 
+    @pytest.mark.parametrize("curve", ["GradingRGBCurve", "GradingHueCurve"])
+    def test_static_curve_refused_by_name(self, built, curve):
+        """A static curve's shader declares int arrays and qualified
+        parameters the rewrite does not carry, so NVRTC would reject its
+        kernel. The transpiler refuses it by name instead, so a census
+        calling it transpiled agrees with the compile."""
+        transform = getattr(OCIO, f"{curve}Transform")(OCIO.GRADING_LOG)
+        values = transform.getValue()
+        if curve == "GradingRGBCurve":
+            values.red = OCIO.GradingBSplineCurve([0, 0, 0.5, 0.6, 1, 1])
+        else:
+            values.hue_hue = OCIO.GradingBSplineCurve(
+                [0, 0.1, 0.5, 0.5, 1, 1], OCIO.HUE_HUE
+            )
+        transform.setValue(values)
+        with pytest.raises(transpiler.UnsupportedShaderError) as caught:
+            transpiler.transpile(built(transform))
+        (blocker,) = caught.value.blockers
+        assert blocker.startswith(f"{curve} (static")
+
     def test_three_dimensional_texture_refused(self, built):
-        """A 3D LUT has no sampler here, and the graph emits none either; the
-        refusal names the texture. The lattice is non-identity because an
-        identity ``Lut3D`` optimizes away before any texture is published."""
+        """A 3D LUT has no sampler here, so the refusal names the texture.
+        The lattice is non-identity because an identity ``Lut3D`` optimizes
+        away before any texture is published."""
         with pytest.raises(
             transpiler.UnsupportedShaderError, match="three-dimensional"
-        ):
+        ) as caught:
             transpiler.transpile(built(curved_lut3d()))
+        assert caught.value.textures == (0, 1)
 
 
 def curved_lut1d(length=8):
@@ -268,6 +289,14 @@ def curved_lut1d(length=8):
         value = (i / (length - 1)) ** 0.5
         transform.setValue(i, value, value, value)
     return transform
+
+
+def non_finite_matrix():
+    """A matrix carrying NaN, +inf and -inf, which OCIO's shader spells
+    ``nan``, ``inf`` and ``-inf``. Its red row stays finite, so the oracle
+    has finite samples to hold the kernel to."""
+    nan, inf = float("nan"), float("inf")
+    return OCIO.MatrixTransform([1, 0, 0, 0, 0, inf, 0, 0, -inf, 0, nan, 0, 0, 0, 0, 1])
 
 
 def curved_lut3d(size=3):
@@ -288,6 +317,11 @@ class TestTables:
         source = transpiler.transpile(built(curved_lut1d())).code
         assert "texture(" not in source
         assert "ocio_lut1d_0_data[8]" in source
+
+    def test_kernel_counts_its_textures(self, built):
+        """The kernel records the ``(1D, 3D)`` textures OCIO's shader
+        published, which the census reads as the LUT partition."""
+        assert transpiler.transpile(built(curved_lut1d())).textures == (1, 0)
 
     def test_half_domain_table_is_one_array(self, config, config_uri):
         """The 2D texture's rows land as one array of width x height texels."""
@@ -342,6 +376,12 @@ class TestCompile:
         assert failures == []
         assert census == KERNEL_CENSUS
 
+    def test_a_non_finite_coefficient_compiles(self, built):
+        """NaN and infinity have no CUDA literal, so the kernel writes each
+        as the float its bits spell. OCIO's tables hold none: it publishes a
+        LUT's non-finite entries as finite ones."""
+        compiles(transpiler.transpile(built(non_finite_matrix())).code)
+
 
 #: The ELF magic a cubin opens with: native code for one architecture, which
 #: the driver loads without the JIT that PTX needs.
@@ -358,32 +398,60 @@ def test_the_verified_kernel_is_native_code(untonemapped):
     assert cubin.startswith(ELF_MAGIC)
 
 
+class TestPack:
+    def test_one_block_covers_a_partial_tail(self):
+        packed = cuda.pack(1, 2, cuda.BLOCK + 1, [], [])
+        assert packed.blocks == 2
+
+    def test_lays_out_the_buffers_the_count_and_each_argument(self):
+        live = compile_chain([Exposure(), CDL(), Conversion("ACEScg", "ACES2065-1")])
+        packed = cuda.pack(1, 2, 10, live.values(), live.arguments)
+        assert len(packed.pointers) == 3 + len(live.arguments)
+
+    def test_a_value_count_other_than_the_arguments_is_an_error(self):
+        with pytest.raises(ValueError):
+            cuda.pack(1, 2, 10, [(1.0,)], [])
+
+
+@pytest.mark.usefixtures("cuda_runtime")
+def test_the_event_timer_times_a_launch_on_the_device(kernel):
+    planes = np.zeros((transpiler.CHANNELS, 4096), dtype=np.float32)
+    with (
+        cuda.loaded(kernel.code, kernel.entry("f32")) as function,
+        cuda.device_planes(planes) as (d_in, d_out),
+        cuda.event_timer() as timed,
+    ):
+        packed = cuda.pack(d_in, d_out, planes.shape[1], [], [])
+        elapsed = timed(lambda: cuda.launch_packed(function, packed))
+    assert elapsed > 0
+
+
 @pytest.mark.usefixtures("cuda_runtime")
 class TestKernel:
     def test_kernel_agrees_with_oracle(self, aces2_sdr):
-        result = verify_kernel(aces2_sdr)
+        result = verify(aces2_sdr)
         assert result.ok, str(result)
 
     def test_closed_form_kernel_agrees(self, untonemapped):
-        result = verify_kernel(untonemapped)
+        result = verify(untonemapped)
         assert result.ok, str(result)
 
     def test_camera_log_source_compiles_and_agrees(self, red_log_camera):
         """A camera log curve's shader compares vec3s; the kernel compiles and
         agrees with the oracle from that source too."""
-        result = verify_kernel(red_log_camera)
+        result = verify(red_log_camera)
         assert result.ok, str(result)
 
     def test_linear_1d_table_agrees(self, built):
         """Bilinear weights at float32, texel centres at half-integers: a
         short table interpolates between its entries as the CPU does."""
-        result = verify_kernel(built(curved_lut1d()))
+        result = verify(built(curved_lut1d()))
         assert result.ok, str(result)
 
     def test_half_domain_table_agrees(self, config, config_uri):
         """OCIO's float16 decomposition addresses the wrapped rows, both
         signs, denormals and the top of the half range included."""
-        result = verify_kernel(
+        result = verify(
             resolve_display_view(config, *HALF_DOMAIN, src="ACES2065-1", uri=config_uri)
         )
         assert result.ok, str(result)
@@ -396,7 +464,7 @@ class TestKernel:
             if direction == "decode"
             else (reference, UNIFORM_DOMAIN)
         )
-        result = verify_kernel(resolve_colorspaces(config, src, dst, uri=config_uri))
+        result = verify(resolve_colorspaces(config, src, dst, uri=config_uri))
         assert result.ok, str(result)
 
     @pytest.mark.parametrize("direction", ["decode", "encode"])
@@ -406,20 +474,15 @@ class TestKernel:
         direction takes vector ``log`` and scalar-first ``max``."""
         reference = reference_space(config)
         src, dst = (space, reference) if direction == "decode" else (reference, space)
-        result = verify_kernel(resolve_colorspaces(config, src, dst, uri=config_uri))
+        result = verify(resolve_colorspaces(config, src, dst, uri=config_uri))
         assert result.ok, str(result)
 
-    def test_every_compiled_transform_agrees(self, config):
-        """The census, executed: every transform the transpiler accepts
-        agrees with the oracle at `GPU_TOLERANCE`."""
-        disagreements = []
-        for label, resolved, kernel, refusal in kernel_census(config):
-            if refusal is not None:
-                continue
-            result = verify_kernel(resolved, kernel)
-            if not result.ok:
-                disagreements.append((label, str(result)))
-        assert disagreements == []
+    def test_a_non_finite_coefficient_agrees(self, built):
+        """Each non-finite coefficient reaches the device as the value OCIO
+        computes with, so every sample lands on the reference's class."""
+        result = verify(built(non_finite_matrix()))
+        assert result.ok, str(result)
+        assert result.matched
 
     def test_f16_entry_point_tracks_f32(self, aces2_sdr, kernel):
         """The half kernel is the same arithmetic behind quantized edges, so

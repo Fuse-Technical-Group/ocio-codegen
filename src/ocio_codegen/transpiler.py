@@ -12,8 +12,8 @@ transforms and for tables published as 1D or 2D textures, sampled with GL's
 arithmetic. A property the config declares dynamic arrives as a uniform, which
 the segment's function takes as a parameter and the entry points as a launch
 argument (§spec:dynamic-properties). What falls outside — a uniform holding an
-array, and 3D textures — is refused by name before anything is emitted
-(§spec:op-coverage).
+array, a static grading curve, and 3D textures — is refused by name before
+anything is emitted (§spec:op-coverage).
 
 Transpiling works on the text and tables OCIO hands over, as plain values. It
 needs neither NVRTC nor a device, so compiling and launching live apart, in
@@ -30,7 +30,7 @@ from typing import Any
 import numpy as np
 import PyOpenColorIO as OCIO
 
-from ocio_codegen import __version__
+from ocio_codegen._version import __version__
 from ocio_codegen.addressing import (
     CONFIG_PROPERTIES,
     GRADE_STYLES,
@@ -41,6 +41,7 @@ from ocio_codegen.addressing import (
     Resolved,
     Step,
 )
+from ocio_codegen.ops import op_name
 
 __all__ = [
     "CHANNELS",
@@ -66,7 +67,24 @@ class UnsupportedOpError(NotImplementedError):
     One type for every refusal, whichever part of the compiler raised it, so
     a caller catching "this compiler will not emit it" — the CLI's exit code,
     a consumer's fallback — needs no handling per cause (§spec:op-coverage).
+
+    ``blockers`` names each thing that blocks the transform, so a report
+    counts them without parsing the message. A refusal with one cause names
+    its message. ``textures`` counts the ``(1D, 3D)`` textures of the shader
+    the refusal read, as `Kernel.textures` does, and is ``None`` where it
+    read none.
     """
+
+    def __init__(
+        self,
+        message: str,
+        blockers: Sequence[str] = (),
+        *,
+        textures: tuple[int, int] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.blockers = tuple(blockers) or (message,)
+        self.textures = textures
 
 
 class UnsupportedShaderError(UnsupportedOpError):
@@ -84,6 +102,20 @@ LANGUAGE = OCIO.GPU_LANGUAGE_GLSL_4_0
 _UNSUFFIXED_FLOAT = re.compile(
     r"(?<![\w.])((?:\d+\.\d*|\.\d+)(?:[eE][+-]?\d+)?|\d+[eE][+-]?\d+)(?![\w.])"
 )
+
+#: OCIO's shader spells a non-finite coefficient as GLSL reads it, ``nan``
+#: and ``inf``, and CUDA C++ has no literal for either. Each becomes the
+#: float its bits spell; a leading ``-`` stays the negation it already is.
+_NON_FINITE = re.compile(r"(?<![\w.])(nan|inf)(?![\w.])")
+_NON_FINITE_BITS = {
+    "nan": "__int_as_float(0x7fc00000)",
+    "inf": "__int_as_float(0x7f800000)",
+}
+
+#: Ops whose static shader declares int arrays and ``in``-qualified
+#: parameters, which the rewrite does not carry, so each is refused by name.
+#: A dynamic one is refused by the array uniforms it passes instead.
+_STATIC_CURVES = frozenset({"GradingRGBCurve", "GradingHueCurve"})
 
 _UNIFORM_SAMPLER = re.compile(r"^uniform sampler\dD \w+Sampler;\n", re.M)
 
@@ -473,7 +505,9 @@ class Kernel:
     ``code`` is the source. ``source`` and ``target`` are the chain's first
     space and its last space or display, and ``steps`` the chain itself
     (§spec:chain). ``encoding`` is the target's OCIO encoding, ``""`` when the
-    config declares none.
+    config declares none. ``textures`` counts the ``(1D, 3D)`` textures
+    OCIO's shader published across every segment: where OCIO could not
+    express an op analytically and baked it into a table.
     """
 
     code: str
@@ -486,6 +520,7 @@ class Kernel:
     ocio_version: str
     #: The live arguments every entry point takes, in launch order.
     arguments: tuple[Argument, ...]
+    textures: tuple[int, int]
 
     @property
     def device_function(self) -> str:
@@ -779,7 +814,8 @@ def launch_settings(
     ]:
         raise UnsupportedShaderError(
             "the reference's shader carries no uniform for "
-            f"{', '.join(missing)}, so its setting cannot be read back"
+            f"{', '.join(missing)}, so its setting cannot be read back",
+            textures=_textures([desc]),
         )
 
     def launched(argument: Argument, setting: Any) -> Any:
@@ -899,7 +935,7 @@ def transpile(resolved: Resolved) -> Kernel:
             desc
         )
         descs.append(desc)
-    _refuse_unsupported(descs)
+    _refuse_unsupported(processors, descs)
 
     steps = resolved.chain.steps
     # Each segment's properties belong to the first step of its run.
@@ -964,6 +1000,16 @@ def transpile(resolved: Resolved) -> Kernel:
         encoding=resolved.target_encoding,
         ocio_version=OCIO.GetVersion(),
         arguments=arguments,
+        textures=_textures(descs),
+    )
+
+
+def _textures(descs) -> tuple[int, int]:
+    """Returns the ``(1D, 3D)`` texture counts across every segment's
+    shader."""
+    return (
+        sum(len(list(d.getTextures())) for d in descs),
+        sum(len(list(d.get3DTextures())) for d in descs),
     )
 
 
@@ -988,14 +1034,21 @@ def _signature(desc) -> str:
     return f"vec4 {desc.getFunctionName()}(vec4 inPixel)"
 
 
-def _refuse_unsupported(descs) -> None:
+def _refuse_unsupported(processors, descs) -> None:
     """Name everything the transpiler has no path for, across every
-    segment's shader, then refuse once.
+    segment's ops and shader, then refuse once.
 
     Refusing before emission names them all, as the compiler does for ops
     (§spec:op-coverage).
     """
     blocked: list[str] = []
+    for processor in processors:
+        for transform in processor.createGroupTransform():
+            name = op_name(transform)
+            if name in _STATIC_CURVES and not transform.isDynamic():
+                static = f"{name} (static, whose shader declares int arrays)"
+                if static not in blocked:
+                    blocked.append(static)
     segments: dict[str, int] = {}
     for desc in descs:
         uniforms = list(desc.getUniforms())
@@ -1038,7 +1091,9 @@ def _refuse_unsupported(descs) -> None:
     if blocked:
         raise UnsupportedShaderError(
             f"{', '.join(blocked)} {'is' if len(blocked) == 1 else 'are'} not "
-            "transpiled by this compiler"
+            "transpiled by this compiler",
+            blocked,
+            textures=_textures(descs),
         )
 
 
@@ -1133,7 +1188,8 @@ def _transpile(glsl: str) -> str:
 
     The prelude carries the types, so most of the shader is already valid;
     what remains is sampler plumbing, GLSL's array constructor, ``__device__``
-    marks, the two compound swizzles the dialect uses, and literal suffixes.
+    marks, the two compound swizzles the dialect uses, non-finite literals,
+    and literal suffixes.
     Order matters twice: swizzle writes before swizzle reads, so the
     assignment's own target is not first rewritten into an rvalue, and
     literals last, so no earlier pattern has to anticipate the suffix.
@@ -1160,4 +1216,5 @@ def _transpile(glsl: str) -> str:
     out = re.sub(r"\.rgb\.([rgb])\b", r".\1", out)
     out = re.sub(r"\.rgb\b", ".rgb()", out)
     out = re.sub(r"\.rg\b", ".rg()", out)
+    out = _NON_FINITE.sub(lambda m: _NON_FINITE_BITS[m.group(1)], out)
     return _UNSUFFIXED_FLOAT.sub(r"\1f", out)

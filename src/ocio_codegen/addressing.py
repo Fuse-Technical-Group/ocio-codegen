@@ -16,8 +16,6 @@ from typing import Any, ClassVar, get_args
 
 import PyOpenColorIO as OCIO
 
-from ocio_codegen import __version__
-
 #: The config the specification's numbers were measured against. Versioned
 #: deliberately: ``ocio://default`` moves between releases, so an artifact
 #: built against it cannot say what produced it (§spec:cuda-kernel).
@@ -29,13 +27,6 @@ FLOATING_CONFIG = "ocio://default"
 #: The reference space to assume when a config declares no reference role.
 #: The pinned config leaves ``ROLE_REFERENCE`` empty.
 FALLBACK_REFERENCE = "ACES2065-1"
-
-#: Namespace for the keys stamped onto an emitted model's ``metadata_props``.
-#: It keeps the package's former name deliberately. The prefix is an artifact
-#: format, not an import: a consumer reads these keys off a stored model,
-#: so renaming it would make every model emitted before the rename
-#: unreadable. It changes only with a format version.
-METADATA_PREFIX = "ocio2onnx."
 
 #: What OCIO raises when it refuses. ``ExceptionMissingFile`` does **not**
 #: derive from ``OCIO.Exception`` — the bindings hang both off the builtin —
@@ -224,14 +215,6 @@ def carrier(transforms: Iterable[OCIO.Transform], kind: str) -> OCIO.Transform |
         ):
             return transform
     return None
-
-
-#: Where an artifact records its target's OCIO ``encoding``, such as
-#: ``scene-linear``, ``display-linear`` or ``sdr-video``: whether the values it
-#: produces are a quantity of light or an encoded signal, which a consumer
-#: holding no config cannot tell from the space's name. Empty when the config
-#: declares none.
-TARGET_ENCODING_KEY = f"{METADATA_PREFIX}target.encoding"
 
 
 class AddressError(ValueError):
@@ -509,23 +492,6 @@ class Resolved:
         target = self.target if self.view is None else f"{self.target} / {self.view}"
         return f"{self.source} -> {target}"
 
-    @property
-    def metadata(self) -> dict[str, str]:
-        """The provenance an emitted model carries in ``metadata_props``.
-
-        Records the resolved config name beside the URI the caller typed, so
-        an artifact says which database produced it rather than which alias
-        was used to reach it.
-        """
-        return {
-            f"{METADATA_PREFIX}version": __version__,
-            f"{METADATA_PREFIX}ocio.version": OCIO.GetVersion(),
-            f"{METADATA_PREFIX}config.name": self.config_name,
-            f"{METADATA_PREFIX}config.uri": self.config_uri,
-            f"{METADATA_PREFIX}endpoints": self.endpoints,
-            TARGET_ENCODING_KEY: self.target_encoding,
-        }
-
     @functools.cached_property
     def processor(self) -> OCIO.Processor:
         """Returns OCIO's processor for the whole chain, each live step at the
@@ -639,7 +605,7 @@ def load_config(uri: str = DEFAULT_CONFIG) -> OCIO.Config:
     """Load a config by built-in URI (``ocio://…``) or filesystem path.
 
     Refuses ``ocio://default``: it points at a different config from one OCIO
-    release to the next, so a graph built through it cannot record what
+    release to the next, so a kernel built through it cannot record what
     produced it.
     """
     if uri == FLOATING_CONFIG:
@@ -768,15 +734,6 @@ def enumerate_requests(
                 f"view {display}/{view}",
                 resolve_display_view(config, display, view, src=reference, uri=uri),
             )
-
-
-def enumerate_transforms(
-    config: OCIO.Config, reference: str | None = None, *, uri: str = ""
-) -> Iterator[tuple[str, OCIO.Processor]]:
-    """Yields the processor of each of `enumerate_requests`' transforms, under
-    the same label."""
-    for label, resolved in enumerate_requests(config, reference, uri=uri):
-        yield label, resolved.processor
 
 
 def _processor(
