@@ -96,7 +96,7 @@ jobs:
       # major tags at v8, so `@v9` does not exist and `@v7` would be mutable.
       # uv's own cache stays on the bench between runs, so the GitHub Actions
       # cache would only upload the CUDA wheels it already holds.
-      - uses: astral-sh/setup-uv@v9.0.0
+      - uses: astral-sh/setup-uv@v10.4.2
         with:
           enable-cache: false
 
