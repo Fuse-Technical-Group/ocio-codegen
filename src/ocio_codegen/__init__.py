@@ -30,7 +30,11 @@ from ocio_codegen.addressing import (
     DisplayView,
     Exposure,
     Grade,
+    HueCurve,
+    Primary,
+    RGBCurve,
     Step,
+    Tone,
     load_config,
     resolve_chain,
     resolve_colorspaces,
@@ -47,7 +51,11 @@ __all__ = [
     "DisplayView",
     "Exposure",
     "Grade",
+    "HueCurve",
     "Kernel",
+    "Primary",
+    "RGBCurve",
+    "Tone",
     "UnsupportedOpError",
     "__version__",
     "compile_chain",
@@ -60,9 +68,11 @@ __all__ = [
 def compile_chain(steps: Iterable[Step], *, config: str = DEFAULT_CONFIG) -> Kernel:
     """Returns the kernel record for a chain of steps, in order (§spec:chain).
 
-    Each step is a `Conversion`, a `DisplayView`, or a live `CDL` or
-    `Exposure`, which the kernel takes as a launch argument at the setting the
-    step authors. ``config`` is a built-in URI (``ocio://…``) or a filesystem
+    Each step is a `Conversion`, a `DisplayView`, or a live grading step,
+    which the kernel takes as launch arguments at the setting the step
+    authors: a `CDL`, an `Exposure`, or OCIO's `Primary` or `Tone` grade. A
+    `RGBCurve` or `HueCurve` step is refused, naming the arrays OCIO passes
+    its curve as. ``config`` is a built-in URI (``ocio://…``) or a filesystem
     path, and is recorded beside the name it resolved to.
 
     Raises ``AddressError`` if the loaded config cannot resolve a name or two

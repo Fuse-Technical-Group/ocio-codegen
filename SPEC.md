@@ -294,7 +294,7 @@ every sample is checked one way or the other, the only quantity left worth
 asserting is that the finite kind occurred at all.
 
 ## Dynamic properties §spec:dynamic-properties
-*Status: in progress*
+*Status: complete*
 
 A live property varies per frame without recompiling, which a baked LUT
 cannot do. The kernel takes each one as a by-value launch argument, so a
@@ -341,6 +341,23 @@ through. *Why a parameter rather than a global*: a value the consumer writes
 to device memory before a launch is an upload, and a by-value argument is
 not.
 
+**A `GradingPrimary` or `GradingTone` step is OCIO's op, made dynamic.**
+The kernel cuts the step out as a segment of its own, so OCIO's shader
+passes the step's value as uniforms and the kernel takes each as an
+argument, the way it takes a config's property. OCIO keeps a dynamic op at
+its identity, so the step stays live there. A step names the knobs it
+changes, and every other knob keeps OCIO's default for the step's style. A
+`GradingRGBCurve` or `GradingHueCurve` step is placed the same way and
+refuses naming its arrays. *Why OCIO's shader rather than arithmetic
+written here*: a primary has three styles and a tone five zones, and the
+shader keeps OCIO the author of that math (§spec:cuda-kernel), where a
+CDL's or an exposure's few lines are the transpiler's.
+
+OCIO's processor cache keys a dynamic op without its value, so a chain
+holding a grading op builds its processors in a copy of the config with the
+cache off. A caching config answers the step with the processor it built
+for an earlier step of the same op at another value.
+
 **One property of a kind per chain.** OCIO drives one dynamic property of
 each kind per processor and makes any later one static. The kernel cuts the
 chain at each live step, so two segments could each carry the kind while
@@ -363,7 +380,18 @@ the kernel to OCIO's derivation rather than to one written here.
 remedy of clearing a flag does not reach it. Its base error is around 1e-5
 relative, which the inverse's exponent of `1 / (contrast * gamma)`
 multiplies, so verification sweeps each property across its range rather
-than holding it only at its default.
+than holding it only at its default. A grading property's settings move
+every knob the op's style reads.
+
+A grade's error is OCIO's shader arithmetic at float32, near 1e-5
+relative, and the chain after it can amplify that past the tolerance. A
+log grade decoded to scene-linear light grows it twelvefold, and a matrix
+that leaves a small channel beside one tens of thousands of times larger
+grows it again. A `GradingPrimary` in ACEScct decoded into ACES2065-1 misses
+by 1.3% on a sample whose log values lie between 1.2 and 1.3, where the
+AP1-to-AP0 matrix leaves one channel near 3 beside another past 60,000.
+Decoded into ACEScg, whose primaries are ACEScct's, the same grade
+verifies.
 
 ## Precision §spec:precision
 *Status: complete*

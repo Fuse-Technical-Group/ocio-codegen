@@ -22,7 +22,7 @@ import PyOpenColorIO as OCIO
 from ocio_codegen import breakpoints, cuda, transpiler
 from ocio_codegen.addressing import (
     CDL,
-    CONFIG_PROPERTIES,
+    DYNAMIC_PROPERTIES,
     OPTIMIZATION_FLAGS,
     Chain,
     Exposure,
@@ -453,28 +453,28 @@ def checks(resolved: Resolved, kernel: transpiler.Kernel) -> list[tuple | None]:
     the chain and the config author them. Each after it holds one setting per
     argument of ``kernel``, moving every live step, as `checked_settings`
     does, and every property the processor carries dynamic off it at once,
-    as `addressing.ConfigProperty.checks` lists them; a property no op
+    as `addressing.DynamicProperty.checks` lists them; a property no op
     carries dynamic stays at the config's value, ``None``."""
     steps = checked_settings(resolved.chain)
     held = {}
-    kinds = dict.fromkeys(a.step for a in kernel.arguments if a.from_config)
+    kinds = dict.fromkeys(a.step for a in kernel.arguments if a.from_uniform)
     group = resolved.processor.createGroupTransform() if kinds else ()
     for kind in kinds:
         transform = carrier(group, kind)
         if transform is not None:
             held[kind] = [
                 value(transform.getStyle()) if callable(value) else value
-                for value in CONFIG_PROPERTIES[kind].checks
+                for value in DYNAMIC_PROPERTIES[kind].checks
             ]
     # `checked_settings` lists a live step's setting at its place among the
     # chain's live steps, which is its argument's among the steps' arguments.
     slot = {
         a.position: index
-        for index, a in enumerate(a for a in kernel.arguments if not a.from_config)
+        for index, a in enumerate(a for a in kernel.arguments if not a.from_uniform)
     }
 
     def setting(argument: transpiler.Argument, k: int) -> Any:
-        if not argument.from_config:
+        if not argument.from_uniform:
             return _cycled(steps[1:], k)[slot[argument.position]]
         if argument.step in held:
             return _cycled(held[argument.step], k)

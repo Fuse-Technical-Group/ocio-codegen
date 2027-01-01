@@ -114,7 +114,7 @@ A chain file is a JSON list of steps, in the order they run:
 ]
 ```
 
-Each step takes one of four shapes:
+Each step takes one of six shapes:
 
 | Step | Keys | Runs |
 | --- | --- | --- |
@@ -122,6 +122,8 @@ Each step takes one of four shapes:
 | View | `from`, `display`, `view` | The config's display view, from a color space |
 | CDL | `cdl` (the style, `ASC`), and optionally `slope`, `offset`, and `power` as three numbers each, and `saturation` | A live ASC CDL |
 | Exposure | `exposure`, in stops | A live linear exposure |
+| Primary | `primary` (the style: `log`, `linear`, or `video`), and optionally any of `brightness`, `contrast`, `gamma`, `offset`, `exposure`, `lift`, and `gain` as four numbers each (red, green, blue, master), and `saturation`, `pivot`, `pivot_black`, `pivot_white`, `clamp_black`, and `clamp_white` | A live OCIO `GradingPrimary` |
+| Tone | `tone` (the style), and optionally any of `blacks`, `shadows`, `midtones`, `highlights`, and `whites` as six numbers each (red, green, blue, master, start, width), and `scontrast` | A live OCIO `GradingTone` |
 
 Each conversion and view starts in the color space where the step before it
 ends. The compiler compares spaces by the config's canonical names, so an
@@ -129,9 +131,13 @@ alias or a role meets the space it names. A view ends in the color space it
 renders into. If two steps meet in different spaces, the compiler refuses
 the chain and names both spaces.
 
-A CDL or an exposure runs in whatever space the chain is in at that point.
-The settings it names become its arguments' defaults. A misspelled key is
-refused rather than read as a default.
+A grading step (a CDL, an exposure, a primary, or a tone) runs in whatever
+space the chain is in at that point. The settings it names become its
+arguments' defaults, and a primary or tone knob it leaves out keeps OCIO's
+default for the style. A misspelled key is refused rather than read as a
+default. A primary or tone style assumes an encoding: `log` a logarithmic
+one such as ACEScct, `linear` scene-linear light, and `video` a display
+encoding.
 
 ```sh
 ocio-codegen compile --chain chain.json --cuda chain.cu --verify
@@ -165,6 +171,10 @@ kernel.steps  # the chain, as compiled
 with open("chain.cu", "w") as artifact:
     artifact.write(kernel.code)
 ```
+
+`Primary(style, ...)` and `Tone(style, ...)` place a primary or tone step,
+and take the chain file's knobs as keyword arguments, a list of numbers as
+a tuple.
 
 `compile_colorspaces(src, dst)` and `compile_display_view(display, view,
 src=...)` each compile a chain of one step. All three take `config=`, a
@@ -201,13 +211,13 @@ assert verify(resolved, kernel).ok
 ## Live parameters
 
 A live parameter varies from frame to frame without compiling again, which
-a baked LUT cannot do. The kernel takes each CDL and exposure step in its
-chain as an argument after `n`, in chain order. OCIO folds an op at its identity into nothing,
-and it bakes any other setting into the op. So the compiler cuts the kernel
-at each live step. The conversions between two live steps run as OCIO's
-shader for them, and the live step runs between them as an argument. The
-cut costs a few arithmetic operations per pixel that OCIO would otherwise
-have merged across the step.
+a baked LUT cannot do. The kernel takes each grading step in its chain as
+arguments after `n`, in chain order. OCIO folds an op at its identity into
+nothing, and it bakes any other setting into the op. So the compiler cuts
+the kernel at each grading step. The conversions between two grading steps
+run as OCIO's shader for them, and the grading step runs between them with
+its arguments. The cut costs a few arithmetic operations per pixel that
+OCIO would otherwise have merged across the step.
 
 An exposure step is OCIO's linear `ExposureContrast` in stops, so the
 kernel multiplies light by `2 ** stops`, unclamped. A CDL step is an ASC
@@ -220,10 +230,14 @@ out fails to find the entry point:
 | Exposure | `exp` | `float stops` |
 | CDL | `cdl` | `Grade g`: slope, offset, and power as three floats each, then saturation |
 
+A primary or tone step is OCIO's own `GradingPrimary` or `GradingTone`,
+made dynamic. Its arguments are OCIO's uniforms for the op, described
+below, and its tag is `primary` or `tone`.
+
 The chain in [Compile a chain](#compile-a-chain) publishes
 `apply_cdl_exp_f32` and `apply_cdl_exp_f16`. Each takes `Grade g, float
-stops` after `n`. A chain with no live step publishes `apply_f32` and
-`apply_f16`. A second step of the same kind takes a numbered name, such as
+stops` after `n`. A chain with no grading step publishes `apply_f32` and
+`apply_f16`. A second CDL or exposure step takes a numbered name, such as
 `stops2`. The record's `arguments` list each one with the step it drives,
 its type, and its default.
 
@@ -248,10 +262,12 @@ and names the kind. `compile --verify` holds the kernel against OCIO's
 processor at the config's value, and with each property set away from it,
 at the same setting on both sides.
 
-The kernel takes a config's dynamic `GradingPrimary` and `GradingTone` as
-arguments. It refuses the two curve families, `GradingRGBCurve` and
-`GradingHueCurve`. OCIO passes a dynamic curve's control points as arrays,
-and the refusal names the array. A static curve's shader declares int
+The kernel takes a dynamic `GradingPrimary` and `GradingTone`, whether a
+step places it or the config declares it, as arguments. It refuses the two
+curve families, `GradingRGBCurve` and `GradingHueCurve`, whether a chain
+file places one as an `rgb_curve` or `hue_curve` step or the config declares
+it. OCIO passes a dynamic curve's control points as arrays, and the refusal
+names the array. A static curve's shader declares int
 arrays that the transpiler doesn't rewrite, and the refusal names the
 curve.
 

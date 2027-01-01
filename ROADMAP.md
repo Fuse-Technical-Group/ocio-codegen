@@ -4,25 +4,6 @@ Derived from SPEC.md. Every item traces to a spec gap. Sections are
 in build-dependency order. Completed work is removed; presence here
 means the work is not done.
 
-## Live arguments from OCIO's uniforms §road:live-uniforms
-
-Every property OCIO passes as a scalar uniform reaches the kernel as a
-launch argument (§spec:dynamic-properties).
-
-### Grade with GradingPrimary and GradingTone steps §road:grading-steps
-
-Accept `GradingPrimary` and `GradingTone` as chain steps whose properties
-are live through their uniforms, verified across each property's range,
-in `addressing.py` and `cuda.py`; the two curve families refuse by name
-(§spec:dynamic-properties, §spec:chain).
-
-**Verify:** A config declaring its `ExposureContrast` exposure dynamic
-compiles to a kernel whose record lists `EXPOSURE` at the config's value,
-and launching it at +2 stops agrees with OCIO's processor at the same
-setting. A chain with a `GradingPrimary` step compiles, verifies, and
-lists its brightness, contrast, gamma and saturation as arguments. A
-`GradingRGBCurve` step is refused, naming its array uniform.
-
 ## Unclamped CDL step §road:unclamped-grade
 
 The `NO_CLAMP` style for a CDL step (§spec:graded-render): hold the kernel
